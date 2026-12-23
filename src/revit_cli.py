@@ -1,0 +1,138 @@
+# -*- coding: utf-8 -*-
+"""CLI client v2.0 for Revit2018Bridge (http://127.0.0.1:48884)."""
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+BASE_URL = (os.environ.get("REVIT_BRIDGE_URL") or "http://127.0.0.1:48884").rstrip("/")
+
+
+def call_bridge(route, payload=None, timeout=65):
+    url = BASE_URL + route
+    data = None
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+        method = "POST"
+    else:
+        method = "GET"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw)
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            return json.loads(raw)
+        except Exception:
+            return {"ok": False, "http_status": e.code, "error": raw}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def main():
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+    p = argparse.ArgumentParser(description="Revit2018Bridge CLI v2.0")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("ping")
+    sub.add_parser("health")
+    sub.add_parser("summary")
+
+    po = sub.add_parser("open_doc")
+    po.add_argument("--path", required=True)
+
+    pq = sub.add_parser("query")
+    pq.add_argument("--level", default=None)
+    pq.add_argument("--cats", nargs="*", default=None)
+
+    pi = sub.add_parser("inspect_rfa")
+    pi.add_argument("--path", required=True)
+
+    pl = sub.add_parser("load_family")
+    pl.add_argument("--path", required=True)
+    pl.add_argument("--symbol", default=None)
+    pl.add_argument("--overwrite", action="store_true")
+
+    pe = sub.add_parser("exec")
+    pe.add_argument("--code", help="Inline C# 5 snippet")
+    pe.add_argument("--file", help="Path to C# 5 snippet file")
+    pe.add_argument("--tx", choices=["none", "auto"], default="none")
+    pe.add_argument("--tx-name", default="Revit2018Bridge Exec")
+
+    pv = sub.add_parser("export_view")
+    pv.add_argument("--view", dest="view_name", default=None)
+    pv.add_argument("--view-type", dest="view_type", default=None)
+    pv.add_argument("--out", dest="out_path", default=None)
+    pv.add_argument("--width", type=int, default=1600)
+
+    psv = sub.add_parser("switch_view")
+    psv.add_argument("--view", dest="view_name", required=True)
+    psv.add_argument("--view-type", dest="view_type", default=None)
+
+    ps = sub.add_parser("save")
+    ps.add_argument("--path", default=None)
+
+    args = p.parse_args()
+    if args.cmd == "ping":
+        res = call_bridge("/ping")
+    elif args.cmd == "health":
+        res = call_bridge("/health")
+    elif args.cmd == "summary":
+        res = call_bridge("/summary")
+    elif args.cmd == "open_doc":
+        res = call_bridge("/open_doc", {"path": args.path}, timeout=120)
+    elif args.cmd == "query":
+        payload = {}
+        if args.level: payload["level"] = args.level
+        if args.cats: payload["categories"] = args.cats
+        res = call_bridge("/query_elements", payload)
+    elif args.cmd == "inspect_rfa":
+        res = call_bridge("/inspect_rfa", {"path": args.path})
+    elif args.cmd == "load_family":
+        payload = {"path": args.path, "overwrite": args.overwrite}
+        if args.symbol: payload["symbol_name"] = args.symbol
+        res = call_bridge("/load_family", payload, timeout=90)
+    elif args.cmd == "exec":
+        code = args.code
+        if args.file:
+            with open(args.file, "r", encoding="utf-8-sig") as f:
+                code = f.read()
+        if not code:
+            print(json.dumps({"ok": False, "error": "Provide --code or --file"}, ensure_ascii=False))
+            sys.exit(1)
+        res = call_bridge("/exec", {"code": code, "transaction": args.tx, "transaction_name": args.tx_name})
+    elif args.cmd == "export_view":
+        payload = {"width_px": args.width}
+        if args.view_name: payload["view_name"] = args.view_name
+        if args.view_type: payload["view_type"] = args.view_type
+        if args.out_path: payload["out_path"] = args.out_path
+        res = call_bridge("/export_view", payload, timeout=90)
+    elif args.cmd == "switch_view":
+        payload = {"view_name": args.view_name}
+        if args.view_type: payload["view_type"] = args.view_type
+        res = call_bridge("/switch_view", payload)
+    elif args.cmd == "save":
+        payload = {}
+        if args.path: payload["path"] = args.path
+        res = call_bridge("/save", payload, timeout=90)
+    else:
+        res = {"ok": False, "error": "Unknown command"}
+
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    if not res.get("ok"):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

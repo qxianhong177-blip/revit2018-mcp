@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Compiled binaries & Revit files (never commit proprietary Autodesk binaries or large models)
+*.dll
+*.pdb
+*.exe
+*.rvt
+*.rfa
+*.rte
+*.rft
+*.addin
+*.000*.rvt
+*.000*.rfa
+
+# Logs & temporary exports
+*.log
+tmp/
+temp/
+exports/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

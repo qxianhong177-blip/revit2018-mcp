@@ -1,0 +1,1563 @@
+using System;
+using System.CodeDom.Compiler;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using Microsoft.CSharp;
+using Autodesk.Revit.ApplicationServices;
+using Autodesk.Revit.Attributes;
+using Autodesk.Revit.DB;
+using Autodesk.Revit.DB.Architecture;
+using Autodesk.Revit.DB.Structure;
+using Autodesk.Revit.UI;
+
+namespace Revit2018Bridge
+{
+    // =========================================================================
+    // 1. Failure Preprocessor: Eliminates modal warning/error popups forever!
+    // =========================================================================
+    public class BridgeFailurePreprocessor : IFailuresPreprocessor
+    {
+        public readonly List<string> Warnings = new List<string>();
+        public readonly List<string> Errors = new List<string>();
+
+        public FailureProcessingResult PreprocessFailures(FailuresAccessor failuresAccessor)
+        {
+            IList<FailureMessageAccessor> failures = failuresAccessor.GetFailureMessages();
+            if (failures == null || failures.Count == 0)
+                return FailureProcessingResult.Continue;
+
+            bool hasFatalError = false;
+            foreach (FailureMessageAccessor f in failures)
+            {
+                string desc = f.GetDescriptionText();
+                FailureSeverity sev = f.GetSeverity();
+                if (sev == FailureSeverity.Warning)
+                {
+                    Warnings.Add(desc);
+                    failuresAccessor.DeleteWarning(f);
+                }
+                else
+                {
+                    Errors.Add(desc);
+                    hasFatalError = true;
+                }
+            }
+
+            if (hasFatalError)
+            {
+                return FailureProcessingResult.ProceedWithRollBack;
+            }
+            return FailureProcessingResult.Continue;
+        }
+    }
+
+    public class BridgeFamilyLoadOptions : IFamilyLoadOptions
+    {
+        private readonly bool _overwrite;
+        public BridgeFamilyLoadOptions(bool overwrite) { _overwrite = overwrite; }
+
+        public bool OnFamilyFound(bool familyInUse, out bool overwriteParameterValues)
+        {
+            overwriteParameterValues = _overwrite;
+            return true;
+        }
+
+        public bool OnSharedFamilyFound(Family sharedFamily, bool familyInUse, out FamilySource source, out bool overwriteParameterValues)
+        {
+            source = FamilySource.Family;
+            overwriteParameterValues = _overwrite;
+            return true;
+        }
+    }
+
+    // =========================================================================
+    // 2. Shared Geometry & Revit 2018 Helpers (usable by endpoints & /exec!)
+    // =========================================================================
+    public static class RevitHelpers
+    {
+        public static double MM(double mm) { return mm / 304.8; }
+        public static double ToMM(double ft) { return Math.Round(ft * 304.8, 2); }
+        public static XYZ PT(double x_mm, double y_mm, double z_mm) { return new XYZ(x_mm / 304.8, y_mm / 304.8, z_mm / 304.8); }
+
+        public static Transaction StartSafeTx(Document doc, string name, out BridgeFailurePreprocessor pre)
+        {
+            pre = new BridgeFailurePreprocessor();
+            var tx = new Transaction(doc, name);
+            var fho = tx.GetFailureHandlingOptions();
+            fho.SetFailuresPreprocessor(pre);
+            fho.SetClearAfterRollback(true);
+            tx.SetFailureHandlingOptions(fho);
+            tx.Start();
+            return tx;
+        }
+
+        public static Level GetLevel(Document doc, string name)
+        {
+            return new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>()
+                .FirstOrDefault(l => string.Equals(l.Name, name, StringComparison.OrdinalIgnoreCase));
+        }
+
+        public static View FindView(Document doc, string viewName, string viewType, int viewId)
+        {
+            if (viewId > 0)
+            {
+                var v = doc.GetElement(new ElementId(viewId)) as View;
+                if (v != null && !v.IsTemplate) return v;
+            }
+            if (!string.IsNullOrEmpty(viewName))
+            {
+                var views = new FilteredElementCollector(doc).OfClass(typeof(View)).Cast<View>()
+                    .Where(v => !v.IsTemplate && string.Equals(v.Name, viewName, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                if (!string.IsNullOrEmpty(viewType))
+                {
+                    var exact = views.FirstOrDefault(v => string.Equals(v.ViewType.ToString(), viewType, StringComparison.OrdinalIgnoreCase));
+                    if (exact != null) return exact;
+                }
+                if (views.Count > 0) return views[0];
+            }
+            return null;
+        }
+
+        public static FamilySymbol DupOrGet(Document doc, int baseSymbolId, string newName)
+        {
+            var baseSym = doc.GetElement(new ElementId(baseSymbolId)) as FamilySymbol;
+            if (baseSym == null) return null;
+            if (string.IsNullOrEmpty(newName) || baseSym.Name == newName)
+            {
+                if (!baseSym.IsActive) baseSym.Activate();
+                return baseSym;
+            }
+            foreach (ElementId sid in baseSym.Family.GetFamilySymbolIds())
+            {
+                var s = doc.GetElement(sid) as FamilySymbol;
+                if (s != null && s.Name == newName)
+                {
+                    if (!s.IsActive) s.Activate();
+                    return s;
+                }
+            }
+            var ns = baseSym.Duplicate(newName) as FamilySymbol;
+            if (ns != null && !ns.IsActive) ns.Activate();
+            return ns;
+        }
+
+        public static bool SetMM(Element e, string paramName, double mm)
+        {
+            var p = e.LookupParameter(paramName);
+            if (p != null && !p.IsReadOnly && p.StorageType == StorageType.Double)
+            {
+                p.Set(mm / 304.8);
+                return true;
+            }
+            return false;
+        }
+
+        public static Dictionary<string, object> SolidBBoxMM(Element elem)
+        {
+            var opt = new Options { DetailLevel = ViewDetailLevel.Fine };
+            GeometryElement ge = elem.get_Geometry(opt);
+            if (ge == null) return null;
+
+            double xmin = 1e9, ymin = 1e9, zmin = 1e9;
+            double xmax = -1e9, ymax = -1e9, zmax = -1e9;
+            int solids = 0;
+
+            var stack = new Stack<GeometryElement>();
+            stack.Push(ge);
+            while (stack.Count > 0)
+            {
+                var cur = stack.Pop();
+                if (cur == null) continue;
+                foreach (GeometryObject obj in cur)
+                {
+                    var s = obj as Solid;
+                    if (s != null && s.Volume > 1e-7)
+                    {
+                        solids++;
+                        var bb = s.GetBoundingBox();
+                        if (bb != null)
+                        {
+                            Transform tr = bb.Transform;
+                            double[] xs = new double[] { bb.Min.X, bb.Max.X };
+                            double[] ys = new double[] { bb.Min.Y, bb.Max.Y };
+                            double[] zs = new double[] { bb.Min.Z, bb.Max.Z };
+                            foreach (double x in xs)
+                                foreach (double y in ys)
+                                    foreach (double z in zs)
+                                    {
+                                        XYZ p = tr.OfPoint(new XYZ(x, y, z));
+                                        if (p.X < xmin) xmin = p.X;
+                                        if (p.Y < ymin) ymin = p.Y;
+                                        if (p.Z < zmin) zmin = p.Z;
+                                        if (p.X > xmax) xmax = p.X;
+                                        if (p.Y > ymax) ymax = p.Y;
+                                        if (p.Z > zmax) zmax = p.Z;
+                                    }
+                        }
+                    }
+                    else
+                    {
+                        var gi = obj as GeometryInstance;
+                        if (gi != null) stack.Push(gi.GetInstanceGeometry());
+                    }
+                }
+            }
+            if (solids == 0) return null;
+            return new Dictionary<string, object>
+            {
+                { "solids", solids },
+                { "min", new double[] { ToMM(xmin), ToMM(ymin), ToMM(zmin) } },
+                { "max", new double[] { ToMM(xmax), ToMM(ymax), ToMM(zmax) } },
+                { "size", new double[] { ToMM(xmax - xmin), ToMM(ymax - ymin), ToMM(zmax - zmin) } }
+            };
+        }
+
+        public static void RotateToFacing(Document doc, FamilyInstance fi, double tx, double ty)
+        {
+            if (fi == null || fi.FacingOrientation == null) return;
+            var fo = fi.FacingOrientation;
+            double curAng = Math.Atan2(fo.Y, fo.X);
+            double tgtAng = Math.Atan2(ty, tx);
+            double diff = tgtAng - curAng;
+            while (diff > Math.PI) diff -= 2 * Math.PI;
+            while (diff < -Math.PI) diff += 2 * Math.PI;
+            if (Math.Abs(diff) > 0.01)
+            {
+                var lp = fi.Location as LocationPoint;
+                XYZ p = lp != null ? lp.Point : XYZ.Zero;
+                ElementTransformUtils.RotateElement(doc, fi.Id, Line.CreateBound(p, p + XYZ.BasisZ), diff);
+                doc.Regenerate();
+            }
+        }
+
+        public static void RotateDeg(Document doc, Element el, double deg)
+        {
+            if (el == null || Math.Abs(deg) < 0.01) return;
+            XYZ p = XYZ.Zero;
+            var lp = el.Location as LocationPoint;
+            if (lp != null) p = lp.Point;
+            else
+            {
+                var bb = el.get_BoundingBox(null);
+                if (bb != null) p = 0.5 * (bb.Min + bb.Max);
+            }
+            ElementTransformUtils.RotateElement(doc, el.Id, Line.CreateBound(p, p + XYZ.BasisZ), deg * Math.PI / 180.0);
+            doc.Regenerate();
+        }
+
+        public static void SnapBox(Document doc, Element el, double? minX, double? maxX, double? cx, double? minY, double? maxY, double? cy)
+        {
+            doc.Regenerate();
+            var bb = el.get_BoundingBox(null);
+            if (bb == null) return;
+            double dx = 0, dy = 0;
+            if (minX.HasValue) dx = minX.Value - bb.Min.X * 304.8;
+            else if (maxX.HasValue) dx = maxX.Value - bb.Max.X * 304.8;
+            else if (cx.HasValue) dx = cx.Value - 0.5 * (bb.Min.X + bb.Max.X) * 304.8;
+
+            if (minY.HasValue) dy = minY.Value - bb.Min.Y * 304.8;
+            else if (maxY.HasValue) dy = maxY.Value - bb.Max.Y * 304.8;
+            else if (cy.HasValue) dy = cy.Value - 0.5 * (bb.Min.Y + bb.Max.Y) * 304.8;
+
+            if (Math.Abs(dx) > 0.1 || Math.Abs(dy) > 0.1)
+            {
+                ElementTransformUtils.MoveElement(doc, el.Id, new XYZ(dx / 304.8, dy / 304.8, 0));
+                doc.Regenerate();
+            }
+        }
+
+        public static void FlipWallKeepHosted(Document doc, Wall wall)
+        {
+            if (wall == null) return;
+            var saved = new List<Tuple<FamilyInstance, double, double>>();
+            var cats = new BuiltInCategory[] { BuiltInCategory.OST_Doors, BuiltInCategory.OST_Windows };
+            foreach (var bic in cats)
+            {
+                foreach (FamilyInstance fi in new FilteredElementCollector(doc).OfCategory(bic).WhereElementIsNotElementType().Cast<FamilyInstance>())
+                {
+                    if (fi.Host != null && fi.Host.Id.IntegerValue == wall.Id.IntegerValue && fi.FacingOrientation != null)
+                        saved.Add(Tuple.Create(fi, fi.FacingOrientation.X, fi.FacingOrientation.Y));
+                }
+            }
+            wall.Flip();
+            doc.Regenerate();
+            foreach (var item in saved)
+            {
+                var cur = item.Item1.FacingOrientation;
+                if (cur != null && (cur.X * item.Item2 + cur.Y * item.Item3) < 0.0)
+                    item.Item1.flipFacing();
+            }
+            doc.Regenerate();
+        }
+
+        public static Family SafeLoadFamily(Document doc, string rfaPath, string symbolName, bool overwrite)
+        {
+            if (!File.Exists(rfaPath)) return null;
+            string txtCatalog = Path.ChangeExtension(rfaPath, ".txt");
+            var opts = new BridgeFamilyLoadOptions(overwrite);
+
+            // If a sibling .txt type catalog exists, avoid loading 30+ types / modal warnings by loading one specific symbol!
+            if (File.Exists(txtCatalog))
+            {
+                string targetSym = symbolName;
+                if (string.IsNullOrEmpty(targetSym))
+                {
+                    try
+                    {
+                        var lines = File.ReadAllLines(txtCatalog, Encoding.Default);
+                        if (lines.Length >= 2)
+                        {
+                            string firstRow = lines[1].Trim();
+                            int comma = firstRow.IndexOf(',');
+                            if (comma > 0) targetSym = firstRow.Substring(0, comma).Trim().Trim('"');
+                        }
+                    }
+                    catch { }
+                }
+                if (!string.IsNullOrEmpty(targetSym))
+                {
+                    FamilySymbol loadedSym;
+                    if (doc.LoadFamilySymbol(rfaPath, targetSym, opts, out loadedSym) && loadedSym != null)
+                        return loadedSym.Family;
+                }
+            }
+
+            Family fam;
+            doc.LoadFamily(rfaPath, opts, out fam);
+            if (fam == null)
+            {
+                string fname = Path.GetFileNameWithoutExtension(rfaPath);
+                fam = new FilteredElementCollector(doc).OfClass(typeof(Family)).Cast<Family>()
+                    .FirstOrDefault(f => f.Name == fname);
+            }
+            return fam;
+        }
+    }
+
+    // =========================================================================
+    // 3. Bridge Job & Main-Thread Dispatcher
+    // =========================================================================
+    public class BridgeJob
+    {
+        public string Route;
+        public Dictionary<string, object> Payload;
+        public ManualResetEventSlim Done = new ManualResetEventSlim(false);
+        public Dictionary<string, object> Result;
+        public int StatusCode = 200;
+    }
+
+    public class BridgeEventHandler : IExternalEventHandler
+    {
+        public readonly ConcurrentQueue<BridgeJob> Queue = new ConcurrentQueue<BridgeJob>();
+        private static readonly string[] DefaultUsings = new string[]
+        {
+            "System",
+            "System.IO",
+            "System.Linq",
+            "System.Text",
+            "System.Collections",
+            "System.Collections.Generic",
+            "Autodesk.Revit.DB",
+            "Autodesk.Revit.DB.Architecture",
+            "Autodesk.Revit.DB.Structure",
+            "Autodesk.Revit.UI",
+            "Autodesk.Revit.ApplicationServices",
+            "Revit2018Bridge"
+        };
+
+        public string GetName() { return "Revit2018Bridge v2.0 ExternalEventHandler"; }
+
+        public void Execute(UIApplication uiapp)
+        {
+            BridgeJob job;
+            while (Queue.TryDequeue(out job))
+            {
+                var sw = Stopwatch.StartNew();
+                try
+                {
+                    job.Result = Dispatch(uiapp, job.Route, job.Payload ?? new Dictionary<string, object>());
+                    if (job.Result == null) job.Result = new Dictionary<string, object>();
+                    job.Result["duration_ms"] = Math.Round(sw.Elapsed.TotalMilliseconds, 1);
+                }
+                catch (Exception ex)
+                {
+                    job.StatusCode = 500;
+                    job.Result = new Dictionary<string, object>
+                    {
+                        { "ok", false },
+                        { "error", ex.Message },
+                        { "traceback", ex.ToString() },
+                        { "duration_ms", Math.Round(sw.Elapsed.TotalMilliseconds, 1) }
+                    };
+                }
+                finally
+                {
+                    job.Done.Set();
+                }
+            }
+        }
+
+        private Dictionary<string, object> Dispatch(UIApplication uiapp, string route, Dictionary<string, object> payload)
+        {
+            UIDocument uidoc = uiapp.ActiveUIDocument;
+            Document doc = uidoc != null ? uidoc.Document : null;
+
+            switch (route)
+            {
+                case "/health": return HandleHealth(uiapp, uidoc, doc);
+                case "/summary": return HandleSummary(uidoc, doc);
+                case "/open_doc": return HandleOpenDoc(uiapp, payload);
+                case "/query_elements": return HandleQueryElements(doc, payload);
+                case "/inspect_rfa": return HandleInspectRfa(uiapp, payload);
+                case "/load_family": return HandleLoadFamily(doc, payload);
+                case "/place_furniture": return HandlePlaceFurniture(doc, payload);
+                case "/cut_floor_opening": return HandleCutFloorOpening(doc, payload);
+                case "/export_view": return HandleExportView(uidoc, doc, payload);
+                case "/switch_view": return HandleSwitchView(uidoc, doc, payload);
+                case "/exec": return HandleExec(uiapp, uidoc, doc, payload);
+                case "/save": return HandleSave(doc, payload);
+                default:
+                    return new Dictionary<string, object> { { "ok", false }, { "error", "Unknown route: " + route } };
+            }
+        }
+
+        private Dictionary<string, object> HandleHealth(UIApplication uiapp, UIDocument uidoc, Document doc)
+        {
+            var res = new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "bridge", "Revit2018Bridge" },
+                { "version", "2.0.0" },
+                { "revit_version", uiapp.Application.VersionName },
+                { "revit_build", uiapp.Application.VersionBuild },
+                { "has_document", doc != null }
+            };
+            if (doc != null)
+            {
+                res["doc_title"] = doc.Title;
+                res["doc_path"] = doc.PathName;
+                res["is_workshared"] = doc.IsWorkshared;
+                res["is_family"] = doc.IsFamilyDocument;
+                if (uidoc != null && uidoc.ActiveView != null)
+                {
+                    res["active_view"] = uidoc.ActiveView.Name;
+                    res["active_view_id"] = uidoc.ActiveView.Id.IntegerValue;
+                    res["active_view_type"] = uidoc.ActiveView.ViewType.ToString();
+                }
+            }
+            return res;
+        }
+
+        private Dictionary<string, object> HandleOpenDoc(UIApplication uiapp, Dictionary<string, object> payload)
+        {
+            string path = GetString(payload, "path", null);
+            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                return new Dictionary<string, object> { { "ok", false }, { "error", "File not found: " + (path ?? "") } };
+
+            UIDocument uid = uiapp.OpenAndActivateDocument(path);
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "doc_title", uid.Document.Title },
+                { "doc_path", uid.Document.PathName },
+                { "active_view", uid.ActiveView != null ? uid.ActiveView.Name : null }
+            };
+        }
+
+        private Dictionary<string, object> HandleSummary(UIDocument uidoc, Document doc)
+        {
+            if (doc == null)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "No active document." } };
+
+            var levels = new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>()
+                .OrderBy(l => l.Elevation)
+                .Select(l => new Dictionary<string, object>
+                {
+                    { "id", l.Id.IntegerValue },
+                    { "name", l.Name },
+                    { "elevation_mm", RevitHelpers.ToMM(l.Elevation) }
+                }).ToList();
+
+            var grids = new FilteredElementCollector(doc).OfClass(typeof(Grid)).Cast<Grid>()
+                .Select(g =>
+                {
+                    var c = g.Curve;
+                    var p0 = c.GetEndPoint(0);
+                    var p1 = c.GetEndPoint(1);
+                    return new Dictionary<string, object>
+                    {
+                        { "id", g.Id.IntegerValue },
+                        { "name", g.Name },
+                        { "p0_mm", new double[] { RevitHelpers.ToMM(p0.X), RevitHelpers.ToMM(p0.Y) } },
+                        { "p1_mm", new double[] { RevitHelpers.ToMM(p1.X), RevitHelpers.ToMM(p1.Y) } }
+                    };
+                }).ToList();
+
+            var views = new FilteredElementCollector(doc).OfClass(typeof(View)).Cast<View>()
+                .Where(v => !v.IsTemplate && v.CanBePrinted)
+                .Select(v => new Dictionary<string, object>
+                {
+                    { "id", v.Id.IntegerValue },
+                    { "name", v.Name },
+                    { "type", v.ViewType.ToString() }
+                }).ToList();
+
+            var counts = new Dictionary<string, int>
+            {
+                { "walls", CountCat(doc, BuiltInCategory.OST_Walls) },
+                { "floors", CountCat(doc, BuiltInCategory.OST_Floors) },
+                { "doors", CountCat(doc, BuiltInCategory.OST_Doors) },
+                { "windows", CountCat(doc, BuiltInCategory.OST_Windows) },
+                { "stairs", CountCat(doc, BuiltInCategory.OST_Stairs) },
+                { "railings", CountCat(doc, BuiltInCategory.OST_StairsRailing) },
+                { "roofs", CountCat(doc, BuiltInCategory.OST_Roofs) },
+                { "columns", CountCat(doc, BuiltInCategory.OST_Columns) + CountCat(doc, BuiltInCategory.OST_StructuralColumns) },
+                { "generic_models", CountCat(doc, BuiltInCategory.OST_GenericModel) },
+                { "floor_openings", CountCat(doc, BuiltInCategory.OST_FloorOpening) },
+                { "furniture", CountCat(doc, BuiltInCategory.OST_Furniture) },
+                { "plumbing_fixtures", CountCat(doc, BuiltInCategory.OST_PlumbingFixtures) },
+                { "lighting_fixtures", CountCat(doc, BuiltInCategory.OST_LightingFixtures) }
+            };
+
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "doc_title", doc.Title },
+                { "doc_path", doc.PathName },
+                { "active_view", uidoc != null && uidoc.ActiveView != null ? uidoc.ActiveView.Name : null },
+                { "active_view_type", uidoc != null && uidoc.ActiveView != null ? uidoc.ActiveView.ViewType.ToString() : null },
+                { "levels", levels },
+                { "grids", grids },
+                { "views", views },
+                { "counts", counts }
+            };
+        }
+
+        private Dictionary<string, object> HandleQueryElements(Document doc, Dictionary<string, object> payload)
+        {
+            if (doc == null)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "No active document." } };
+
+            string levelName = GetString(payload, "level", null);
+            Level targetLevel = !string.IsNullOrEmpty(levelName) ? RevitHelpers.GetLevel(doc, levelName) : null;
+            int targetLevelId = targetLevel != null ? targetLevel.Id.IntegerValue : -1;
+
+            var catMap = new Dictionary<string, BuiltInCategory>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "Walls", BuiltInCategory.OST_Walls },
+                { "Floors", BuiltInCategory.OST_Floors },
+                { "Doors", BuiltInCategory.OST_Doors },
+                { "Windows", BuiltInCategory.OST_Windows },
+                { "Stairs", BuiltInCategory.OST_Stairs },
+                { "Railings", BuiltInCategory.OST_StairsRailing },
+                { "Roofs", BuiltInCategory.OST_Roofs },
+                { "GenericModels", BuiltInCategory.OST_GenericModel },
+                { "FloorOpenings", BuiltInCategory.OST_FloorOpening },
+                { "Furniture", BuiltInCategory.OST_Furniture },
+                { "PlumbingFixtures", BuiltInCategory.OST_PlumbingFixtures },
+                { "LightingFixtures", BuiltInCategory.OST_LightingFixtures }
+            };
+
+            var reqCats = new List<string>();
+            if (payload.ContainsKey("categories") && payload["categories"] is System.Collections.IEnumerable)
+            {
+                foreach (var c in (System.Collections.IEnumerable)payload["categories"])
+                    if (c != null) reqCats.Add(c.ToString());
+            }
+            if (reqCats.Count == 0)
+                reqCats.AddRange(new[] { "Walls", "Floors", "Doors", "Windows", "Railings", "Furniture", "PlumbingFixtures" });
+
+            var data = new Dictionary<string, object>();
+            foreach (var cname in reqCats)
+            {
+                BuiltInCategory bic;
+                if (!catMap.TryGetValue(cname, out bic)) continue;
+                var list = new List<object>();
+                foreach (Element e in new FilteredElementCollector(doc).OfCategory(bic).WhereElementIsNotElementType())
+                {
+                    // Level filter
+                    if (targetLevelId > 0)
+                    {
+                        int eid = e.LevelId != null ? e.LevelId.IntegerValue : -1;
+                        if (eid != targetLevelId)
+                        {
+                            var bp = e.get_Parameter(BuiltInParameter.WALL_BASE_CONSTRAINT);
+                            if (bp == null || bp.AsElementId().IntegerValue != targetLevelId)
+                            {
+                                var bbChk = e.get_BoundingBox(null);
+                                if (bbChk == null || Math.Abs(bbChk.Min.Z - targetLevel.Elevation) > RevitHelpers.MM(400.0))
+                                    continue;
+                            }
+                        }
+                    }
+
+                    var item = new Dictionary<string, object>
+                    {
+                        { "id", e.Id.IntegerValue },
+                        { "name", e.Name }
+                    };
+                    var bb = e.get_BoundingBox(null);
+                    if (bb != null)
+                    {
+                        item["min_mm"] = new double[] { RevitHelpers.ToMM(bb.Min.X), RevitHelpers.ToMM(bb.Min.Y), RevitHelpers.ToMM(bb.Min.Z) };
+                        item["max_mm"] = new double[] { RevitHelpers.ToMM(bb.Max.X), RevitHelpers.ToMM(bb.Max.Y), RevitHelpers.ToMM(bb.Max.Z) };
+                    }
+                    var w = e as Wall;
+                    if (w != null)
+                    {
+                        item["type"] = w.WallType.Name;
+                        item["width_mm"] = RevitHelpers.ToMM(w.Width);
+                        item["orientation"] = new double[] { Math.Round(w.Orientation.X, 2), Math.Round(w.Orientation.Y, 2) };
+                        var lc = w.Location as LocationCurve;
+                        if (lc != null)
+                        {
+                            var p0 = lc.Curve.GetEndPoint(0);
+                            var p1 = lc.Curve.GetEndPoint(1);
+                            item["p0_mm"] = new double[] { RevitHelpers.ToMM(p0.X), RevitHelpers.ToMM(p0.Y) };
+                            item["p1_mm"] = new double[] { RevitHelpers.ToMM(p1.X), RevitHelpers.ToMM(p1.Y) };
+                        }
+                        var tp = w.get_Parameter(BuiltInParameter.WALL_HEIGHT_TYPE);
+                        item["top_level_id"] = tp != null ? tp.AsElementId().IntegerValue : -1;
+                    }
+                    var f = e as Floor;
+                    if (f != null)
+                    {
+                        item["type"] = f.FloorType.Name;
+                        var po = f.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM);
+                        if (po != null) item["offset_mm"] = RevitHelpers.ToMM(po.AsDouble());
+                        var pa = f.get_Parameter(BuiltInParameter.HOST_AREA_COMPUTED);
+                        if (pa != null) item["area_m2"] = Math.Round(pa.AsDouble() * 0.092903, 3);
+                    }
+                    var fi = e as FamilyInstance;
+                    if (fi != null)
+                    {
+                        item["family"] = fi.Symbol.FamilyName;
+                        item["type"] = fi.Symbol.Name;
+                        var tm = fi.Symbol.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
+                        if (tm != null && !string.IsNullOrEmpty(tm.AsString())) item["type_mark"] = tm.AsString();
+                        if (fi.Host != null) item["host_id"] = fi.Host.Id.IntegerValue;
+                        if (fi.FacingOrientation != null)
+                            item["facing"] = new double[] { Math.Round(fi.FacingOrientation.X, 2), Math.Round(fi.FacingOrientation.Y, 2) };
+                        var lp = fi.Location as LocationPoint;
+                        if (lp != null)
+                            item["pt_mm"] = new double[] { RevitHelpers.ToMM(lp.Point.X), RevitHelpers.ToMM(lp.Point.Y), RevitHelpers.ToMM(lp.Point.Z) };
+                        var ps = fi.get_Parameter(BuiltInParameter.INSTANCE_SILL_HEIGHT_PARAM);
+                        if (ps != null) item["sill_mm"] = RevitHelpers.ToMM(ps.AsDouble());
+                    }
+                    list.Add(item);
+                }
+                data[cname] = list;
+            }
+
+            return new Dictionary<string, object> { { "ok", true }, { "level", levelName }, { "elements", data } };
+        }
+
+        private Dictionary<string, object> HandleInspectRfa(UIApplication uiapp, Dictionary<string, object> payload)
+        {
+            string path = GetString(payload, "path", null);
+            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                return new Dictionary<string, object> { { "ok", false }, { "error", "RFA not found: " + (path ?? "") } };
+
+            string txtCatalog = Path.ChangeExtension(path, ".txt");
+            var forms = new List<object>();
+            var fparams = new Dictionary<string, object>();
+            string catName = "";
+            string placement = "";
+
+            Document fdoc = uiapp.Application.OpenDocumentFile(path);
+            try
+            {
+                Family ofam = fdoc.OwnerFamily;
+                catName = ofam != null && ofam.FamilyCategory != null ? ofam.FamilyCategory.Name : "";
+                placement = ofam != null ? ofam.FamilyPlacementType.ToString() : "";
+
+                foreach (Element e in new FilteredElementCollector(fdoc).WhereElementIsNotElementType())
+                {
+                    string cls = e.GetType().Name;
+                    if (cls == "Extrusion" || cls == "Sweep" || cls == "Blend" || cls == "SweptBlend" || cls == "Revolution" || cls == "FreeFormElement")
+                    {
+                        var bb = e.get_BoundingBox(null);
+                        string matName = null;
+                        var pm = e.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+                        if (pm != null && pm.AsElementId().IntegerValue > 0)
+                        {
+                            var m = fdoc.GetElement(pm.AsElementId());
+                            if (m != null) matName = m.Name;
+                        }
+                        forms.Add(new Dictionary<string, object>
+                        {
+                            { "id", e.Id.IntegerValue },
+                            { "class", cls },
+                            { "material", matName },
+                            { "min_mm", bb != null ? new double[] { RevitHelpers.ToMM(bb.Min.X), RevitHelpers.ToMM(bb.Min.Y), RevitHelpers.ToMM(bb.Min.Z) } : null },
+                            { "max_mm", bb != null ? new double[] { RevitHelpers.ToMM(bb.Max.X), RevitHelpers.ToMM(bb.Max.Y), RevitHelpers.ToMM(bb.Max.Z) } : null }
+                        });
+                    }
+                }
+
+                FamilyManager fm = fdoc.FamilyManager;
+                foreach (FamilyParameter fp in fm.Parameters)
+                {
+                    if (fp.StorageType == StorageType.Double || fp.StorageType == StorageType.Integer)
+                    {
+                        object val = null;
+                        if (fm.CurrentType != null)
+                        {
+                            try
+                            {
+                                if (fp.StorageType == StorageType.Double) val = RevitHelpers.ToMM(fm.CurrentType.AsDouble(fp).GetValueOrDefault());
+                                else val = fm.CurrentType.AsInteger(fp);
+                            }
+                            catch { }
+                        }
+                        fparams[fp.Definition.Name] = new Dictionary<string, object>
+                        {
+                            { "instance", fp.IsInstance },
+                            { "storage", fp.StorageType.ToString() },
+                            { "val", val }
+                        };
+                    }
+                }
+            }
+            finally
+            {
+                fdoc.Close(false);
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "path", path },
+                { "has_txt_catalog", File.Exists(txtCatalog) },
+                { "category", catName },
+                { "placement_type", placement },
+                { "forms_count", forms.Count },
+                { "forms", forms },
+                { "params", fparams }
+            };
+        }
+
+        private Dictionary<string, object> HandleLoadFamily(Document doc, Dictionary<string, object> payload)
+        {
+            if (doc == null)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "No active document." } };
+
+            string path = GetString(payload, "path", null);
+            string symName = GetString(payload, "symbol_name", null);
+            bool overwrite = GetBool(payload, "overwrite", false);
+            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                return new Dictionary<string, object> { { "ok", false }, { "error", "RFA file not found: " + (path ?? "") } };
+
+            BridgeFailurePreprocessor pre;
+            Family fam = null;
+            using (var tx = RevitHelpers.StartSafeTx(doc, "Bridge LoadFamily", out pre))
+            {
+                fam = RevitHelpers.SafeLoadFamily(doc, path, symName, overwrite);
+                if (tx.GetStatus() == TransactionStatus.Started)
+                    tx.Commit();
+            }
+
+            if (fam == null)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "Failed to load family." }, { "warnings", pre.Warnings }, { "failure_errors", pre.Errors } };
+
+            var syms = new List<object>();
+            foreach (ElementId sid in fam.GetFamilySymbolIds())
+            {
+                var s = doc.GetElement(sid) as FamilySymbol;
+                if (s == null) continue;
+                var dp = new Dictionary<string, object>();
+                foreach (Parameter p in s.Parameters)
+                {
+                    if (!p.IsReadOnly && (p.StorageType == StorageType.Double || p.StorageType == StorageType.Integer))
+                        dp[p.Definition.Name] = p.StorageType == StorageType.Double ? (object)RevitHelpers.ToMM(p.AsDouble()) : p.AsInteger();
+                }
+                syms.Add(new Dictionary<string, object> { { "id", s.Id.IntegerValue }, { "name", s.Name }, { "writable_params", dp } });
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "family", fam.Name },
+                { "placement_type", fam.FamilyPlacementType.ToString() },
+                { "category", fam.FamilyCategory != null ? fam.FamilyCategory.Name : "" },
+                { "symbols", syms },
+                { "warnings", pre.Warnings }
+            };
+        }
+
+        private Dictionary<string, object> HandlePlaceFurniture(Document doc, Dictionary<string, object> payload)
+        {
+            if (doc == null)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "No active document." } };
+
+            int symId = GetInt(payload, "symbol_id", -1);
+            string levelName = GetString(payload, "level", "F2");
+            string newTypeName = GetString(payload, "new_type_name", null);
+            int hostWallId = GetInt(payload, "host_wall_id", -1);
+            double elevMm = GetDouble(payload, "elevation_mm", 0.0);
+            double rotateDeg = GetDouble(payload, "rotate_deg", 0.0);
+
+            Level lvl = RevitHelpers.GetLevel(doc, levelName);
+            if (lvl == null)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "Level not found: " + levelName } };
+
+            BridgeFailurePreprocessor pre;
+            FamilyInstance fi = null;
+            using (var tx = RevitHelpers.StartSafeTx(doc, "Bridge PlaceFurniture", out pre))
+            {
+                FamilySymbol sym = RevitHelpers.DupOrGet(doc, symId, newTypeName);
+                if (sym == null)
+                {
+                    tx.RollBack();
+                    return new Dictionary<string, object> { { "ok", false }, { "error", "Symbol not found: " + symId } };
+                }
+
+                if (payload.ContainsKey("params_mm") && payload["params_mm"] is Dictionary<string, object>)
+                {
+                    var pm = (Dictionary<string, object>)payload["params_mm"];
+                    foreach (var kv in pm)
+                    {
+                        double v;
+                        if (kv.Value != null && double.TryParse(kv.Value.ToString(), out v))
+                            RevitHelpers.SetMM(sym, kv.Key, v);
+                    }
+                }
+                doc.Regenerate();
+
+                double initX = GetDouble(payload, "x_mm", 0.0);
+                double initY = GetDouble(payload, "y_mm", 0.0);
+                if (hostWallId > 0)
+                {
+                    var wall = doc.GetElement(new ElementId(hostWallId)) as Wall;
+                    fi = doc.Create.NewFamilyInstance(RevitHelpers.PT(initX, initY, lvl.Elevation * 304.8), sym, wall, lvl, StructuralType.NonStructural);
+                }
+                else
+                {
+                    fi = doc.Create.NewFamilyInstance(RevitHelpers.PT(initX, initY, 0.0), sym, lvl, StructuralType.NonStructural);
+                }
+                doc.Regenerate();
+
+                if (Math.Abs(elevMm) > 0.01)
+                {
+                    var pe = fi.get_Parameter(BuiltInParameter.INSTANCE_ELEVATION_PARAM);
+                    if (pe != null && !pe.IsReadOnly) pe.Set(RevitHelpers.MM(elevMm));
+                }
+
+                if (payload.ContainsKey("facing") && payload["facing"] is System.Collections.IEnumerable)
+                {
+                    var arr = new List<double>();
+                    foreach (var x in (System.Collections.IEnumerable)payload["facing"])
+                    {
+                        double v;
+                        if (x != null && double.TryParse(x.ToString(), out v)) arr.Add(v);
+                    }
+                    if (arr.Count >= 2 && hostWallId <= 0)
+                        RevitHelpers.RotateToFacing(doc, fi, arr[0], arr[1]);
+                }
+
+                if (Math.Abs(rotateDeg) > 0.01 && hostWallId <= 0)
+                    RevitHelpers.RotateDeg(doc, fi, rotateDeg);
+
+                if (payload.ContainsKey("snap") && payload["snap"] is Dictionary<string, object>)
+                {
+                    var sn = (Dictionary<string, object>)payload["snap"];
+                    RevitHelpers.SnapBox(doc, fi,
+                        GetNullableDouble(sn, "min_x"), GetNullableDouble(sn, "max_x"), GetNullableDouble(sn, "cx"),
+                        GetNullableDouble(sn, "min_y"), GetNullableDouble(sn, "max_y"), GetNullableDouble(sn, "cy"));
+                }
+
+                if (tx.GetStatus() == TransactionStatus.Started)
+                {
+                    doc.Regenerate();
+                    tx.Commit();
+                }
+            }
+
+            if (pre.Errors.Count > 0 || fi == null)
+                return new Dictionary<string, object> { { "ok", false }, { "failure_errors", pre.Errors }, { "warnings", pre.Warnings } };
+
+            var bb = fi.get_BoundingBox(null);
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "id", fi.Id.IntegerValue },
+                { "facing", fi.FacingOrientation != null ? new double[] { Math.Round(fi.FacingOrientation.X, 2), Math.Round(fi.FacingOrientation.Y, 2) } : null },
+                { "min_mm", bb != null ? new double[] { RevitHelpers.ToMM(bb.Min.X), RevitHelpers.ToMM(bb.Min.Y), RevitHelpers.ToMM(bb.Min.Z) } : null },
+                { "max_mm", bb != null ? new double[] { RevitHelpers.ToMM(bb.Max.X), RevitHelpers.ToMM(bb.Max.Y), RevitHelpers.ToMM(bb.Max.Z) } : null },
+                { "size_mm", bb != null ? new double[] { RevitHelpers.ToMM(bb.Max.X - bb.Min.X), RevitHelpers.ToMM(bb.Max.Y - bb.Min.Y), RevitHelpers.ToMM(bb.Max.Z - bb.Min.Z) } : null },
+                { "warnings", pre.Warnings }
+            };
+        }
+
+        private Dictionary<string, object> HandleCutFloorOpening(Document doc, Dictionary<string, object> payload)
+        {
+            if (doc == null)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "No active document." } };
+
+            int floorId = GetInt(payload, "floor_id", -1);
+            var floor = doc.GetElement(new ElementId(floorId)) as Floor;
+            if (floor == null)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "Floor not found: " + floorId } };
+
+            double minX = GetDouble(payload, "min_x_mm", 0);
+            double maxX = GetDouble(payload, "max_x_mm", 0);
+            double minY = GetDouble(payload, "min_y_mm", 0);
+            double maxY = GetDouble(payload, "max_y_mm", 0);
+            bool replace = GetBool(payload, "replace_existing", false);
+
+            var pa0 = floor.get_Parameter(BuiltInParameter.HOST_AREA_COMPUTED);
+            double areaBefore = pa0 != null ? Math.Round(pa0.AsDouble() * 0.092903, 3) : -1;
+
+            BridgeFailurePreprocessor pre;
+            Opening op = null;
+            using (var tx = RevitHelpers.StartSafeTx(doc, "Bridge CutFloorOpening", out pre))
+            {
+                if (replace)
+                {
+                    var oldIds = new FilteredElementCollector(doc).OfCategory(BuiltInCategory.OST_FloorOpening)
+                        .WhereElementIsNotElementType().Cast<Opening>()
+                        .Where(o => o.Host != null && o.Host.Id.IntegerValue == floorId)
+                        .Select(o => o.Id).ToList();
+                    foreach (var oid in oldIds) doc.Delete(oid);
+                    doc.Regenerate();
+                }
+
+                var bb = floor.get_BoundingBox(null);
+                double zMm = bb != null ? bb.Max.Z * 304.8 : 0.0;
+                var ca = new CurveArray();
+                var p0 = RevitHelpers.PT(minX, minY, zMm);
+                var p1 = RevitHelpers.PT(maxX, minY, zMm);
+                var p2 = RevitHelpers.PT(maxX, maxY, zMm);
+                var p3 = RevitHelpers.PT(minX, maxY, zMm);
+                ca.Append(Line.CreateBound(p0, p1));
+                ca.Append(Line.CreateBound(p1, p2));
+                ca.Append(Line.CreateBound(p2, p3));
+                ca.Append(Line.CreateBound(p3, p0));
+
+                op = doc.Create.NewOpening(floor, ca, true);
+                if (tx.GetStatus() == TransactionStatus.Started)
+                {
+                    doc.Regenerate();
+                    tx.Commit();
+                }
+            }
+
+            var pa1 = floor.get_Parameter(BuiltInParameter.HOST_AREA_COMPUTED);
+            double areaAfter = pa1 != null ? Math.Round(pa1.AsDouble() * 0.092903, 3) : -1;
+
+            return new Dictionary<string, object>
+            {
+                { "ok", pre.Errors.Count == 0 && op != null },
+                { "opening_id", op != null ? op.Id.IntegerValue : -1 },
+                { "area_before_m2", areaBefore },
+                { "area_after_m2", areaAfter },
+                { "area_cut_m2", Math.Round(areaBefore - areaAfter, 3) },
+                { "warnings", pre.Warnings },
+                { "failure_errors", pre.Errors }
+            };
+        }
+
+        private Dictionary<string, object> HandleSwitchView(UIDocument uidoc, Document doc, Dictionary<string, object> payload)
+        {
+            if (doc == null || uidoc == null)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "No active document." } };
+
+            View target = RevitHelpers.FindView(doc, GetString(payload, "view_name", null), GetString(payload, "view_type", null), GetInt(payload, "view_id", -1));
+            if (target == null)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "View not found." } };
+
+            uidoc.ActiveView = target;
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "active_view", target.Name },
+                { "active_view_id", target.Id.IntegerValue },
+                { "active_view_type", target.ViewType.ToString() }
+            };
+        }
+
+        private Dictionary<string, object> ExportOneView(UIDocument uidoc, Document doc, string viewName, string viewType, int viewId, string outPath, int widthPx)
+        {
+            View target = RevitHelpers.FindView(doc, viewName, viewType, viewId);
+            if (target == null && uidoc != null) target = uidoc.ActiveView;
+            if (target == null)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "View not found: " + (viewName ?? "") } };
+
+            if (string.IsNullOrEmpty(outPath))
+            {
+                string tmpDir = Path.Combine(Path.GetTempPath(), "Revit2018Bridge_Views");
+                Directory.CreateDirectory(tmpDir);
+                outPath = Path.Combine(tmpDir, SanitizeFileName(target.Name) + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss_fff") + ".png");
+            }
+            else
+            {
+                string dir = Path.GetDirectoryName(outPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            }
+
+            string baseNoExt = Path.Combine(Path.GetDirectoryName(outPath), Path.GetFileNameWithoutExtension(outPath));
+            var opts = new ImageExportOptions
+            {
+                FilePath = baseNoExt,
+                HLRandWFViewsFileType = ImageFileType.PNG,
+                ShadowViewsFileType = ImageFileType.PNG,
+                ImageResolution = ImageResolution.DPI_150,
+                FitDirection = FitDirectionType.Horizontal,
+                PixelSize = widthPx,
+                ZoomType = ZoomFitType.FitToPage,
+                ExportRange = ExportRange.SetOfViews
+            };
+            opts.SetViewsAndSheets(new List<ElementId> { target.Id });
+
+            string dirPath = Path.GetDirectoryName(baseNoExt);
+            string prefix = Path.GetFileName(baseNoExt);
+            var before = new HashSet<string>(Directory.GetFiles(dirPath, prefix + "*.png"));
+
+            doc.ExportImage(opts);
+
+            var after = Directory.GetFiles(dirPath, prefix + "*.png")
+                .OrderByDescending(f => File.GetLastWriteTimeUtc(f)).ToList();
+            string exported = after.FirstOrDefault(f => !before.Contains(f)) ?? after.FirstOrDefault();
+
+            if (!string.IsNullOrEmpty(exported) && !string.Equals(exported, outPath, StringComparison.OrdinalIgnoreCase))
+            {
+                if (File.Exists(outPath)) File.Delete(outPath);
+                File.Move(exported, outPath);
+                exported = outPath;
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "ok", !string.IsNullOrEmpty(exported) && File.Exists(exported) },
+                { "view_name", target.Name },
+                { "view_id", target.Id.IntegerValue },
+                { "view_type", target.ViewType.ToString() },
+                { "file_path", exported }
+            };
+        }
+
+        private Dictionary<string, object> HandleExportView(UIDocument uidoc, Document doc, Dictionary<string, object> payload)
+        {
+            if (doc == null)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "No active document." } };
+
+            int widthPx = GetInt(payload, "width_px", 1600);
+            if (payload.ContainsKey("views") && payload["views"] is System.Collections.IEnumerable)
+            {
+                string outDir = GetString(payload, "out_dir", Path.Combine(Path.GetTempPath(), "Revit2018Bridge_Views"));
+                Directory.CreateDirectory(outDir);
+                var results = new List<object>();
+                foreach (var item in (System.Collections.IEnumerable)payload["views"])
+                {
+                    string vn = null, vt = null, op = null;
+                    int vid = -1;
+                    if (item is string)
+                    {
+                        vn = (string)item;
+                        op = Path.Combine(outDir, SanitizeFileName(vn) + ".png");
+                    }
+                    else if (item is Dictionary<string, object>)
+                    {
+                        var d = (Dictionary<string, object>)item;
+                        vn = GetString(d, "view_name", null);
+                        vt = GetString(d, "view_type", null);
+                        vid = GetInt(d, "view_id", -1);
+                        op = GetString(d, "out_path", Path.Combine(outDir, SanitizeFileName((vn ?? "view") + (vt != null ? "_" + vt : "")) + ".png"));
+                    }
+                    results.Add(ExportOneView(uidoc, doc, vn, vt, vid, op, widthPx));
+                }
+                return new Dictionary<string, object> { { "ok", true }, { "exported", results } };
+            }
+
+            return ExportOneView(uidoc, doc,
+                GetString(payload, "view_name", null),
+                GetString(payload, "view_type", null),
+                GetInt(payload, "view_id", -1),
+                GetString(payload, "out_path", null),
+                widthPx);
+        }
+
+        private Dictionary<string, object> HandleSave(Document doc, Dictionary<string, object> payload)
+        {
+            if (doc == null)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "No active document." } };
+
+            string savePath = GetString(payload, "path", null);
+            if (!string.IsNullOrEmpty(savePath))
+                doc.SaveAs(savePath, new SaveAsOptions { OverwriteExistingFile = true });
+            else
+                doc.Save();
+
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "path", doc.PathName },
+                { "saved_at", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") }
+            };
+        }
+
+        private Dictionary<string, object> HandleExec(UIApplication uiapp, UIDocument uidoc, Document doc, Dictionary<string, object> payload)
+        {
+            string code = GetString(payload, "code", null);
+            if (string.IsNullOrEmpty(code))
+                return new Dictionary<string, object> { { "ok", false }, { "error", "Missing 'code' field." } };
+
+            string txMode = GetString(payload, "transaction", "none");
+            string txName = GetString(payload, "transaction_name", "Revit2018Bridge Exec");
+            Dictionary<string, object> args = payload.ContainsKey("args") && payload["args"] is Dictionary<string, object>
+                ? (Dictionary<string, object>)payload["args"]
+                : new Dictionary<string, object>();
+
+            var usings = new List<string>(DefaultUsings);
+            if (payload.ContainsKey("extra_usings") && payload["extra_usings"] is System.Collections.IEnumerable)
+            {
+                foreach (var u in (System.Collections.IEnumerable)payload["extra_usings"])
+                    if (u != null && !usings.Contains(u.ToString())) usings.Add(u.ToString());
+            }
+            string extraClasses = GetString(payload, "extra_classes", "");
+
+            var sb = new StringBuilder();
+            foreach (var u in usings) sb.AppendLine("using " + u + ";");
+            sb.AppendLine("namespace Revit2018BridgeDynamic {");
+            if (!string.IsNullOrEmpty(extraClasses)) sb.AppendLine(extraClasses);
+            sb.AppendLine("  public class ScriptRunner {");
+            sb.AppendLine("    public List<string> Logs = new List<string>();");
+            sb.AppendLine("    private Document _doc;");
+            sb.AppendLine("    public void Log(object msg) { Logs.Add(msg == null ? \"null\" : msg.ToString()); }");
+            sb.AppendLine("    public double MM(double mm) { return RevitHelpers.MM(mm); }");
+            sb.AppendLine("    public double ToMM(double ft) { return RevitHelpers.ToMM(ft); }");
+            sb.AppendLine("    public XYZ PT(double x_mm, double y_mm, double z_mm = 0.0) { return RevitHelpers.PT(x_mm, y_mm, z_mm); }");
+            sb.AppendLine("    public Level GetLevel(string name) { return RevitHelpers.GetLevel(_doc, name); }");
+            sb.AppendLine("    public View GetView(string name, string viewType = null) { return RevitHelpers.FindView(_doc, name, viewType, -1); }");
+            sb.AppendLine("    public FamilySymbol DupOrGet(int baseId, string newName) { return RevitHelpers.DupOrGet(_doc, baseId, newName); }");
+            sb.AppendLine("    public bool SetMM(Element e, string p, double mm) { return RevitHelpers.SetMM(e, p, mm); }");
+            sb.AppendLine("    public Dictionary<string, object> SolidBBoxMM(Element e) { return RevitHelpers.SolidBBoxMM(e); }");
+            sb.AppendLine("    public void RotateToFacing(FamilyInstance fi, double tx, double ty) { RevitHelpers.RotateToFacing(_doc, fi, tx, ty); }");
+            sb.AppendLine("    public void RotateDeg(Element el, double deg) { RevitHelpers.RotateDeg(_doc, el, deg); }");
+            sb.AppendLine("    public void SnapBox(Element el, double? minX, double? maxX, double? cx, double? minY, double? maxY, double? cy) { RevitHelpers.SnapBox(_doc, el, minX, maxX, cx, minY, maxY, cy); }");
+            sb.AppendLine("    public void FlipWallKeepHosted(Wall w) { RevitHelpers.FlipWallKeepHosted(_doc, w); }");
+            sb.AppendLine("    public Family SafeLoadFamily(string path, string sym = null, bool overwrite = false) { return RevitHelpers.SafeLoadFamily(_doc, path, sym, overwrite); }");
+            sb.AppendLine("    public object Run(UIApplication uiapp, UIDocument uidoc, Document doc, Dictionary<string, object> args) {");
+            sb.AppendLine("      _doc = doc;");
+            sb.AppendLine(code);
+            sb.AppendLine("      return null;");
+            sb.AppendLine("    }");
+            sb.AppendLine("  }");
+            sb.AppendLine("}");
+
+            var providerOpts = new Dictionary<string, string> { { "CompilerVersion", "v4.0" } };
+            using (var provider = new CSharpCodeProvider(providerOpts))
+            {
+                var cp = new CompilerParameters { GenerateInMemory = true, GenerateExecutable = false, TreatWarningsAsErrors = false };
+                cp.ReferencedAssemblies.Add("System.dll");
+                cp.ReferencedAssemblies.Add("System.Core.dll");
+                cp.ReferencedAssemblies.Add("Microsoft.CSharp.dll");
+                cp.ReferencedAssemblies.Add("System.Web.Extensions.dll");
+                cp.ReferencedAssemblies.Add(typeof(Document).Assembly.Location);
+                cp.ReferencedAssemblies.Add(typeof(UIApplication).Assembly.Location);
+                cp.ReferencedAssemblies.Add(typeof(RevitHelpers).Assembly.Location);
+
+                CompilerResults cr = provider.CompileAssemblyFromSource(cp, sb.ToString());
+                if (cr.Errors.HasErrors)
+                {
+                    var errs = new List<string>();
+                    foreach (CompilerError ce in cr.Errors)
+                        if (!ce.IsWarning) errs.Add(string.Format("Line {0}: [{1}] {2}", ce.Line, ce.ErrorNumber, ce.ErrorText));
+                    return new Dictionary<string, object> { { "ok", false }, { "compile_errors", errs }, { "error", "C# compilation failed." } };
+                }
+
+                Type runnerType = cr.CompiledAssembly.GetType("Revit2018BridgeDynamic.ScriptRunner");
+                object runner = Activator.CreateInstance(runnerType);
+                MethodInfo runMethod = runnerType.GetMethod("Run");
+                FieldInfo logsField = runnerType.GetField("Logs");
+
+                object retVal = null;
+                var warnings = new List<string>();
+                var failureErrors = new List<string>();
+
+                if (string.Equals(txMode, "auto", StringComparison.OrdinalIgnoreCase) && doc != null)
+                {
+                    BridgeFailurePreprocessor pre;
+                    using (var tx = RevitHelpers.StartSafeTx(doc, txName, out pre))
+                    {
+                        try
+                        {
+                            retVal = runMethod.Invoke(runner, new object[] { uiapp, uidoc, doc, args });
+                            if (tx.GetStatus() == TransactionStatus.Started)
+                            {
+                                doc.Regenerate();
+                                tx.Commit();
+                            }
+                            warnings = pre.Warnings;
+                            failureErrors = pre.Errors;
+                        }
+                        catch (TargetInvocationException tie)
+                        {
+                            if (tx.GetStatus() == TransactionStatus.Started) tx.RollBack();
+                            var inner = tie.InnerException ?? tie;
+                            return new Dictionary<string, object>
+                            {
+                                { "ok", false },
+                                { "error", inner.Message },
+                                { "traceback", inner.ToString() },
+                                { "logs", logsField.GetValue(runner) },
+                                { "warnings", pre.Warnings },
+                                { "failure_errors", pre.Errors }
+                            };
+                        }
+                    }
+                }
+                else
+                {
+                    try
+                    {
+                        retVal = runMethod.Invoke(runner, new object[] { uiapp, uidoc, doc, args });
+                    }
+                    catch (TargetInvocationException tie)
+                    {
+                        var inner = tie.InnerException ?? tie;
+                        return new Dictionary<string, object>
+                        {
+                            { "ok", false },
+                            { "error", inner.Message },
+                            { "traceback", inner.ToString() },
+                            { "logs", logsField.GetValue(runner) }
+                        };
+                    }
+                }
+
+                return new Dictionary<string, object>
+                {
+                    { "ok", failureErrors.Count == 0 },
+                    { "result", SanitizeForJson(retVal) },
+                    { "logs", logsField.GetValue(runner) },
+                    { "warnings", warnings },
+                    { "failure_errors", failureErrors }
+                };
+            }
+        }
+
+        private int CountCat(Document doc, BuiltInCategory bic)
+        {
+            return new FilteredElementCollector(doc).OfCategory(bic).WhereElementIsNotElementType().GetElementCount();
+        }
+
+        private object SanitizeForJson(object obj)
+        {
+            if (obj == null) return null;
+            if (obj is string || obj is bool || obj is int || obj is long || obj is double || obj is float || obj is decimal) return obj;
+            if (obj is ElementId) return ((ElementId)obj).IntegerValue;
+            if (obj is XYZ)
+            {
+                var p = (XYZ)obj;
+                return new double[] { RevitHelpers.ToMM(p.X), RevitHelpers.ToMM(p.Y), RevitHelpers.ToMM(p.Z) };
+            }
+            if (obj is IDictionary<string, object>)
+            {
+                var d = new Dictionary<string, object>();
+                foreach (var kv in (IDictionary<string, object>)obj) d[kv.Key] = SanitizeForJson(kv.Value);
+                return d;
+            }
+            if (obj is System.Collections.IDictionary)
+            {
+                var d = new Dictionary<string, object>();
+                foreach (System.Collections.DictionaryEntry de in (System.Collections.IDictionary)obj) d[de.Key.ToString()] = SanitizeForJson(de.Value);
+                return d;
+            }
+            if (obj is System.Collections.IEnumerable)
+            {
+                var list = new List<object>();
+                foreach (var item in (System.Collections.IEnumerable)obj) list.Add(SanitizeForJson(item));
+                return list;
+            }
+            return obj.ToString();
+        }
+
+        private static string GetString(Dictionary<string, object> d, string key, string def)
+        {
+            object val;
+            if (d != null && d.TryGetValue(key, out val) && val != null) return val.ToString();
+            return def;
+        }
+
+        private static int GetInt(Dictionary<string, object> d, string key, int def)
+        {
+            object val;
+            int res;
+            if (d != null && d.TryGetValue(key, out val) && val != null && int.TryParse(val.ToString(), out res)) return res;
+            return def;
+        }
+
+        private static double GetDouble(Dictionary<string, object> d, string key, double def)
+        {
+            object val;
+            double res;
+            if (d != null && d.TryGetValue(key, out val) && val != null && double.TryParse(val.ToString(), out res)) return res;
+            return def;
+        }
+
+        private static double? GetNullableDouble(Dictionary<string, object> d, string key)
+        {
+            object val;
+            double res;
+            if (d != null && d.TryGetValue(key, out val) && val != null && double.TryParse(val.ToString(), out res)) return res;
+            return null;
+        }
+
+        private static bool GetBool(Dictionary<string, object> d, string key, bool def)
+        {
+            object val;
+            bool res;
+            if (d != null && d.TryGetValue(key, out val) && val != null && bool.TryParse(val.ToString(), out res)) return res;
+            return def;
+        }
+
+        private static string SanitizeFileName(string name)
+        {
+            foreach (char c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
+            return name;
+        }
+    }
+
+    // =========================================================================
+    // 4. Pure-TCP HTTP Server (127.0.0.1:48884, zero admin / URLACL required)
+    // =========================================================================
+    public class BridgeApp : IExternalApplication
+    {
+        private TcpListener _listener;
+        private Thread _serverThread;
+        private volatile bool _running;
+        private BridgeEventHandler _handler;
+        private ExternalEvent _externalEvent;
+        private const int Port = 48884;
+
+        public Result OnStartup(UIControlledApplication application)
+        {
+            try
+            {
+                var selfAsm = Assembly.GetExecutingAssembly();
+                AppDomain.CurrentDomain.AssemblyResolve += (s, e) =>
+                {
+                    if (e.Name != null && e.Name.StartsWith("Revit2018Bridge")) return selfAsm;
+                    return null;
+                };
+                _handler = new BridgeEventHandler();
+                _externalEvent = ExternalEvent.Create(_handler);
+                _running = true;
+
+                _listener = new TcpListener(IPAddress.Loopback, Port);
+                _listener.Start();
+
+                _serverThread = new Thread(ListenLoop) { IsBackground = true, Name = "Revit2018Bridge_HTTP" };
+                _serverThread.Start();
+
+                WriteLog("Started Revit2018Bridge v2.0.0 on http://127.0.0.1:" + Port + "/");
+                return Result.Succeeded;
+            }
+            catch (Exception ex)
+            {
+                WriteLog("Startup error: " + ex.ToString());
+                return Result.Succeeded;
+            }
+        }
+
+        public Result OnShutdown(UIControlledApplication application)
+        {
+            _running = false;
+            try { if (_listener != null) _listener.Stop(); } catch { }
+            WriteLog("Stopped Revit2018Bridge v2.0.0.");
+            return Result.Succeeded;
+        }
+
+        private void ListenLoop()
+        {
+            while (_running)
+            {
+                TcpClient client = null;
+                try { client = _listener.AcceptTcpClient(); }
+                catch { if (!_running) break; continue; }
+                ThreadPool.QueueUserWorkItem(_ => HandleClient(client));
+            }
+        }
+
+        private void HandleClient(TcpClient client)
+        {
+            var serializer = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
+            using (client)
+            {
+                client.ReceiveTimeout = 20000;
+                client.SendTimeout = 20000;
+                using (var stream = client.GetStream())
+                {
+                    try
+                    {
+                        string route, body;
+                        if (!ReadHttpRequest(stream, out route, out body))
+                        {
+                            WriteHttpResponse(stream, 400, "{\"ok\":false,\"error\":\"Malformed HTTP request\"}");
+                            return;
+                        }
+
+                        route = route.Split('?')[0].TrimEnd('/').ToLowerInvariant();
+                        if (string.IsNullOrEmpty(route)) route = "/health";
+
+                        if (route == "/ping")
+                        {
+                            WriteHttpResponse(stream, 200, serializer.Serialize(new Dictionary<string, object>
+                            {
+                                { "ok", true }, { "bridge", "Revit2018Bridge" }, { "version", "2.0.0" }, { "port", Port }
+                            }));
+                            return;
+                        }
+
+                        Dictionary<string, object> payload = new Dictionary<string, object>();
+                        if (!string.IsNullOrWhiteSpace(body))
+                        {
+                            var parsed = serializer.DeserializeObject(body) as Dictionary<string, object>;
+                            if (parsed != null) payload = parsed;
+                        }
+
+                        int timeoutMs = 60000;
+                        if (payload.ContainsKey("timeout_ms") && payload["timeout_ms"] != null)
+                        {
+                            int t;
+                            if (int.TryParse(payload["timeout_ms"].ToString(), out t) && t > 1000) timeoutMs = t;
+                        }
+
+                        var job = new BridgeJob { Route = route, Payload = payload };
+                        _handler.Queue.Enqueue(job);
+                        ExternalEventRequest req = _externalEvent.Raise();
+
+                        if (req == ExternalEventRequest.Denied)
+                        {
+                            WriteHttpResponse(stream, 503, serializer.Serialize(new Dictionary<string, object>
+                            {
+                                { "ok", false }, { "error", "Revit rejected ExternalEvent (busy or shutting down)." }
+                            }));
+                            return;
+                        }
+
+                        if (!job.Done.Wait(timeoutMs))
+                        {
+                            WriteHttpResponse(stream, 504, serializer.Serialize(new Dictionary<string, object>
+                            {
+                                { "ok", false }, { "error", "Timed out waiting for Revit main thread (is a modal dialog open in Revit?)." }
+                            }));
+                            return;
+                        }
+
+                        WriteHttpResponse(stream, job.StatusCode, serializer.Serialize(job.Result));
+                    }
+                    catch (Exception ex)
+                    {
+                        try
+                        {
+                            WriteHttpResponse(stream, 500, serializer.Serialize(new Dictionary<string, object>
+                            {
+                                { "ok", false }, { "error", ex.Message }, { "traceback", ex.ToString() }
+                            }));
+                        }
+                        catch { }
+                    }
+                }
+            }
+        }
+
+        private bool ReadHttpRequest(NetworkStream stream, out string route, out string body)
+        {
+            route = "/"; body = "";
+            var ms = new MemoryStream();
+            var buf = new byte[4096];
+            int headerEnd = -1;
+            while (headerEnd < 0)
+            {
+                int n = stream.Read(buf, 0, buf.Length);
+                if (n <= 0) break;
+                ms.Write(buf, 0, n);
+                byte[] arr = ms.ToArray();
+                headerEnd = FindHeaderEnd(arr);
+                if (arr.Length > 64 * 1024 && headerEnd < 0) return false;
+            }
+            if (headerEnd < 0) return false;
+
+            byte[] all = ms.ToArray();
+            string headerText = Encoding.ASCII.GetString(all, 0, headerEnd);
+            string[] lines = headerText.Split(new[] { "\r\n" }, StringSplitOptions.None);
+            if (lines.Length == 0) return false;
+            string[] reqLine = lines[0].Split(' ');
+            if (reqLine.Length < 2) return false;
+            route = reqLine[1];
+
+            int contentLength = 0;
+            for (int i = 1; i < lines.Length; i++)
+            {
+                int idx = lines[i].IndexOf(':');
+                if (idx > 0 && string.Equals(lines[i].Substring(0, idx).Trim(), "Content-Length", StringComparison.OrdinalIgnoreCase))
+                    int.TryParse(lines[i].Substring(idx + 1).Trim(), out contentLength);
+            }
+
+            int bodyStart = headerEnd + 4;
+            int alreadyHave = all.Length - bodyStart;
+            if (contentLength > 0)
+            {
+                byte[] bodyBytes = new byte[contentLength];
+                int copyLen = Math.Min(alreadyHave, contentLength);
+                if (copyLen > 0) Buffer.BlockCopy(all, bodyStart, bodyBytes, 0, copyLen);
+                int offset = copyLen;
+                while (offset < contentLength)
+                {
+                    int n = stream.Read(bodyBytes, offset, contentLength - offset);
+                    if (n <= 0) break;
+                    offset += n;
+                }
+                body = Encoding.UTF8.GetString(bodyBytes, 0, offset);
+            }
+            return true;
+        }
+
+        private static int FindHeaderEnd(byte[] arr)
+        {
+            for (int i = 0; i <= arr.Length - 4; i++)
+                if (arr[i] == 13 && arr[i + 1] == 10 && arr[i + 2] == 13 && arr[i + 3] == 10) return i;
+            return -1;
+        }
+
+        private void WriteHttpResponse(NetworkStream stream, int statusCode, string json)
+        {
+            byte[] bodyBytes = Encoding.UTF8.GetBytes(json);
+            string reason = statusCode == 200 ? "OK" : (statusCode == 503 ? "Service Unavailable" : (statusCode == 504 ? "Gateway Timeout" : "Error"));
+            string header =
+                "HTTP/1.1 " + statusCode + " " + reason + "\r\n" +
+                "Content-Type: application/json; charset=utf-8\r\n" +
+                "Content-Length: " + bodyBytes.Length + "\r\n" +
+                "Connection: close\r\n\r\n";
+            byte[] headerBytes = Encoding.ASCII.GetBytes(header);
+            stream.Write(headerBytes, 0, headerBytes.Length);
+            stream.Write(bodyBytes, 0, bodyBytes.Length);
+            stream.Flush();
+        }
+
+        private static void WriteLog(string msg)
+        {
+            try
+            {
+                string logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Revit2018Bridge");
+                Directory.CreateDirectory(logDir);
+                File.AppendAllText(Path.Combine(logDir, "bridge.log"),
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + msg + Environment.NewLine,
+                    Encoding.UTF8);
+            }
+            catch { }
+        }
+    }
+}
