@@ -119,16 +119,17 @@ function Find-Python3 {
 # =========================================================================
 # 1. Locate Source, Revit 2018, and .NET Framework 4.x csc.exe
 # =========================================================================
-$repoRoot = $PSScriptRoot
-$csPath   = Join-Path $repoRoot "src\Revit2018Bridge.cs"
-$mcpPy    = Join-Path $repoRoot "src\revit2018_mcp.py"
+$repoRoot  = $PSScriptRoot
+$csCore    = Join-Path $repoRoot "src\Revit2018Bridge.cs"
+$csModel   = Join-Path $repoRoot "src\Revit2018Bridge.Modeling.cs"
+$mcpPy     = Join-Path $repoRoot "src\revit2018_mcp.py"
 
-if (-not (Test-Path $csPath)) {
-    Write-Err "Cannot find $csPath. Please run install.ps1 from the repository root."
+if (-not (Test-Path $csCore) -or -not (Test-Path $csModel)) {
+    Write-Err "Cannot find src\Revit2018Bridge.cs or src\Revit2018Bridge.Modeling.cs. Please run install.ps1 from the repository root."
     exit 1
 }
 
-Write-Step "1/4 Detecting Autodesk Revit 2018 installation..."
+Write-Step "1/5 Detecting Autodesk Revit 2018 installation..."
 $detectedRevit = Find-Revit2018Dir $RevitDir
 if (-not $detectedRevit) {
     Write-Err "Revit 2018 was not found automatically (RevitAPI.dll / RevitAPIUI.dll missing)."
@@ -154,13 +155,14 @@ Write-Ok "Compiler found: $csc"
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     $InstallDir = Join-Path $env:LOCALAPPDATA "Revit2018Bridge"
 }
-$outDll   = Join-Path $InstallDir "Revit2018Bridge_v2.dll"
-$addinDir = Join-Path $env:APPDATA "Autodesk\Revit\Addins\2018"
-$addinXml = Join-Path $addinDir "Revit2018Bridge.addin"
+$outDll    = Join-Path $InstallDir "Revit2018Bridge_v2.dll"
+$tokenFile = Join-Path $InstallDir "bridge.token"
+$addinDir  = Join-Path $env:APPDATA "Autodesk\Revit\Addins\2018"
+$addinXml  = Join-Path $addinDir "Revit2018Bridge.addin"
 
-Write-Step "2/4 Compiling Revit2018Bridge_v2.dll..."
+Write-Step "2/5 Compiling Revit2018Bridge v3.0 DLL (core + native modeling endpoints)..."
 if ($DryRun) {
-    Write-Warn "[DryRun] Would compile $csPath -> $outDll"
+    Write-Warn "[DryRun] Would compile $csCore + $csModel -> $outDll"
 } else {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     & $csc /nologo /target:library /platform:x64 /optimize+ `
@@ -169,7 +171,7 @@ if ($DryRun) {
         "/r:$revitApiUi" `
         "/r:$sysWebExt" `
         /r:System.dll /r:System.Core.dll /r:Microsoft.CSharp.dll `
-        "$csPath"
+        "$csCore" "$csModel"
     if ($LASTEXITCODE -ne 0) {
         Write-Err "Compilation failed (exit code $LASTEXITCODE). If Revit 2018 is currently open, close Revit first so the DLL is not locked."
         exit $LASTEXITCODE
@@ -179,9 +181,35 @@ if ($DryRun) {
 }
 
 # =========================================================================
-# 3. Generate Revit 2018 .addin Manifest
+# 3. Generate / Preserve Local Security Token (bridge.token)
 # =========================================================================
-Write-Step "3/4 Registering Revit 2018 Add-in manifest..."
+Write-Step "3/5 Setting up local security token (X-Bridge-Token)..."
+$bridgeToken = ""
+if (Test-Path $tokenFile) {
+    $bridgeToken = (Get-Content $tokenFile -Raw -Encoding UTF8).Trim()
+    if ($bridgeToken.Length -ge 16) {
+        Write-Ok "Reusing existing local token: $tokenFile"
+    }
+}
+if ($bridgeToken.Length -lt 16) {
+    $bytes = New-Object byte[] 16
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $rng.GetBytes($bytes)
+    $rng.Dispose()
+    $bridgeToken = ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+    if ($DryRun) {
+        Write-Warn "[DryRun] Would create local security token -> $tokenFile"
+    } else {
+        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+        [System.IO.File]::WriteAllText($tokenFile, $bridgeToken, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Ok "Generated new local token: $tokenFile"
+    }
+}
+
+# =========================================================================
+# 4. Generate Revit 2018 .addin Manifest
+# =========================================================================
+Write-Step "4/5 Registering Revit 2018 Add-in manifest..."
 $addinContent = @"
 <?xml version="1.0" encoding="utf-8" standalone="no"?>
 <RevitAddIns>
@@ -207,7 +235,7 @@ if ($DryRun) {
 # =========================================================================
 # 4. Detect Python 3 and Print Ready-to-Paste MCP Configuration
 # =========================================================================
-Write-Step "4/4 Checking Python 3 and generating MCP client config..."
+Write-Step "5/5 Checking Python 3 and generating MCP client config..."
 $pyExe = Find-Python3
 if ($pyExe) {
     Write-Ok "Python 3 found: $pyExe"
@@ -236,10 +264,11 @@ Write-Host @"
       "command": "$pyJson",
       "args": ["$mcpJson"],
       "env": {
-        "REVIT_BRIDGE_URL": "http://127.0.0.1:48884"
+        "REVIT_BRIDGE_URL": "http://127.0.0.1:48884",
+        "REVIT_BRIDGE_TOKEN": "$bridgeToken"
       }
     }
   }
 }
 "@ -ForegroundColor Gray
-Write-Host "Optional: Add `"REVIT_LIBRARY_ROOT`" under `"env`" if your Revit 2018 family library is in a custom folder." -ForegroundColor DarkGray
+Write-Host "Note: On the same PC, revit2018_mcp.py also auto-reads $tokenFile if REVIT_BRIDGE_TOKEN is omitted." -ForegroundColor DarkGray

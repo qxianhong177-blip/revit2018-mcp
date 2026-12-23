@@ -8,6 +8,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -356,9 +357,10 @@ namespace Revit2018Bridge
         public int StatusCode = 200;
     }
 
-    public class BridgeEventHandler : IExternalEventHandler
+    public partial class BridgeEventHandler : IExternalEventHandler
     {
         public readonly ConcurrentQueue<BridgeJob> Queue = new ConcurrentQueue<BridgeJob>();
+        private static readonly ConcurrentDictionary<string, Assembly> _execCache = new ConcurrentDictionary<string, Assembly>();
         private static readonly string[] DefaultUsings = new string[]
         {
             "System",
@@ -375,7 +377,7 @@ namespace Revit2018Bridge
             "Revit2018Bridge"
         };
 
-        public string GetName() { return "Revit2018Bridge v2.0 ExternalEventHandler"; }
+        public string GetName() { return "Revit2018Bridge v3.0 ExternalEventHandler"; }
 
         public void Execute(UIApplication uiapp)
         {
@@ -426,6 +428,26 @@ namespace Revit2018Bridge
                 case "/switch_view": return HandleSwitchView(uidoc, doc, payload);
                 case "/exec": return HandleExec(uiapp, uidoc, doc, payload);
                 case "/save": return HandleSave(doc, payload);
+                // v3.0 Native Batch Rollback & Checkpoint
+                case "/list_batches": return HandleListBatches(doc);
+                case "/rollback_batch": return HandleRollbackBatch(doc, payload);
+                case "/checkpoint": return HandleCheckpoint(doc, payload);
+                // v3.0 Native JSON Building Blocks (zero C# needed for LLMs)
+                case "/create_levels_grids": return HandleCreateLevelsGrids(doc, payload);
+                case "/create_walls": return HandleCreateWalls(doc, payload);
+                case "/create_floor": return HandleCreateFloor(doc, payload);
+                case "/create_roof": return HandleCreateRoof(doc, payload);
+                case "/place_openings": return HandlePlaceOpenings(doc, payload);
+                case "/create_stair": return HandleCreateStair(doc, payload);
+                // v3.0 Promoted Native C# Routes (eliminating dynamic /exec compilation leaks)
+                case "/audit_model": return HandleAuditModel(doc, payload);
+                case "/fix_elevations": return HandleFixElevations(doc, payload);
+                case "/create_sloped_ramp": return HandleCreateSlopedRamp(doc, payload);
+                case "/load_arch_family": return HandleLoadArchFamily(doc, payload);
+                case "/create_asymmetric_wall_type": return HandleCreateAsymmetricWallType(doc, payload);
+                case "/auto_annotate_plan": return HandleAutoAnnotatePlan(doc, payload);
+                case "/create_topography_and_pad": return HandleCreateTopographyAndPad(doc, payload);
+                case "/inspect_rvt_readonly": return HandleInspectRvtReadonly(uiapp, payload);
                 default:
                     return new Dictionary<string, object> { { "ok", false }, { "error", "Unknown route: " + route } };
             }
@@ -437,7 +459,9 @@ namespace Revit2018Bridge
             {
                 { "ok", true },
                 { "bridge", "Revit2018Bridge" },
-                { "version", "2.0.0" },
+                { "version", "3.0.0" },
+                { "auth_enabled", true },
+                { "exec_cache_entries", _execCache.Count },
                 { "revit_version", uiapp.Application.VersionName },
                 { "revit_build", uiapp.Application.VersionBuild },
                 { "has_document", doc != null }
@@ -1155,28 +1179,40 @@ namespace Revit2018Bridge
             sb.AppendLine("  }");
             sb.AppendLine("}");
 
-            var providerOpts = new Dictionary<string, string> { { "CompilerVersion", "v4.0" } };
-            using (var provider = new CSharpCodeProvider(providerOpts))
+            string fullSource = sb.ToString();
+            string cacheKey = ComputeSha256(fullSource);
+            Assembly compiledAsm;
+            bool cacheHit = _execCache.TryGetValue(cacheKey, out compiledAsm);
+
+            if (!cacheHit)
             {
-                var cp = new CompilerParameters { GenerateInMemory = true, GenerateExecutable = false, TreatWarningsAsErrors = false };
-                cp.ReferencedAssemblies.Add("System.dll");
-                cp.ReferencedAssemblies.Add("System.Core.dll");
-                cp.ReferencedAssemblies.Add("Microsoft.CSharp.dll");
-                cp.ReferencedAssemblies.Add("System.Web.Extensions.dll");
-                cp.ReferencedAssemblies.Add(typeof(Document).Assembly.Location);
-                cp.ReferencedAssemblies.Add(typeof(UIApplication).Assembly.Location);
-                cp.ReferencedAssemblies.Add(typeof(RevitHelpers).Assembly.Location);
-
-                CompilerResults cr = provider.CompileAssemblyFromSource(cp, sb.ToString());
-                if (cr.Errors.HasErrors)
+                var providerOpts = new Dictionary<string, string> { { "CompilerVersion", "v4.0" } };
+                using (var provider = new CSharpCodeProvider(providerOpts))
                 {
-                    var errs = new List<string>();
-                    foreach (CompilerError ce in cr.Errors)
-                        if (!ce.IsWarning) errs.Add(string.Format("Line {0}: [{1}] {2}", ce.Line, ce.ErrorNumber, ce.ErrorText));
-                    return new Dictionary<string, object> { { "ok", false }, { "compile_errors", errs }, { "error", "C# compilation failed." } };
-                }
+                    var cp = new CompilerParameters { GenerateInMemory = true, GenerateExecutable = false, TreatWarningsAsErrors = false };
+                    cp.ReferencedAssemblies.Add("System.dll");
+                    cp.ReferencedAssemblies.Add("System.Core.dll");
+                    cp.ReferencedAssemblies.Add("Microsoft.CSharp.dll");
+                    cp.ReferencedAssemblies.Add("System.Web.Extensions.dll");
+                    cp.ReferencedAssemblies.Add(typeof(Document).Assembly.Location);
+                    cp.ReferencedAssemblies.Add(typeof(UIApplication).Assembly.Location);
+                    cp.ReferencedAssemblies.Add(typeof(RevitHelpers).Assembly.Location);
 
-                Type runnerType = cr.CompiledAssembly.GetType("Revit2018BridgeDynamic.ScriptRunner");
+                    CompilerResults cr = provider.CompileAssemblyFromSource(cp, fullSource);
+                    if (cr.Errors.HasErrors)
+                    {
+                        var errs = new List<string>();
+                        foreach (CompilerError ce in cr.Errors)
+                            if (!ce.IsWarning) errs.Add(string.Format("Line {0}: [{1}] {2}", ce.Line, ce.ErrorNumber, ce.ErrorText));
+                        return new Dictionary<string, object> { { "ok", false }, { "compile_errors", errs }, { "error", "C# compilation failed." } };
+                    }
+                    compiledAsm = cr.CompiledAssembly;
+                    _execCache.TryAdd(cacheKey, compiledAsm);
+                }
+            }
+
+            {
+                Type runnerType = compiledAsm.GetType("Revit2018BridgeDynamic.ScriptRunner");
                 object runner = Activator.CreateInstance(runnerType);
                 MethodInfo runMethod = runnerType.GetMethod("Run");
                 FieldInfo logsField = runnerType.GetField("Logs");
@@ -1239,11 +1275,23 @@ namespace Revit2018Bridge
                 return new Dictionary<string, object>
                 {
                     { "ok", failureErrors.Count == 0 },
+                    { "cache_hit", cacheHit },
                     { "result", SanitizeForJson(retVal) },
                     { "logs", logsField.GetValue(runner) },
                     { "warnings", warnings },
                     { "failure_errors", failureErrors }
                 };
+            }
+        }
+
+        private static string ComputeSha256(string text)
+        {
+            using (var sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(text ?? ""));
+                var hex = new StringBuilder(hash.Length * 2);
+                for (int i = 0; i < hash.Length; i++) hex.Append(hash[i].ToString("x2"));
+                return hex.ToString();
             }
         }
 
@@ -1339,7 +1387,32 @@ namespace Revit2018Bridge
         private volatile bool _running;
         private BridgeEventHandler _handler;
         private ExternalEvent _externalEvent;
+        private string _authToken;
         private const int Port = 48884;
+
+        private static string LoadOrCreateAuthToken()
+        {
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Revit2018Bridge");
+            Directory.CreateDirectory(dir);
+            string tokenFile = Path.Combine(dir, "bridge.token");
+            try
+            {
+                if (File.Exists(tokenFile))
+                {
+                    string existing = File.ReadAllText(tokenFile, Encoding.UTF8).Trim();
+                    if (existing.Length >= 16) return existing;
+                }
+            }
+            catch { }
+
+            byte[] raw = new byte[16];
+            using (var rng = new RNGCryptoServiceProvider()) { rng.GetBytes(raw); }
+            var sb = new StringBuilder(32);
+            for (int i = 0; i < raw.Length; i++) sb.Append(raw[i].ToString("x2"));
+            string created = sb.ToString();
+            try { File.WriteAllText(tokenFile, created, new UTF8Encoding(false)); } catch { }
+            return created;
+        }
 
         public Result OnStartup(UIControlledApplication application)
         {
@@ -1351,6 +1424,7 @@ namespace Revit2018Bridge
                     if (e.Name != null && e.Name.StartsWith("Revit2018Bridge")) return selfAsm;
                     return null;
                 };
+                _authToken = LoadOrCreateAuthToken();
                 _handler = new BridgeEventHandler();
                 _externalEvent = ExternalEvent.Create(_handler);
                 _running = true;
@@ -1361,7 +1435,7 @@ namespace Revit2018Bridge
                 _serverThread = new Thread(ListenLoop) { IsBackground = true, Name = "Revit2018Bridge_HTTP" };
                 _serverThread.Start();
 
-                WriteLog("Started Revit2018Bridge v2.0.0 on http://127.0.0.1:" + Port + "/");
+                WriteLog("Started Revit2018Bridge v3.0.0 (token-auth enabled) on http://127.0.0.1:" + Port + "/");
                 return Result.Succeeded;
             }
             catch (Exception ex)
@@ -1375,7 +1449,7 @@ namespace Revit2018Bridge
         {
             _running = false;
             try { if (_listener != null) _listener.Stop(); } catch { }
-            WriteLog("Stopped Revit2018Bridge v2.0.0.");
+            WriteLog("Stopped Revit2018Bridge v3.0.0.");
             return Result.Succeeded;
         }
 
@@ -1401,10 +1475,18 @@ namespace Revit2018Bridge
                 {
                     try
                     {
-                        string route, body;
-                        if (!ReadHttpRequest(stream, out route, out body))
+                        string method, route, body;
+                        Dictionary<string, string> headers;
+                        if (!ReadHttpRequest(stream, out method, out route, out headers, out body))
                         {
                             WriteHttpResponse(stream, 400, "{\"ok\":false,\"error\":\"Malformed HTTP request\"}");
+                            return;
+                        }
+
+                        // Security Gate #1: Block cross-origin browser requests completely
+                        if (headers.ContainsKey("origin") || string.Equals(method, "OPTIONS", StringComparison.OrdinalIgnoreCase))
+                        {
+                            WriteHttpResponse(stream, 403, "{\"ok\":false,\"error\":\"Cross-origin browser requests are blocked by Revit2018Bridge security gate.\"}");
                             return;
                         }
 
@@ -1415,8 +1497,17 @@ namespace Revit2018Bridge
                         {
                             WriteHttpResponse(stream, 200, serializer.Serialize(new Dictionary<string, object>
                             {
-                                { "ok", true }, { "bridge", "Revit2018Bridge" }, { "version", "2.0.0" }, { "port", Port }
+                                { "ok", true }, { "bridge", "Revit2018Bridge" }, { "version", "3.0.0" }, { "port", Port }, { "auth_required", true }
                             }));
+                            return;
+                        }
+
+                        // Security Gate #2: Require matching local X-Bridge-Token
+                        string reqToken;
+                        headers.TryGetValue("x-bridge-token", out reqToken);
+                        if (!string.IsNullOrEmpty(_authToken) && !ConstantTimeEquals(reqToken ?? "", _authToken))
+                        {
+                            WriteHttpResponse(stream, 401, "{\"ok\":false,\"error\":\"Unauthorized: missing or invalid X-Bridge-Token. Check %LOCALAPPDATA%\\\\Revit2018Bridge\\\\bridge.token or re-run install.bat.\"}");
                             return;
                         }
 
@@ -1473,9 +1564,18 @@ namespace Revit2018Bridge
             }
         }
 
-        private bool ReadHttpRequest(NetworkStream stream, out string route, out string body)
+        private static bool ConstantTimeEquals(string a, string b)
         {
-            route = "/"; body = "";
+            if (a == null || b == null || a.Length != b.Length) return false;
+            int diff = 0;
+            for (int i = 0; i < a.Length; i++) diff |= (a[i] ^ b[i]);
+            return diff == 0;
+        }
+
+        private bool ReadHttpRequest(NetworkStream stream, out string method, out string route, out Dictionary<string, string> headers, out string body)
+        {
+            method = "GET"; route = "/"; body = "";
+            headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var ms = new MemoryStream();
             var buf = new byte[4096];
             int headerEnd = -1;
@@ -1496,14 +1596,20 @@ namespace Revit2018Bridge
             if (lines.Length == 0) return false;
             string[] reqLine = lines[0].Split(' ');
             if (reqLine.Length < 2) return false;
+            method = reqLine[0].Trim().ToUpperInvariant();
             route = reqLine[1];
 
             int contentLength = 0;
             for (int i = 1; i < lines.Length; i++)
             {
                 int idx = lines[i].IndexOf(':');
-                if (idx > 0 && string.Equals(lines[i].Substring(0, idx).Trim(), "Content-Length", StringComparison.OrdinalIgnoreCase))
-                    int.TryParse(lines[i].Substring(idx + 1).Trim(), out contentLength);
+                if (idx > 0)
+                {
+                    string hKey = lines[i].Substring(0, idx).Trim().ToLowerInvariant();
+                    string hVal = lines[i].Substring(idx + 1).Trim();
+                    headers[hKey] = hVal;
+                    if (hKey == "content-length") int.TryParse(hVal, out contentLength);
+                }
             }
 
             int bodyStart = headerEnd + 4;
@@ -1535,7 +1641,7 @@ namespace Revit2018Bridge
         private void WriteHttpResponse(NetworkStream stream, int statusCode, string json)
         {
             byte[] bodyBytes = Encoding.UTF8.GetBytes(json);
-            string reason = statusCode == 200 ? "OK" : (statusCode == 503 ? "Service Unavailable" : (statusCode == 504 ? "Gateway Timeout" : "Error"));
+            string reason = statusCode == 200 ? "OK" : (statusCode == 401 ? "Unauthorized" : (statusCode == 403 ? "Forbidden" : (statusCode == 503 ? "Service Unavailable" : (statusCode == 504 ? "Gateway Timeout" : "Error"))));
             string header =
                 "HTTP/1.1 " + statusCode + " " + reason + "\r\n" +
                 "Content-Type: application/json; charset=utf-8\r\n" +

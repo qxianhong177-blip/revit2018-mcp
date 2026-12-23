@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Zero-dependency stdio MCP Server v2.2 wrapping Revit2018Bridge (http://127.0.0.1:48884)."""
+"""Zero-dependency stdio MCP Server v3.0 wrapping Revit2018Bridge (http://127.0.0.1:48884)."""
 import json
 import os
 import sys
 import urllib.error
 import urllib.request
+
 
 def _detect_library_root():
     env_lib = (os.environ.get("REVIT_LIBRARY_ROOT") or "").strip()
@@ -23,14 +24,44 @@ def _detect_library_root():
     return candidates[0]
 
 
+def _load_bridge_token():
+    env_tok = (os.environ.get("REVIT_BRIDGE_TOKEN") or "").strip()
+    if env_tok:
+        return env_tok
+    local_app = os.environ.get("LOCALAPPDATA") or ""
+    if local_app:
+        tok_path = os.path.join(local_app, "Revit2018Bridge", "bridge.token")
+        if os.path.isfile(tok_path):
+            try:
+                with open(tok_path, "r", encoding="utf-8") as f:
+                    return f.read().strip()
+            except Exception:
+                pass
+    return ""
+
+
 BASE_URL = (os.environ.get("REVIT_BRIDGE_URL") or "http://127.0.0.1:48884").rstrip("/")
 LIBRARY_ROOT = _detect_library_root()
-SERVER_INFO = {"name": "revit2018-bridge", "version": "2.2.0"}
+SERVER_INFO = {"name": "revit2018-bridge", "version": "3.0.0"}
+
+ARCH_ROLE_PRESETS = {
+    "garage_shutter":     (["卷帘门", "车库门"], "建筑\\门"),
+    "casement_mul":       (["单扇平开窗2 - 带贴面", "单扇平开窗", "平开窗"], "建筑\\窗"),
+    "combo_win_3x3":      (["组合窗 - 三层三列", "三层三列"], "建筑\\窗"),
+    "combo_win_3x2":      (["组合窗 - 三层双列", "三层双列"], "建筑\\窗"),
+    "combo_win_2x1":      (["组合窗 - 双层单列", "双层单列", "双层双列"], "建筑\\窗"),
+    "awning_high_win":    (["上悬窗 - 带贴面", "上悬窗"], "建筑\\窗"),
+    "glass_double_door":  (["双面嵌板镶玻璃门 3 - 带亮窗", "双面嵌板镶玻璃门", "嵌板玻璃门"], "建筑\\门"),
+    "sliding_glass_door": (["双扇推拉门6 - 带亮窗", "双扇推拉门", "推拉门"], "建筑\\门"),
+    "wood_panel_door":    (["单嵌板木门 1", "单嵌板木门", "木门"], "建筑\\门"),
+    "double_wood_door":   (["双面嵌板木门 2", "双面嵌板木门", "双扇木门"], "建筑\\门"),
+}
 
 TOOLS = [
+    # --- 1. Connectivity, Discovery & Safe Multi-File Inspection ---
     {
         "name": "revit_health",
-        "description": "Check Revit 2018 Bridge connectivity, version, active document path, and active view.",
+        "description": "Check Revit 2018 Bridge v3.0 connectivity, auth status, version, active document path, active view, and detected family library root.",
         "inputSchema": {"type": "object", "properties": {}}
     },
     {
@@ -50,11 +81,19 @@ TOOLS = [
         }
     },
     {
+        "name": "revit_inspect_rvt_readonly",
+        "description": "Crash-safe background read-only X-ray of any local .rvt file (native C# OpenDocumentFile + Close(false), never opens UI tabs or modifies the file).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Absolute Windows path to the .rvt file to inspect."}
+            },
+            "required": ["path"]
+        }
+    },
+    {
         "name": "revit_query_elements",
-        "description": (
-            "Query elements by optional level name and categories, returning IDs, types, exact bounding boxes (mm), "
-            "wall endpoints/orientations, floor offsets/areas, and door/window/furniture coordinates, sill heights, and facing vectors."
-        ),
+        "description": "Query elements by optional level name and categories, returning IDs, types, exact bounding boxes (mm), wall endpoints/orientations, floor offsets/areas, and door/window/furniture coordinates.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -64,96 +103,253 @@ TOOLS = [
                     "items": {
                         "type": "string",
                         "enum": ["Walls", "Floors", "Doors", "Windows", "Stairs", "Railings", "Roofs", "GenericModels", "FloorOpenings", "Furniture", "PlumbingFixtures", "LightingFixtures"]
-                    },
-                    "description": "Categories to query. Defaults to Walls, Floors, Doors, Windows, Railings, Furniture, PlumbingFixtures."
+                    }
                 }
             }
         }
     },
+
+    # --- 2. Pure-JSON Modeling Building Blocks (zero C# required for any LLM!) ---
     {
-        "name": "revit_search_library",
-        "description": (
-            "Search the local official Revit 2018 China .rfa family library on disk without touching Revit. "
-            "Flags whether a sibling .txt type catalog exists (handled safely by revit_load_family)."
-        ),
+        "name": "revit_create_levels_grids",
+        "description": "Batch-create or update Levels (with optional FloorPlan views) and X/Y Grids from pure JSON coordinates in mm. Auto-tags created elements with batch_id for easy rollback.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "keyword": {"type": "string", "description": "Substring keyword to match in relative path or filename (e.g. '双人床', '衣柜', '浴盆', '书柜', '座便器', '窗')."},
-                "subfolder": {"type": "string", "description": "Optional subfolder filter under Libraries\\China (e.g. '建筑\\家具', '建筑\\卫生器具', '建筑\\照明设备')."},
-                "only_3d": {"type": "boolean", "default": True, "description": "Skip 2D-only families when true."},
+                "levels": {
+                    "type": "array",
+                    "description": "[{'name': 'B1', 'elevation_mm': -3000, 'create_plan': true}, ...]",
+                    "items": {"type": "object"}
+                },
+                "x_grids": {
+                    "type": "array",
+                    "description": "Vertical grid lines: [{'name': '1', 'x_mm': 0}, ...]",
+                    "items": {"type": "object"}
+                },
+                "y_grids": {
+                    "type": "array",
+                    "description": "Horizontal grid lines: [{'name': 'A', 'y_mm': 0}, ...]",
+                    "items": {"type": "object"}
+                },
+                "grid_extension_mm": {"type": "number", "default": 3000},
+                "batch_id": {"type": "string", "description": "Optional custom batch tag for rollback."}
+            }
+        }
+    },
+    {
+        "name": "revit_create_walls",
+        "description": "Batch-create straight or curved Walls from pure JSON coordinates in mm (supports CoreCenterline / WallCenterline / FinishFaceExterior, base/top level constraints, and automatic batch_id rollback tagging).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "walls": {
+                    "type": "array",
+                    "description": "[{'p0': [0,0], 'p1': [5400,0], 'mid': [optional arc midpt], 'wall_type': '...', 'base_level': 'F1', 'top_level': 'F2', 'height_mm': 3600, 'base_offset_mm': 0, 'location_line': 'CoreCenterline', 'flip': false, 'structural': false}]",
+                    "items": {"type": "object"}
+                },
+                "base_level": {"type": "string", "default": "F1"},
+                "top_level": {"type": "string"},
+                "wall_type": {"type": "string"},
+                "height_mm": {"type": "number", "default": 3600},
+                "location_line": {"type": "string", "enum": ["WallCenterline", "CoreCenterline", "FinishFaceExterior", "FinishFaceInterior"], "default": "WallCenterline"},
+                "batch_id": {"type": "string"}
+            },
+            "required": ["walls"]
+        }
+    },
+    {
+        "name": "revit_create_floor",
+        "description": "Create a native Floor slab from a 2D polygon in mm (points_mm), with optional floor_type, level, height offset, and automatic batch_id rollback tagging.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "points_mm": {"type": "array", "description": "Ordered 2D polygon vertices [[x0,y0], [x1,y1], ...] in mm.", "items": {"type": "array"}},
+                "level": {"type": "string", "default": "F1"},
+                "floor_type": {"type": "string"},
+                "offset_mm": {"type": "number", "default": 0},
+                "structural": {"type": "boolean", "default": False},
+                "batch_id": {"type": "string"}
+            },
+            "required": ["points_mm"]
+        }
+    },
+    {
+        "name": "revit_create_roof",
+        "description": "Create a native sloped or flat FootPrintRoof from a 2D polygon in mm (points_mm), with default_slope (e.g. 0.40 for 40% hipped roof) or per-edge edge_slopes, returning verified z_range_mm and batch_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "points_mm": {"type": "array", "description": "Ordered 2D eave polygon [[x0,y0], ...] in mm.", "items": {"type": "array"}},
+                "level": {"type": "string", "default": "F3"},
+                "roof_type": {"type": "string"},
+                "offset_mm": {"type": "number", "default": 0},
+                "default_slope": {"type": "number", "default": 0.40, "description": "Default rise/run slope (0.40 = 40%, 0 = flat)."},
+                "edge_slopes": {"type": "array", "items": {"type": "number"}, "description": "Optional per-edge slope overrides matching points_mm edges."},
+                "batch_id": {"type": "string"}
+            },
+            "required": ["points_mm"]
+        }
+    },
+    {
+        "name": "revit_place_openings",
+        "description": "Batch-place Doors and Windows hosted on walls from JSON — either by wall_id + offset_along_wall_mm OR by (x_mm, y_mm) auto-matching the nearest wall on that level. Auto-tags batch_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "openings": {
+                    "type": "array",
+                    "description": "[{'symbol_id': 12345 (or family_name/symbol_name), 'level': 'F1', 'wall_id': optional, 'offset_along_wall_mm': optional, 'x_mm': 2700, 'y_mm': 0, 'sill_height_mm': 900, 'flip_facing': false, 'flip_hand': false}]",
+                    "items": {"type": "object"}
+                },
+                "level": {"type": "string", "default": "F1"},
+                "batch_id": {"type": "string"}
+            },
+            "required": ["openings"]
+        }
+    },
+    {
+        "name": "revit_create_stair",
+        "description": "Create a native Revit straight or spiral staircase via StairsEditScope from pure JSON parameters (center_mm/radius_mm/start_deg/sweep_deg for spiral; p0/p1 for straight). Auto-tags batch_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["straight", "spiral"], "default": "straight"},
+                "base_level": {"type": "string", "default": "F1"},
+                "top_level": {"type": "string", "default": "F2"},
+                "width_mm": {"type": "number", "default": 1200},
+                "risers": {"type": "integer", "default": 20},
+                "p0": {"type": "array", "items": {"type": "number"}, "description": "Start [x,y] mm for straight stair."},
+                "p1": {"type": "array", "items": {"type": "number"}, "description": "End [x,y] mm for straight stair."},
+                "center_mm": {"type": "array", "items": {"type": "number"}, "description": "Center [x,y] mm for spiral stair."},
+                "radius_mm": {"type": "number", "default": 1200},
+                "start_deg": {"type": "number", "default": 0},
+                "sweep_deg": {"type": "number", "default": 180},
+                "clockwise": {"type": "boolean", "default": False},
+                "batch_id": {"type": "string"}
+            },
+            "required": ["mode", "base_level", "top_level"]
+        }
+    },
+
+    # --- 3. Batch Rollback & Snapshot Checkpoint ---
+    {
+        "name": "revit_list_batches",
+        "description": "List all MCP-created element batches (MCP:<batch_id>) currently in the document with element counts and category breakdown.",
+        "inputSchema": {"type": "object", "properties": {}}
+    },
+    {
+        "name": "revit_rollback_batch",
+        "description": "Cleanly delete all elements created in a specific MCP batch_id (or pass batch_id='latest' to undo the most recent MCP modeling batch).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "batch_id": {"type": "string", "default": "latest", "description": "Target batch_id or 'latest'."}
+            }
+        }
+    },
+    {
+        "name": "revit_checkpoint",
+        "description": "Save the active .rvt and copy a timestamped backup snapshot into <project_dir>\\checkpoints\\ before risky modeling operations.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "label": {"type": "string", "default": "checkpoint", "description": "Short label for the snapshot filename (e.g. 'before_roof')."}
+            }
+        }
+    },
+
+    # --- 4. Family Library, Asymmetric Walls, Furniture & Openings ---
+    {
+        "name": "revit_search_library",
+        "description": "Search the local official Revit 2018 .rfa family library on disk without touching Revit. Flags sibling .txt type catalogs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keyword": {"type": "string"},
+                "subfolder": {"type": "string"},
+                "only_3d": {"type": "boolean", "default": True},
                 "limit": {"type": "integer", "default": 25}
             },
             "required": ["keyword"]
         }
     },
     {
-        "name": "revit_inspect_rfa",
-        "description": (
-            "Open any .rfa family file read-only inside Revit 2018 and inspect its category, FamilyPlacementType, "
-            "every internal solid/extrusion's material and exact local mm bounding box, and all writable family parameters. "
-            "ALWAYS call this before placing unfamiliar third-party/teammate .rfa files (catches dummy wall stubs and local facing direction!)."
-        ),
+        "name": "revit_resolve_arch_family",
+        "description": "Resolve and natively load rich official Revit 2018 China architectural door/window families by semantic role ('garage_shutter', 'casement_mul', 'combo_win_3x3', 'combo_win_3x2', 'combo_win_2x1', 'awning_high_win', 'glass_double_door', 'sliding_glass_door', 'wood_panel_door', 'double_wood_door'), optionally duplicating a resized type.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Absolute Windows path to the .rfa file."}
+                "role": {"type": "string"},
+                "load": {"type": "boolean", "default": False},
+                "new_type_name": {"type": "string"},
+                "width_mm": {"type": "number"},
+                "height_mm": {"type": "number"}
             },
+            "required": ["role"]
+        }
+    },
+    {
+        "name": "revit_inspect_rfa",
+        "description": "Open any .rfa family file read-only inside Revit 2018 and inspect category, FamilyPlacementType, solid bounding boxes, and writable parameters.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
             "required": ["path"]
         }
     },
     {
         "name": "revit_load_family",
-        "description": (
-            "Safely load an .rfa family into the active document with IFailuresPreprocessor enabled (never hangs on warnings). "
-            "Automatically handles sibling .txt type catalogs by loading a specific symbol_name (or the first row) via LoadFamilySymbol. "
-            "Returns loaded symbol IDs and their writable Double/Integer parameters in mm."
-        ),
+        "description": "Safely load an .rfa family into the active document (auto-handles .txt type catalogs and swallows non-fatal warnings).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Absolute Windows path to the .rfa file."},
-                "symbol_name": {"type": "string", "description": "Optional specific type name to load when a .txt type catalog exists."},
+                "path": {"type": "string"},
+                "symbol_name": {"type": "string"},
                 "overwrite": {"type": "boolean", "default": False}
             },
             "required": ["path"]
         }
     },
     {
-        "name": "revit_place_furniture",
-        "description": (
-            "One-call parametric resize, placement, orientation, and exact 3D bounding-box wall snapping for furniture, plumbing, or lighting families. "
-            "Duplicates symbol_id if new_type_name is given, sets params_mm, rotates to facing/rotate_deg, snaps bounding box edges (min_x/max_x/cx, min_y/max_y/cy) "
-            "flush against exact room walls with 0.0 mm gap, and returns the verified final bbox."
-        ),
+        "name": "revit_create_asymmetric_wall_type",
+        "description": "Natively create a compound WallType with structural core + exterior insulation/finish layer (e.g. 200mm core + 100mm exterior finish) for 0mm exterior dimension accuracy with CoreCenterline.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "symbol_id": {"type": "integer", "description": "Existing FamilySymbol ElementId."},
+                "name": {"type": "string"},
+                "core_thickness_mm": {"type": "number", "default": 200},
+                "exterior_finish_mm": {"type": "number", "default": 100},
+                "core_material": {"type": "string", "default": "加气混凝土砌块"},
+                "exterior_material": {"type": "string", "default": "米黄色涂料"},
+                "exterior_rgb": {"type": "array", "items": {"type": "integer"}}
+            },
+            "required": ["name"]
+        }
+    },
+    {
+        "name": "revit_place_furniture",
+        "description": "One-call parametric resize, placement, orientation, and exact 0.0mm 3D bounding-box wall snapping for furniture, plumbing, or lighting families.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol_id": {"type": "integer"},
                 "level": {"type": "string", "default": "F2"},
-                "new_type_name": {"type": "string", "description": "Optional new type name to duplicate from symbol_id."},
-                "params_mm": {"type": "object", "description": "Map of type parameter name -> value in mm (e.g. {'宽度': 1850, '长度': 2000})."},
+                "new_type_name": {"type": "string"},
+                "params_mm": {"type": "object"},
                 "x_mm": {"type": "number", "default": 0},
                 "y_mm": {"type": "number", "default": 0},
-                "elevation_mm": {"type": "number", "default": 0, "description": "Height offset above level in mm (e.g. 500 for wall-mounted urinal, 580 for table lamp)."},
-                "host_wall_id": {"type": "integer", "default": -1, "description": "Wall ElementId for OneLevelBasedHosted families (e.g. bathtub, wall-mounted urinal)."},
-                "facing": {"type": "array", "items": {"type": "number"}, "description": "Target [dx, dy] facing vector for non-hosted families (e.g. [1, 0] East, [0, -1] South)."},
-                "rotate_deg": {"type": "number", "default": 0, "description": "Additional Z-rotation in degrees after facing alignment."},
-                "snap": {
-                    "type": "object",
-                    "description": "Exact mm bounding-box edge snap targets: min_x, max_x, cx, min_y, max_y, cy."
-                }
+                "elevation_mm": {"type": "number", "default": 0},
+                "host_wall_id": {"type": "integer", "default": -1},
+                "facing": {"type": "array", "items": {"type": "number"}},
+                "rotate_deg": {"type": "number", "default": 0},
+                "snap": {"type": "object"}
             },
             "required": ["symbol_id"]
         }
     },
     {
         "name": "revit_cut_floor_opening",
-        "description": (
-            "Cut a rectangular opening in a floor slab and verify actual area_before_m2 vs area_after_m2. "
-            "TIP: If opening edges lie on the floor's outer sketch boundary, extend those wall-side edges ~50mm into the surrounding wall thickness "
-            "so Revit 2018 never collapses coincident boundary lines."
-        ),
+        "description": "Cut a rectangular opening in a floor slab and verify actual area_before_m2 vs area_after_m2.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -167,21 +363,53 @@ TOOLS = [
             "required": ["floor_id", "min_x_mm", "max_x_mm", "min_y_mm", "max_y_mm"]
         }
     },
+
+    # --- 5. Site Topography, Sloped Ramps & Escape-Hatch C# Exec ---
+    {
+        "name": "revit_create_topography_and_pad",
+        "description": "Natively create a Revit TopographySurface and optionally excavate a BuildingPad footprint (auto-tags batch_id).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bounds_mm": {"type": "array", "items": {"type": "number"}},
+                "elevation_mm": {"type": "number", "default": -1200},
+                "material_name": {"type": "string", "default": "场地草坪"},
+                "rgb": {"type": "array", "items": {"type": "integer"}},
+                "pad_level": {"type": "string"},
+                "pad_polygon_mm": {"type": "array"},
+                "batch_id": {"type": "string"}
+            },
+            "required": ["bounds_mm"]
+        }
+    },
+    {
+        "name": "revit_create_sloped_ramp",
+        "description": "Natively create a verified multi-segment straight or curved sloped concrete ramp (handles SlabShapeEditor.Enable() + doc.Regenerate() and returns verified_z_drop_mm + batch_id).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "level": {"type": "string", "default": "GL"},
+                "floor_type": {"type": "string", "default": "场地_车库坡道_250mm"},
+                "quads_mm": {"type": "array", "items": {"type": "object"}},
+                "replace_existing_type": {"type": "boolean", "default": False},
+                "batch_id": {"type": "string"}
+            },
+            "required": ["quads_mm"]
+        }
+    },
     {
         "name": "revit_exec",
         "description": (
-            "Compile and execute C# 5 Revit 2018 API code on Revit's main thread with automatic IFailuresPreprocessor (zero modal dialog hangs!). "
-            "Built-in helpers in scope: uiapp, uidoc, doc (use doc.Application, NOT app), args, MM(mm), ToMM(ft), PT(x,y,z), GetLevel(name), GetView(name, viewType), "
+            "Power-user escape hatch: compile (with SHA-256 assembly caching) and execute C# 5 Revit 2018 API code on Revit's main thread. "
+            "Prefer dedicated JSON tools (revit_create_walls, revit_create_floor, revit_create_roof, revit_place_openings, revit_create_stair, etc.) first. "
+            "In scope: uiapp, uidoc, doc (use doc.Application, NOT app), args, MM(mm), ToMM(ft), PT(x,y,z), GetLevel(name), GetView(name, viewType), "
             "DupOrGet(baseId, newName), SetMM(elem, param, mm), SolidBBoxMM(elem), RotateToFacing(fi, tx, ty), RotateDeg(el, deg), "
-            "SnapBox(el, minX, maxX, cx, minY, maxY, cy), FlipWallKeepHosted(wall), SafeLoadFamily(path, sym, overwrite) -> returns Family (NOT FamilySymbol; get first symbol via fam.GetFamilySymbolIds()), Log(msg). "
-            "RULES: Use C# 5 / .NET 4.6 syntax only (string.Format instead of $\"...\", explicit null checks instead of ?., no Math.Hypot; use ViewFamily.ThreeDimensional, Blend.BottomOffset/TopOffset). "
-            "CRITICAL GOTCHA: After SlabShapeEditor.Enable(), ALWAYS call doc.Regenerate() BEFORE iterating SlabShapeVertices (otherwise vertex list is empty!). "
-            "Set transaction='auto' for mutations (auto-regenerates, swallows warnings into warnings[], auto-rolls back fatal errors into failure_errors[])."
+            "SnapBox(el, minX, maxX, cx, minY, maxY, cy), FlipWallKeepHosted(wall), SafeLoadFamily(path, sym, overwrite) -> returns Family, Log(msg)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "code": {"type": "string", "description": "C# 5 method body inside Run(uiapp, uidoc, doc, args)."},
+                "code": {"type": "string"},
                 "transaction": {"type": "string", "enum": ["none", "auto"], "default": "none"},
                 "transaction_name": {"type": "string", "default": "Revit2018Bridge Exec"},
                 "extra_usings": {"type": "array", "items": {"type": "string"}},
@@ -192,13 +420,46 @@ TOOLS = [
             "required": ["code"]
         }
     },
+
+    # --- 6. Automated QA Audit, Annotation, View Switching, Export & Save ---
+    {
+        "name": "revit_audit_model",
+        "description": "Native one-call architectural QA auditor: catches floating furniture, unroofed indoor fixtures (beds/bathtubs/toilets/sofas), columns piercing upper slabs, flat ramps, interior elevation cameras, and windows exceeding host wall height.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ramp_keyword": {"type": "string", "default": "坡道"}
+            }
+        }
+    },
+    {
+        "name": "revit_fix_elevations",
+        "description": "Natively reposition any interior N/S/E/W elevation cameras outside the full model bounding box + margin_mm, disable Far Clipping, set Fine + ShadingWithEdges, and optionally hide OST_Planting.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "margin_mm": {"type": "number", "default": 3000},
+                "hide_planting": {"type": "boolean", "default": True}
+            }
+        }
+    },
+    {
+        "name": "revit_auto_annotate_plan",
+        "description": "Natively add multi-tier exterior Grid Dimensions and Door/Window category tags to a FloorPlan view in one call.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "view_name": {"type": "string", "default": "F1"},
+                "add_grid_dimensions": {"type": "boolean", "default": True},
+                "tag_doors": {"type": "boolean", "default": True},
+                "tag_windows": {"type": "boolean", "default": True},
+                "dim_offset_mm": {"type": "number", "default": 1800}
+            }
+        }
+    },
     {
         "name": "revit_export_view",
-        "description": (
-            "Silently export one or multiple Revit 2018 views (FloorPlan, EngineeringPlan, ThreeD, Elevation, Section) to crisp white-background PNGs. "
-            "TIP: Pass view_type='FloorPlan' for architectural plans (EngineeringPlan looks downward and hides bay windows above cut plane). "
-            "Pass views=[{'view_name':'F2','view_type':'FloorPlan'}, '{3D}', '南立面'] with out_dir for one-call batch verification."
-        ),
+        "description": "Silently export one or multiple Revit 2018 views (FloorPlan, EngineeringPlan, ThreeD, Elevation, Section) to crisp white-background PNGs.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -206,15 +467,15 @@ TOOLS = [
                 "view_type": {"type": "string"},
                 "view_id": {"type": "integer"},
                 "out_path": {"type": "string"},
-                "views": {"type": "array", "description": "Optional batch list of view names or {view_name, view_type, out_path} objects."},
-                "out_dir": {"type": "string", "description": "Output directory when using batch views."},
+                "views": {"type": "array"},
+                "out_dir": {"type": "string"},
                 "width_px": {"type": "integer", "default": 1600}
             }
         }
     },
     {
         "name": "revit_switch_view",
-        "description": "Switch the active view in Revit 2018 by view_name (and optional view_type such as 'FloorPlan' vs 'EngineeringPlan').",
+        "description": "Switch the active view in Revit 2018 by view_name (and optional view_type).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -229,154 +490,7 @@ TOOLS = [
         "description": "Silently save the active Revit 2018 document (or SaveAs to path).",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "path": {"type": "string"}
-            }
-        }
-    },
-    {
-        "name": "revit_audit_model",
-        "description": (
-            "One-call automated architectural QA sanity auditor for the active Revit 2018 model. "
-            "Catches high-severity geometric defects before export: (1) floating furniture/fixtures with no supporting floor slab beneath; "
-            "(2) indoor-only fixtures (beds, bathtubs, toilets, sofas) left outdoors/unroofed with no upper slab or roof cover; "
-            "(3) columns or decorative columns piercing through upper-level balcony/floor slabs; "
-            "(4) flat ramps/driveways (FloorType containing '坡道'/'Ramp') whose actual 3D Z-drop is < 50mm; "
-            "(5) Elevation views whose Origin sits inside the building bounding box (slicing the building) or has Far Clipping active; "
-            "(6) double-height windows/doors taller than their host wall."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "ramp_keyword": {"type": "string", "default": "坡道", "description": "Substring identifying ramp floor types to check for non-zero slope."}
-            }
-        }
-    },
-    {
-        "name": "revit_fix_elevations",
-        "description": (
-            "Automatically verify and fix all 4 exterior Elevation views (南/北/东/西) so none sit inside the building or clip deep roofs/towers. "
-            "Computes full building+site bounding box, recreates any elevation whose Origin is inside the building bounds at margin_mm outside, "
-            "disables Far Clipping (VIEWER_BOUND_FAR_CLIPPING=0), sets DetailLevel=Fine & ShadingWithEdges, and optionally hides OST_Planting in orthographic elevations."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "margin_mm": {"type": "number", "default": 3000, "description": "Clearance outside building/site bounding box in mm."},
-                "hide_planting": {"type": "boolean", "default": True, "description": "Hide OST_Planting in orthographic Elevation & Section views."}
-            }
-        }
-    },
-    {
-        "name": "revit_create_sloped_ramp",
-        "description": (
-            "Create a verified multi-segment sloped concrete ramp/driveway (straight or 90-degree curved) connecting start_z_mm to end_z_mm relative to a reference level. "
-            "Automatically handles Revit 2018's SlabShapeEditor.Enable() + doc.Regenerate() requirement and verifies actual 3D BoundingBox top-Z drop before returning."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "level": {"type": "string", "default": "GL", "description": "Reference level name (e.g. 'GL')."},
-                "floor_type": {"type": "string", "default": "场地_车库坡道_250mm", "description": "Existing FloorType name."},
-                "quads_mm": {
-                    "type": "array",
-                    "description": "Ordered list of quad objects: [{'pts': [[x0,y0],[x1,y1],[x2,y2],[x3,y3]], 'z_offsets': [z0,z1,z2,z3]}] in mm relative to level.",
-                    "items": {"type": "object"}
-                },
-                "replace_existing_type": {"type": "boolean", "default": False, "description": "If true, delete existing floors matching floor_type first."}
-            },
-            "required": ["quads_mm"]
-        }
-    },
-    {
-        "name": "revit_resolve_arch_family",
-        "description": (
-            "Resolve and optionally load rich official Revit 2018 China architectural door/window/site families by semantic role "
-            "(avoiding bare template flush doors & blank fixed windows!). Supported roles: "
-            "'garage_shutter', 'casement_mul', 'combo_win_3x3', 'combo_win_3x2', 'combo_win_2x1', 'awning_high_win', "
-            "'glass_double_door', 'sliding_glass_door', 'wood_panel_door', 'double_wood_door'. "
-            "When load=true, safely loads the .rfa into the active doc and optionally duplicates a resized type (width_mm, height_mm)."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "role": {"type": "string", "description": "Semantic architectural family role (or custom Chinese keyword)."},
-                "load": {"type": "boolean", "default": False, "description": "If true, load the resolved .rfa into the active Revit document."},
-                "new_type_name": {"type": "string", "description": "Optional type name to duplicate after loading (e.g. 'C5_1500x2400')."},
-                "width_mm": {"type": "number", "description": "Optional target width in mm for duplicated type."},
-                "height_mm": {"type": "number", "description": "Optional target height in mm for duplicated type."}
-            },
-            "required": ["role"]
-        }
-    },
-    {
-        "name": "revit_create_asymmetric_wall_type",
-        "description": (
-            "Create a true compound WallType with structural core + exterior insulation/finish layer (e.g., 200mm core + 100mm exterior finish). "
-            "When placed with LocationLine = CoreCenterline, the structural core stays centered on the grid while exterior finish sits exclusively outside "
-            "(matching BIM Exam Table 1: '200厚居轴线中，外保温及装饰做法厚100' with 0mm outer dimension error)."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "name": {"type": "string", "description": "New WallType name (e.g. '地上外墙_200核心+100外保温')."},
-                "core_thickness_mm": {"type": "number", "default": 200},
-                "exterior_finish_mm": {"type": "number", "default": 100},
-                "core_material": {"type": "string", "default": "加气混凝土砌块"},
-                "exterior_material": {"type": "string", "default": "米黄色涂料"},
-                "exterior_rgb": {"type": "array", "items": {"type": "integer"}, "description": "Optional [R, G, B] shading color for exterior finish."}
-            },
-            "required": ["name"]
-        }
-    },
-    {
-        "name": "revit_auto_annotate_plan",
-        "description": (
-            "Automatically add multi-tier exterior Grid Dimensions (bay-by-bay + overall span on South/North/West/East) "
-            "and optionally tag all Doors & Windows on a FloorPlan view in one call."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "view_name": {"type": "string", "default": "F1", "description": "Target FloorPlan view name."},
-                "add_grid_dimensions": {"type": "boolean", "default": True},
-                "tag_doors": {"type": "boolean", "default": True},
-                "tag_windows": {"type": "boolean", "default": True},
-                "dim_offset_mm": {"type": "number", "default": 1800, "description": "Offset outside grid endpoints for first dimension line."}
-            }
-        }
-    },
-    {
-        "name": "revit_create_topography_and_pad",
-        "description": (
-            "Create a native Revit TopographySurface (with grass/earth material) and optionally excavate a native BuildingPad "
-            "(e.g., for B1 basement + sunken garage footprint) in one transaction."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "bounds_mm": {"type": "array", "items": {"type": "number"}, "description": "[minX, minY, maxX, maxY] in mm."},
-                "elevation_mm": {"type": "number", "default": -1200, "description": "Ground elevation in mm (e.g. -1200 for GL)."},
-                "material_name": {"type": "string", "default": "场地草坪"},
-                "rgb": {"type": "array", "items": {"type": "integer"}, "description": "Optional [R, G, B] color."},
-                "pad_level": {"type": "string", "description": "Optional Level name for BuildingPad excavation (e.g. 'B1')."},
-                "pad_polygon_mm": {"type": "array", "description": "Optional list of [x, y] mm vertices for BuildingPad boundary."}
-            },
-            "required": ["bounds_mm"]
-        }
-    },
-    {
-        "name": "revit_inspect_rvt_readonly",
-        "description": (
-            "Crash-safe background read-only X-ray of any local .rvt file using doc.Application.OpenDocumentFile(path) + Close(false). "
-            "Never opens UI tabs, never modifies the file, and never triggers multi-tab memory crashes."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Absolute Windows path to the .rvt file to inspect."}
-            },
-            "required": ["path"]
+            "properties": {"path": {"type": "string"}}
         }
     }
 ]
@@ -385,6 +499,9 @@ TOOLS = [
 def call_bridge(route, payload=None, timeout=65):
     url = BASE_URL + route
     headers = {"Accept": "application/json"}
+    token = _load_bridge_token()
+    if token:
+        headers["X-Bridge-Token"] = token
     data = None
     method = "GET"
     if payload is not None:
@@ -433,388 +550,6 @@ def search_library(args):
     return {"ok": True, "root": root, "count": len(matches), "truncated": False, "matches": matches}
 
 
-def dispatch_tool(name, args):
-    args = args or {}
-    if name == "revit_health":
-        res = call_bridge("/health")
-        res["bridge_url"] = BASE_URL
-        res["library_root"] = LIBRARY_ROOT
-        res["library_exists"] = os.path.isdir(LIBRARY_ROOT)
-        return res
-    if name == "revit_summary":
-        return call_bridge("/summary")
-    if name == "revit_open_document":
-        return call_bridge("/open_doc", args, timeout=120)
-    if name == "revit_query_elements":
-        return call_bridge("/query_elements", args)
-    if name == "revit_search_library":
-        return search_library(args)
-    if name == "revit_inspect_rfa":
-        return call_bridge("/inspect_rfa", args)
-    if name == "revit_load_family":
-        return call_bridge("/load_family", args, timeout=90)
-    if name == "revit_place_furniture":
-        return call_bridge("/place_furniture", args)
-    if name == "revit_cut_floor_opening":
-        return call_bridge("/cut_floor_opening", args)
-    if name == "revit_exec":
-        t_s = max(65, int(args.get("timeout_ms", 60000)) // 1000 + 10)
-        return call_bridge("/exec", args, timeout=t_s)
-    if name == "revit_export_view":
-        return call_bridge("/export_view", args, timeout=90)
-    if name == "revit_switch_view":
-        return call_bridge("/switch_view", args)
-    if name == "revit_save":
-        return call_bridge("/save", args, timeout=90)
-    if name == "revit_audit_model":
-        return audit_model(args)
-    if name == "revit_fix_elevations":
-        return fix_elevations(args)
-    if name == "revit_create_sloped_ramp":
-        return create_sloped_ramp(args)
-    if name == "revit_resolve_arch_family":
-        return resolve_arch_family(args)
-    if name == "revit_create_asymmetric_wall_type":
-        return create_asymmetric_wall_type(args)
-    if name == "revit_auto_annotate_plan":
-        return auto_annotate_plan(args)
-    if name == "revit_create_topography_and_pad":
-        return create_topography_and_pad(args)
-    if name == "revit_inspect_rvt_readonly":
-        return inspect_rvt_readonly(args)
-    return {"ok": False, "error": f"Unknown tool: {name}"}
-
-
-def audit_model(args):
-    ramp_kw = (args.get("ramp_keyword") or "坡道").replace("\\", "\\\\").replace('"', '\\"')
-    code = f'''
-Func<double, double> toMm = ft => ft * 304.8;
-string rampKw = "{ramp_kw}";
-
-var floors = new FilteredElementCollector(doc).OfClass(typeof(Floor)).Cast<Floor>().ToList();
-var roofs  = new FilteredElementCollector(doc).OfClass(typeof(RoofBase)).Cast<RoofBase>().ToList();
-var walls  = new FilteredElementCollector(doc).OfClass(typeof(Wall)).Cast<Wall>().ToList();
-
-// Compute building XY bounding box from non-site Walls
-double bMinX = 1e9, bMaxX = -1e9, bMinY = 1e9, bMaxY = -1e9;
-foreach (var w in walls) {{
-    if (w.WallType.Name.Contains("挡土")) continue;
-    BoundingBoxXYZ bb = w.get_BoundingBox(null);
-    if (bb == null) continue;
-    bMinX = Math.Min(bMinX, toMm(bb.Min.X)); bMaxX = Math.Max(bMaxX, toMm(bb.Max.X));
-    bMinY = Math.Min(bMinY, toMm(bb.Min.Y)); bMaxY = Math.Max(bMaxY, toMm(bb.Max.Y));
-}}
-
-// Cache floor & roof bounding boxes
-var floorBbs = new List<Tuple<Floor, BoundingBoxXYZ>>();
-foreach (var f in floors) {{
-    BoundingBoxXYZ bb = f.get_BoundingBox(null);
-    if (bb != null) floorBbs.Add(Tuple.Create(f, bb));
-}}
-var roofBbs = new List<BoundingBoxXYZ>();
-foreach (var r in roofs) {{
-    BoundingBoxXYZ bb = r.get_BoundingBox(null);
-    if (bb != null) roofBbs.Add(bb);
-}}
-
-var floatingFurn = new List<string>();
-var unroofedIndoor = new List<string>();
-var colSlabClash = new List<string>();
-var flatRamps = new List<string>();
-var badElevs = new List<string>();
-var winWallIssues = new List<string>();
-
-// 1 & 2. Furniture & Plumbing: check supporting floor directly below & roof/upper-floor cover above
-var furns = new FilteredElementCollector(doc)
-    .WherePasses(new ElementMulticategoryFilter(new BuiltInCategory[] {{ BuiltInCategory.OST_Furniture, BuiltInCategory.OST_PlumbingFixtures }}))
-    .WhereElementIsNotElementType().Cast<FamilyInstance>().ToList();
-
-foreach (var fi in furns) {{
-    BoundingBoxXYZ bb = fi.get_BoundingBox(null);
-    if (bb == null) continue;
-    double cx = 0.5 * toMm(bb.Min.X + bb.Max.X);
-    double cy = 0.5 * toMm(bb.Min.Y + bb.Max.Y);
-    double zBot = toMm(bb.Min.Z);
-    double zTop = toMm(bb.Max.Z);
-
-    bool hasSupport = false;
-    bool hasCover = false;
-    foreach (var fb in floorBbs) {{
-        double fx0 = toMm(fb.Item2.Min.X), fx1 = toMm(fb.Item2.Max.X);
-        double fy0 = toMm(fb.Item2.Min.Y), fy1 = toMm(fb.Item2.Max.Y);
-        double fzTop = toMm(fb.Item2.Max.Z), fzBot = toMm(fb.Item2.Min.Z);
-        if (cx >= fx0 - 150 && cx <= fx1 + 150 && cy >= fy0 - 150 && cy <= fy1 + 150) {{
-            if (Math.Abs(fzTop - zBot) <= 350) hasSupport = true;
-            if (fzBot >= zTop + 400 && !fb.Item1.FloorType.Name.StartsWith("场地_")) hasCover = true;
-        }}
-    }}
-    foreach (var rb in roofBbs) {{
-        if (cx >= toMm(rb.Min.X) && cx <= toMm(rb.Max.X) && cy >= toMm(rb.Min.Y) && cy <= toMm(rb.Max.Y) && toMm(rb.Max.Z) >= zTop + 400) {{
-            hasCover = true;
-        }}
-    }}
-    string fname = fi.Symbol.FamilyName;
-    if (!hasSupport) {{
-        floatingFurn.Add(string.Format("Id={{0}} {{1}} at ({{2:F0}},{{3:F0}},Z={{4:F0}}) has NO supporting floor", fi.Id.IntegerValue, fname, cx, cy, zBot));
-    }}
-    bool isIndoorOnly = fname.Contains("床") || fname.Contains("浴缸") || fname.Contains("坐便") || fname.Contains("马桶") || fname.Contains("沙发");
-    if (isIndoorOnly && !hasCover) {{
-        unroofedIndoor.Add(string.Format("Id={{0}} {{1}} at ({{2:F0}},{{3:F0}},Z={{4:F0}}) has NO roof/slab cover above", fi.Id.IntegerValue, fname, cx, cy, zBot));
-    }}
-}}
-
-// 3. Columns / Decorative Columns piercing upper floor/balcony slabs
-var colElems = new FilteredElementCollector(doc)
-    .WherePasses(new ElementMulticategoryFilter(new BuiltInCategory[] {{ BuiltInCategory.OST_Columns, BuiltInCategory.OST_StructuralColumns, BuiltInCategory.OST_GenericModel }}))
-    .WhereElementIsNotElementType().Cast<FamilyInstance>()
-    .Where(f => f.Category.Id.IntegerValue != (int)BuiltInCategory.OST_GenericModel || f.Symbol.FamilyName.Contains("柱")).ToList();
-
-foreach (var col in colElems) {{
-    BoundingBoxXYZ cbb = col.get_BoundingBox(null);
-    if (cbb == null) continue;
-    double cx = 0.5 * toMm(cbb.Min.X + cbb.Max.X);
-    double cy = 0.5 * toMm(cbb.Min.Y + cbb.Max.Y);
-    double cz0 = toMm(cbb.Min.Z), cz1 = toMm(cbb.Max.Z);
-    foreach (var fb in floorBbs) {{
-        string ftn = fb.Item1.FloorType.Name;
-        if (ftn.StartsWith("场地_") || ftn.Contains("线脚")) continue;
-        double fx0 = toMm(fb.Item2.Min.X), fx1 = toMm(fb.Item2.Max.X);
-        double fy0 = toMm(fb.Item2.Min.Y), fy1 = toMm(fb.Item2.Max.Y);
-        double fz0 = toMm(fb.Item2.Min.Z), fz1 = toMm(fb.Item2.Max.Z);
-        // Only flag if column center is strictly INSIDE a balcony/slab above F1 (fz1 > 1000) AND column punches >200mm past slab top!
-        if (fz1 > 1000 && cx > fx0 + 150 && cx < fx1 - 150 && cy > fy0 + 150 && cy < fy1 - 150 && cz0 < fz0 - 100 && cz1 > fz1 + 200) {{
-            colSlabClash.Add(string.Format("Col Id={{0}} ({{1}}) at ({{2:F0}},{{3:F0}}) Z=[{{4:F0}}..{{5:F0}}] pierces Floor Id={{6}} Z=[{{7:F0}}..{{8:F0}}]",
-                col.Id.IntegerValue, col.Symbol.FamilyName, cx, cy, cz0, cz1, fb.Item1.Id.IntegerValue, fz0, fz1));
-        }}
-    }}
-}}
-
-// 4. Flat ramp check
-double rampMinTop = 1e9, rampMaxTop = -1e9;
-int rampCnt = 0;
-foreach (var fb in floorBbs) {{
-    string ftn = fb.Item1.FloorType.Name;
-    if (ftn.IndexOf(rampKw, StringComparison.OrdinalIgnoreCase) >= 0 || ftn.IndexOf("Ramp", StringComparison.OrdinalIgnoreCase) >= 0) {{
-        rampCnt++;
-        double zTop = toMm(fb.Item2.Max.Z);
-        rampMinTop = Math.Min(rampMinTop, zTop);
-        rampMaxTop = Math.Max(rampMaxTop, zTop);
-    }}
-}}
-if (rampCnt > 0 && (rampMaxTop - rampMinTop) < 50.0) {{
-    flatRamps.Add(string.Format("Found {{0}} ramp floor segments matching '{{1}}' but total Z drop is only {{2:F0}}mm (topZ={{3:F0}}..{{4:F0}}mm) - likely missing doc.Regenerate() after SlabShapeEditor.Enable()!",
-        rampCnt, rampKw, rampMaxTop - rampMinTop, rampMinTop, rampMaxTop));
-}}
-
-// 5. Elevation views inside building bounds or Far Clipping active
-foreach (View v in new FilteredElementCollector(doc).OfClass(typeof(View)).Cast<View>()) {{
-    if (v.IsTemplate || v.ViewType != ViewType.Elevation) continue;
-    ViewSection vs = v as ViewSection;
-    if (vs == null) continue;
-    double ox = toMm(vs.Origin.X), oy = toMm(vs.Origin.Y);
-    bool insideX = (Math.Abs(vs.ViewDirection.X) > 0.5) && (ox > bMinX - 100 && ox < bMaxX + 100);
-    bool insideY = (Math.Abs(vs.ViewDirection.Y) > 0.5) && (oy > bMinY - 100 && oy < bMaxY + 100);
-    if (insideX || insideY) {{
-        badElevs.Add(string.Format("Elevation '{{0}}' (Id={{1}}) Origin=({{2:F0}},{{3:F0}}) lies INSIDE building bounds X=[{{4:F0}}..{{5:F0}}], Y=[{{6:F0}}..{{7:F0}}]",
-            vs.Name, vs.Id.IntegerValue, ox, oy, bMinX, bMaxX, bMinY, bMaxY));
-    }}
-    Parameter fc = vs.get_Parameter(BuiltInParameter.VIEWER_BOUND_FAR_CLIPPING);
-    if (fc != null && fc.AsInteger() != 0) {{
-        badElevs.Add(string.Format("Elevation '{{0}}' (Id={{1}}) has Far Clipping enabled (may clip deep towers/roofs)", vs.Name, vs.Id.IntegerValue));
-    }}
-}}
-
-// 6. Windows/Doors taller than host wall
-var openings = new FilteredElementCollector(doc)
-    .WherePasses(new ElementMulticategoryFilter(new BuiltInCategory[] {{ BuiltInCategory.OST_Windows, BuiltInCategory.OST_Doors }}))
-    .WhereElementIsNotElementType().Cast<FamilyInstance>().ToList();
-foreach (var op in openings) {{
-    Wall hw = op.Host as Wall;
-    if (hw == null) continue;
-    BoundingBoxXYZ obb = op.get_BoundingBox(null);
-    BoundingBoxXYZ wbb = hw.get_BoundingBox(null);
-    if (obb == null || wbb == null) continue;
-    if (toMm(obb.Max.Z) > toMm(wbb.Max.Z) + 150) {{
-        winWallIssues.Add(string.Format("{{0}} Id={{1}} topZ={{2:F0}}mm exceeds host Wall Id={{3}} topZ={{4:F0}}mm",
-            op.Symbol.FamilyName, op.Id.IntegerValue, toMm(obb.Max.Z), hw.Id.IntegerValue, toMm(wbb.Max.Z)));
-    }}
-}}
-
-int totalIssues = floatingFurn.Count + unroofedIndoor.Count + colSlabClash.Count + flatRamps.Count + badElevs.Count + winWallIssues.Count;
-return new Dictionary<string, object> {{
-    {{ "passed", totalIssues == 0 }},
-    {{ "total_issues", totalIssues }},
-    {{ "ramp_summary", rampCnt > 0 ? string.Format("{{0}} segments, topZ={{1:F0}}mm..{{2:F0}}mm (drop={{3:F0}}mm)", rampCnt, rampMinTop, rampMaxTop, rampMaxTop - rampMinTop) : "none" }},
-    {{ "floating_furniture", floatingFurn }},
-    {{ "unroofed_indoor_fixtures", unroofedIndoor }},
-    {{ "column_slab_penetrations", colSlabClash }},
-    {{ "flat_ramps", flatRamps }},
-    {{ "elevation_issues", badElevs }},
-    {{ "window_wall_issues", winWallIssues }}
-}};
-'''
-    return call_bridge("/exec", {"code": code, "transaction": "none"}, timeout=60)
-
-
-def fix_elevations(args):
-    margin_mm = float(args.get("margin_mm", 3000.0))
-    hide_planting = "true" if args.get("hide_planting", True) else "false"
-    code = f'''
-Func<double, double> mm = v => v / 304.8;
-Func<double, double> toMm = ft => ft * 304.8;
-double margin = {margin_mm};
-bool hidePlant = {hide_planting};
-
-// Compute overall model bounding box (Walls + Floors)
-double minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
-foreach (Element e in new FilteredElementCollector(doc).WherePasses(new ElementMulticategoryFilter(new BuiltInCategory[] {{ BuiltInCategory.OST_Walls, BuiltInCategory.OST_Floors }})).WhereElementIsNotElementType()) {{
-    BoundingBoxXYZ bb = e.get_BoundingBox(null);
-    if (bb == null) continue;
-    minX = Math.Min(minX, toMm(bb.Min.X)); maxX = Math.Max(maxX, toMm(bb.Max.X));
-    minY = Math.Min(minY, toMm(bb.Min.Y)); maxY = Math.Max(maxY, toMm(bb.Max.Y));
-}}
-double midX = 0.5 * (minX + maxX), midY = 0.5 * (minY + maxY);
-ViewFamilyType elevVft = new FilteredElementCollector(doc).OfClass(typeof(ViewFamilyType)).Cast<ViewFamilyType>().FirstOrDefault(v => v.ViewFamily == ViewFamily.Elevation);
-ViewPlan refPlan = new FilteredElementCollector(doc).OfClass(typeof(ViewPlan)).Cast<ViewPlan>().FirstOrDefault(v => !v.IsTemplate && (v.Name == "场地" || v.ViewType == ViewType.FloorPlan));
-ElementId plantCat = new ElementId(BuiltInCategory.OST_Planting);
-
-var fixedList = new List<string>();
-var specs = new Tuple<string, double, double, double>[] {{
-    Tuple.Create("北", midX, maxY + margin, Math.PI / 2.0),
-    Tuple.Create("南", midX, minY - margin, -Math.PI / 2.0),
-    Tuple.Create("东", maxX + margin, midY, 0.0),
-    Tuple.Create("西", minX - margin, midY, Math.PI)
-}};
-
-foreach (var sp in specs) {{
-    ViewSection cur = new FilteredElementCollector(doc).OfClass(typeof(ViewSection)).Cast<ViewSection>()
-        .FirstOrDefault(v => !v.IsTemplate && v.ViewType == ViewType.Elevation && v.Name == sp.Item1);
-    bool needRecreate = false;
-    if (cur != null) {{
-        double ox = toMm(cur.Origin.X), oy = toMm(cur.Origin.Y);
-        if ((sp.Item1 == "北" && oy < maxY) || (sp.Item1 == "南" && oy > minY) || (sp.Item1 == "东" && ox < maxX) || (sp.Item1 == "西" && ox > minX)) {{
-            needRecreate = true;
-        }}
-    }}
-    if (needRecreate && elevVft != null && refPlan != null) {{
-        ElementId oldId = cur.Id;
-        cur.Name = sp.Item1 + "_old_tmp";
-        ElevationMarker em = ElevationMarker.CreateElevationMarker(doc, elevVft.Id, new XYZ(mm(sp.Item2), mm(sp.Item3), 0), 100);
-        ViewSection nv = em.CreateElevation(doc, refPlan.Id, 0);
-        double curAng = Math.Atan2(nv.ViewDirection.Y, nv.ViewDirection.X);
-        double rot = sp.Item4 - curAng;
-        if (Math.Abs(rot) > 0.01) ElementTransformUtils.RotateElement(doc, em.Id, Line.CreateBound(new XYZ(mm(sp.Item2), mm(sp.Item3), 0), new XYZ(mm(sp.Item2), mm(sp.Item3), 10)), rot);
-        nv.Name = sp.Item1;
-        cur = nv;
-        try {{ doc.Delete(oldId); }} catch {{}}
-        fixedList.Add(sp.Item1 + "(recreated)");
-    }}
-    if (cur != null) {{
-        cur.DetailLevel = ViewDetailLevel.Fine;
-        cur.DisplayStyle = DisplayStyle.ShadingWithEdges;
-        Parameter fc = cur.get_Parameter(BuiltInParameter.VIEWER_BOUND_FAR_CLIPPING);
-        if (fc != null && !fc.IsReadOnly) fc.Set(0);
-        try {{ cur.CropBoxActive = false; cur.CropBoxVisible = false; }} catch {{}}
-        if (hidePlant) try {{ cur.SetCategoryHidden(plantCat, true); }} catch {{}}
-    }}
-}}
-return new Dictionary<string, object> {{ {{ "bounds_mm", new double[] {{ minX, minY, maxX, maxY }} }}, {{ "recreated", fixedList }} }};
-'''
-    return call_bridge("/exec", {"code": code, "transaction": "auto", "transaction_name": "Fix Exterior Elevations"}, timeout=60)
-
-
-def create_sloped_ramp(args):
-    level_name = (args.get("level") or "GL").replace('"', '\\"')
-    floor_type = (args.get("floor_type") or "场地_车库坡道_250mm").replace('"', '\\"')
-    replace_existing = "true" if args.get("replace_existing_type", False) else "false"
-    quads = args.get("quads_mm") or []
-    quad_lines = []
-    for q in quads:
-        pts = q.get("pts") or []
-        zs = q.get("z_offsets") or [0, 0, 0, 0]
-        if len(pts) != 4 or len(zs) != 4:
-            return {"ok": False, "error": "Each quad must have 4 pts and 4 z_offsets."}
-        pts_cs = ",".join(f"new double[]{{{float(p[0])},{float(p[1])}}}" for p in pts)
-        zs_cs = ",".join(f"{float(z)}" for z in zs)
-        quad_lines.append(f"Tuple.Create(new List<double[]>{{{pts_cs}}}, new double[]{{{zs_cs}}})")
-    quads_cs = ",\n".join(quad_lines)
-    code = f'''
-Func<double, double> mm = v => v / 304.8;
-Func<double, double> toMm = ft => ft * 304.8;
-Func<double, double, double> hypot = (dx, dy) => Math.Sqrt(dx * dx + dy * dy);
-
-Level lv = new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>().FirstOrDefault(l => l.Name == "{level_name}");
-if (lv == null) throw new Exception("Level not found: {level_name}");
-FloorType ft = new FilteredElementCollector(doc).OfClass(typeof(FloorType)).Cast<FloorType>().FirstOrDefault(f => f.Name == "{floor_type}");
-if (ft == null) throw new Exception("FloorType not found: {floor_type}");
-
-if ({replace_existing}) {{
-    var olds = new FilteredElementCollector(doc).OfClass(typeof(Floor)).Cast<Floor>().Where(f => f.FloorType.Name == "{floor_type}").Select(f => f.Id).ToList();
-    foreach (var id in olds) doc.Delete(id);
-    doc.Regenerate();
-}}
-
-var quads = new List<Tuple<List<double[]>, double[]>> {{
-{quads_cs}
-}};
-
-var ids = new List<int>();
-double minTop = 1e9, maxTop = -1e9;
-foreach (var q in quads) {{
-    CurveArray ca = new CurveArray();
-    for (int i = 0; i < 4; i++) {{
-        double[] a = q.Item1[i], b = q.Item1[(i + 1) % 4];
-        ca.Append(Line.CreateBound(new XYZ(mm(a[0]), mm(a[1]), 0), new XYZ(mm(b[0]), mm(b[1]), 0)));
-    }}
-    Floor fl = doc.Create.NewFloor(ca, ft, lv, false);
-    Parameter op = fl.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM);
-    if (op != null && !op.IsReadOnly) op.Set(0.0);
-    doc.Regenerate();
-    SlabShapeEditor sse = fl.SlabShapeEditor;
-    sse.Enable();
-    doc.Regenerate(); // CRITICAL: populate vertices after Enable()
-    foreach (SlabShapeVertex v in sse.SlabShapeVertices) {{
-        double vx = toMm(v.Position.X), vy = toMm(v.Position.Y);
-        int bi = 0; double bd = 1e12;
-        for (int k = 0; k < 4; k++) {{
-            double d = hypot(vx - q.Item1[k][0], vy - q.Item1[k][1]);
-            if (d < bd) {{ bd = d; bi = k; }}
-        }}
-        sse.ModifySubElement(v, mm(q.Item2[bi]));
-    }}
-    doc.Regenerate();
-    BoundingBoxXYZ bb = fl.get_BoundingBox(null);
-    if (bb != null) {{
-        minTop = Math.Min(minTop, toMm(bb.Max.Z));
-        maxTop = Math.Max(maxTop, toMm(bb.Max.Z));
-    }}
-    ids.Add(fl.Id.IntegerValue);
-}}
-return new Dictionary<string, object> {{
-    {{ "created_count", ids.Count }},
-    {{ "floor_ids", ids }},
-    {{ "min_seg_top_z_mm", Math.Round(minTop, 1) }},
-    {{ "max_seg_top_z_mm", Math.Round(maxTop, 1) }},
-    {{ "verified_z_drop_mm", Math.Round(maxTop - minTop, 1) }}
-}};
-'''
-    return call_bridge("/exec", {"code": code, "transaction": "auto", "transaction_name": "Create Sloped Ramp"}, timeout=90)
-
-
-ARCH_ROLE_PRESETS = {
-    "garage_shutter":    (["卷帘门", "车库门"], "建筑\\门"),
-    "casement_mul":      (["单扇平开窗2 - 带贴面", "单扇平开窗", "平开窗"], "建筑\\窗"),
-    "combo_win_3x3":     (["组合窗 - 三层三列", "三层三列"], "建筑\\窗"),
-    "combo_win_3x2":     (["组合窗 - 三层双列", "三层双列"], "建筑\\窗"),
-    "combo_win_2x1":     (["组合窗 - 双层单列", "双层单列", "双层双列"], "建筑\\窗"),
-    "awning_high_win":   (["上悬窗 - 带贴面", "上悬窗"], "建筑\\窗"),
-    "glass_double_door": (["双面嵌板镶玻璃门 3 - 带亮窗", "双面嵌板镶玻璃门", "嵌板玻璃门"], "建筑\\门"),
-    "sliding_glass_door":(["双扇推拉门6 - 带亮窗", "双扇推拉门", "推拉门"], "建筑\\门"),
-    "wood_panel_door":   (["单嵌板木门 1", "单嵌板木门", "木门"], "建筑\\门"),
-    "double_wood_door":  (["双面嵌板木门 2", "双面嵌板木门", "双扇木门"], "建筑\\门"),
-}
-
-
 def resolve_arch_family(args):
     role = (args.get("role") or "").strip()
     keywords, sub = ARCH_ROLE_PRESETS.get(role, ([role], ""))
@@ -832,261 +567,73 @@ def resolve_arch_family(args):
                 break
     if not best:
         return {"ok": False, "role": role, "error": f"No matching 3D .rfa found for role '{role}' under {LIBRARY_ROOT}"}
-
     if not args.get("load", False):
         return {"ok": True, "role": role, "resolved": best}
 
-    rfa_path = best["path"].replace("\\", "\\\\")
-    new_type = (args.get("new_type_name") or "").replace('"', '\\"')
-    w_mm = args.get("width_mm")
-    h_mm = args.get("height_mm")
-    set_w = f'SetMM(sym, "宽度", {float(w_mm)});' if w_mm is not None else ""
-    set_h = f'SetMM(sym, "高度", {float(h_mm)});' if h_mm is not None else ""
-    dup_cs = f'''
-if (!string.IsNullOrEmpty("{new_type}")) {{
-    FamilySymbol ex = new FilteredElementCollector(doc).OfClass(typeof(FamilySymbol)).Cast<FamilySymbol>()
-        .FirstOrDefault(s => s.FamilyName == fam.Name && s.Name == "{new_type}");
-    sym = ex ?? (sym.Duplicate("{new_type}") as FamilySymbol);
-}}
-''' if new_type else ""
-    code = f'''
-Family fam = SafeLoadFamily("{rfa_path}", null, false);
-if (fam == null) throw new Exception("Failed to load family: {rfa_path}");
-FamilySymbol sym = null;
-foreach (ElementId sid in fam.GetFamilySymbolIds()) {{
-    sym = doc.GetElement(sid) as FamilySymbol;
-    if (sym != null) break;
-}}
-if (sym == null) throw new Exception("No symbol found in family: " + fam.Name);
-{dup_cs}
-{set_w}
-{set_h}
-if (!sym.IsActive) sym.Activate();
-return new Dictionary<string, object> {{
-    {{ "family_name", fam.Name }},
-    {{ "symbol_name", sym.Name }},
-    {{ "symbol_id", sym.Id.IntegerValue }},
-    {{ "rfa_path", "{rfa_path}" }}
-}};
-'''
-    loaded = call_bridge("/exec", {"code": code, "transaction": "auto", "transaction_name": "Load Arch Family"}, timeout=90)
+    payload = {"rfa_path": best["path"]}
+    if args.get("new_type_name"):
+        payload["new_type_name"] = args["new_type_name"]
+    if args.get("width_mm") is not None:
+        payload["width_mm"] = float(args["width_mm"])
+    if args.get("height_mm") is not None:
+        payload["height_mm"] = float(args["height_mm"])
+    loaded = call_bridge("/load_arch_family", payload, timeout=90)
     if loaded.get("ok"):
         loaded["resolved"] = best
     return loaded
 
 
-def create_asymmetric_wall_type(args):
-    name = (args.get("name") or "地上外墙_200核心+100外保温").replace('"', '\\"')
-    core_mm = float(args.get("core_thickness_mm", 200.0))
-    ext_mm = float(args.get("exterior_finish_mm", 100.0))
-    core_mat = (args.get("core_material") or "加气混凝土砌块").replace('"', '\\"')
-    ext_mat = (args.get("exterior_material") or "米黄色涂料").replace('"', '\\"')
-    rgb = args.get("exterior_rgb") or [235, 220, 185]
-    code = f'''
-Func<double, double> mm = v => v / 304.8;
-Func<string, byte, byte, byte, Material> getMat = (mn, r, g, b) => {{
-    Material m = new FilteredElementCollector(doc).OfClass(typeof(Material)).Cast<Material>().FirstOrDefault(x => x.Name == mn);
-    if (m == null) m = doc.GetElement(Material.Create(doc, mn)) as Material;
-    m.Color = new Color(r, g, b);
-    m.UseRenderAppearanceForShading = false;
-    return m;
-}};
-Material mCore = getMat("{core_mat}", 190, 190, 186);
-Material mExt  = getMat("{ext_mat}", {int(rgb[0])}, {int(rgb[1])}, {int(rgb[2])});
-
-WallType wt = new FilteredElementCollector(doc).OfClass(typeof(WallType)).Cast<WallType>()
-    .FirstOrDefault(w => w.Name == "{name}");
-if (wt == null) {{
-    WallType baseWt = new FilteredElementCollector(doc).OfClass(typeof(WallType)).Cast<WallType>()
-        .First(w => w.Kind == WallKind.Basic && w.GetCompoundStructure() != null);
-    wt = baseWt.Duplicate("{name}") as WallType;
-}}
-var layers = new List<CompoundStructureLayer> {{
-    new CompoundStructureLayer(mm({ext_mm}), MaterialFunctionAssignment.Finish1, mExt.Id),
-    new CompoundStructureLayer(mm({core_mm}), MaterialFunctionAssignment.Structure, mCore.Id)
-}};
-CompoundStructure cs = CompoundStructure.CreateSimpleCompoundStructure(layers);
-// Exterior Finish1 = index 0 (outside core); Structural Core = index 1 (inside core boundary!)
-cs.SetNumberOfShellLayers(ShellLayerType.Exterior, 1);
-cs.SetNumberOfShellLayers(ShellLayerType.Interior, 0);
-wt.SetCompoundStructure(cs);
-return new Dictionary<string, object> {{
-    {{ "wall_type_id", wt.Id.IntegerValue }},
-    {{ "name", wt.Name }},
-    {{ "total_width_mm", Math.Round(wt.Width * 304.8, 1) }},
-    {{ "core_mm", {core_mm} }},
-    {{ "exterior_finish_mm", {ext_mm} }},
-    {{ "tip", "Place with WALL_KEY_REF_PARAM = WallLocationLine.CoreCenterline so core centers on grid and exterior finish extends outward." }}
-}};
-'''
-    return call_bridge("/exec", {"code": code, "transaction": "auto", "transaction_name": "Create Asymmetric WallType"}, timeout=60)
+DIRECT_ROUTES = {
+    "revit_summary": ("/summary", 65),
+    "revit_open_document": ("/open_doc", 120),
+    "revit_inspect_rvt_readonly": ("/inspect_rvt_readonly", 120),
+    "revit_query_elements": ("/query_elements", 65),
+    "revit_create_levels_grids": ("/create_levels_grids", 65),
+    "revit_create_walls": ("/create_walls", 65),
+    "revit_create_floor": ("/create_floor", 65),
+    "revit_create_roof": ("/create_roof", 65),
+    "revit_place_openings": ("/place_openings", 65),
+    "revit_create_stair": ("/create_stair", 90),
+    "revit_list_batches": ("/list_batches", 65),
+    "revit_rollback_batch": ("/rollback_batch", 65),
+    "revit_checkpoint": ("/checkpoint", 90),
+    "revit_inspect_rfa": ("/inspect_rfa", 65),
+    "revit_load_family": ("/load_family", 90),
+    "revit_create_asymmetric_wall_type": ("/create_asymmetric_wall_type", 65),
+    "revit_place_furniture": ("/place_furniture", 65),
+    "revit_cut_floor_opening": ("/cut_floor_opening", 65),
+    "revit_create_topography_and_pad": ("/create_topography_and_pad", 65),
+    "revit_create_sloped_ramp": ("/create_sloped_ramp", 90),
+    "revit_audit_model": ("/audit_model", 65),
+    "revit_fix_elevations": ("/fix_elevations", 65),
+    "revit_auto_annotate_plan": ("/auto_annotate_plan", 65),
+    "revit_export_view": ("/export_view", 90),
+    "revit_switch_view": ("/switch_view", 65),
+    "revit_save": ("/save", 90),
+}
 
 
-def auto_annotate_plan(args):
-    view_name = (args.get("view_name") or "F1").replace('"', '\\"')
-    do_dims = "true" if args.get("add_grid_dimensions", True) else "false"
-    do_doors = "true" if args.get("tag_doors", True) else "false"
-    do_wins = "true" if args.get("tag_windows", True) else "false"
-    off_mm = float(args.get("dim_offset_mm", 1800.0))
-    code = f'''
-Func<double, double> mm = v => v / 304.8;
-ViewPlan vp = new FilteredElementCollector(doc).OfClass(typeof(ViewPlan)).Cast<ViewPlan>()
-    .FirstOrDefault(v => !v.IsTemplate && v.ViewType == ViewType.FloorPlan && v.Name == "{view_name}");
-if (vp == null) throw new Exception("FloorPlan view not found: {view_name}");
-
-int dimsCreated = 0, tagsCreated = 0;
-
-if ({do_dims}) {{
-    var grids = new FilteredElementCollector(doc).OfClass(typeof(Grid)).Cast<Grid>().ToList();
-    var vGrids = new List<Grid>(); // vertical (X-constant)
-    var hGrids = new List<Grid>(); // horizontal (Y-constant)
-    double minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
-    foreach (var g in grids) {{
-        Line ln = g.Curve as Line;
-        if (ln == null) continue;
-        XYZ d = ln.Direction;
-        XYZ p0 = ln.GetEndPoint(0), p1 = ln.GetEndPoint(1);
-        minX = Math.Min(minX, Math.Min(p0.X, p1.X)); maxX = Math.Max(maxX, Math.Max(p0.X, p1.X));
-        minY = Math.Min(minY, Math.Min(p0.Y, p1.Y)); maxY = Math.Max(maxY, Math.Max(p0.Y, p1.Y));
-        if (Math.Abs(d.Y) > Math.Abs(d.X)) vGrids.Add(g);
-        else hGrids.Add(g);
-    }}
-    vGrids = vGrids.OrderBy(g => g.Curve.GetEndPoint(0).X).ToList();
-    hGrids = hGrids.OrderBy(g => g.Curve.GetEndPoint(0).Y).ToList();
-
-    Action<List<Grid>, Line> addDimLine = (gList, dimLn) => {{
-        if (gList.Count < 2) return;
-        ReferenceArray ra = new ReferenceArray();
-        foreach (var g in gList) ra.Append(new Reference(g));
-        try {{ doc.Create.NewDimension(vp, dimLn, ra); dimsCreated++; }} catch {{}}
-    }};
-
-    double o1 = mm({off_mm});
-    double o2 = mm({off_mm} + 900.0);
-    if (vGrids.Count >= 2) {{
-        // South bay-by-bay + total
-        addDimLine(vGrids, Line.CreateBound(new XYZ(minX, minY + o1, 0), new XYZ(maxX, minY + o1, 0)));
-        addDimLine(new List<Grid> {{ vGrids.First(), vGrids.Last() }}, Line.CreateBound(new XYZ(minX, minY + o2 * 0.4, 0), new XYZ(maxX, minY + o2 * 0.4, 0)));
-        // North bay-by-bay
-        addDimLine(vGrids, Line.CreateBound(new XYZ(minX, maxY - o1, 0), new XYZ(maxX, maxY - o1, 0)));
-    }}
-    if (hGrids.Count >= 2) {{
-        // West bay-by-bay + total
-        addDimLine(hGrids, Line.CreateBound(new XYZ(minX + o1, minY, 0), new XYZ(minX + o1, maxY, 0)));
-        addDimLine(new List<Grid> {{ hGrids.First(), hGrids.Last() }}, Line.CreateBound(new XYZ(minX + o2 * 0.4, minY, 0), new XYZ(minX + o2 * 0.4, maxY, 0)));
-        // East bay-by-bay
-        addDimLine(hGrids, Line.CreateBound(new XYZ(maxX - o1, minY, 0), new XYZ(maxX - o1, maxY, 0)));
-    }}
-}}
-
-Action<BuiltInCategory> tagCat = (bic) => {{
-    var elems = new FilteredElementCollector(doc, vp.Id).OfCategory(bic).WhereElementIsNotElementType().ToList();
-    foreach (var el in elems) {{
-        LocationPoint lp = el.Location as LocationPoint;
-        if (lp == null) continue;
-        try {{
-            IndependentTag.Create(doc, vp.Id, new Reference(el), false, TagMode.TM_ADDBY_CATEGORY, TagOrientation.Horizontal, lp.Point);
-            tagsCreated++;
-        }} catch {{}}
-    }}
-}};
-if ({do_doors}) tagCat(BuiltInCategory.OST_Doors);
-if ({do_wins}) tagCat(BuiltInCategory.OST_Windows);
-
-return new Dictionary<string, object> {{ {{ "view", vp.Name }}, {{ "dimensions_created", dimsCreated }}, {{ "tags_created", tagsCreated }} }};
-'''
-    return call_bridge("/exec", {"code": code, "transaction": "auto", "transaction_name": "Auto Annotate FloorPlan"}, timeout=60)
-
-
-def create_topography_and_pad(args):
-    b = args.get("bounds_mm") or [-15000, -15000, 30000, 25000]
-    if len(b) != 4:
-        return {"ok": False, "error": "bounds_mm must be [minX, minY, maxX, maxY]"}
-    elev_mm = float(args.get("elevation_mm", -1200.0))
-    mat_name = (args.get("material_name") or "场地草坪").replace('"', '\\"')
-    rgb = args.get("rgb") or [112, 158, 86]
-    pad_lv = (args.get("pad_level") or "").replace('"', '\\"')
-    pad_poly = args.get("pad_polygon_mm") or []
-    pad_pts_cs = ",".join(f"new XYZ(mm({float(p[0])}), mm({float(p[1])}), 0)" for p in pad_poly)
-    code = f'''
-Func<double, double> mm = v => v / 304.8;
-Material mat = new FilteredElementCollector(doc).OfClass(typeof(Material)).Cast<Material>().FirstOrDefault(m => m.Name == "{mat_name}");
-if (mat == null) mat = doc.GetElement(Material.Create(doc, "{mat_name}")) as Material;
-mat.Color = new Color({int(rgb[0])}, {int(rgb[1])}, {int(rgb[2])});
-mat.UseRenderAppearanceForShading = false;
-
-double z = mm({elev_mm});
-var pts = new List<XYZ> {{
-    new XYZ(mm({float(b[0])}), mm({float(b[1])}), z),
-    new XYZ(mm({float(b[2])}), mm({float(b[1])}), z),
-    new XYZ(mm({float(b[2])}), mm({float(b[3])}), z),
-    new XYZ(mm({float(b[0])}), mm({float(b[3])}), z)
-}};
-var topo = Autodesk.Revit.DB.Architecture.TopographySurface.Create(doc, pts);
-topo.MaterialId = mat.Id;
-
-int padId = -1;
-var padPts = new List<XYZ> {{ {pad_pts_cs} }};
-if (!string.IsNullOrEmpty("{pad_lv}") && padPts.Count >= 3) {{
-    Level lvPad = new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>().FirstOrDefault(l => l.Name == "{pad_lv}");
-    BuildingPadType padType = new FilteredElementCollector(doc).OfClass(typeof(BuildingPadType)).Cast<BuildingPadType>().FirstOrDefault();
-    if (lvPad != null && padType != null) {{
-        CurveLoop cl = new CurveLoop();
-        for (int i = 0; i < padPts.Count; i++) {{
-            cl.Append(Line.CreateBound(padPts[i], padPts[(i + 1) % padPts.Count]));
-        }}
-        var pad = Autodesk.Revit.DB.Architecture.BuildingPad.Create(doc, padType.Id, lvPad.Id, new List<CurveLoop> {{ cl }});
-        padId = pad.Id.IntegerValue;
-    }}
-}}
-return new Dictionary<string, object> {{
-    {{ "topography_id", topo.Id.IntegerValue }},
-    {{ "building_pad_id", padId }},
-    {{ "elevation_mm", {elev_mm} }}
-}};
-'''
-    return call_bridge("/exec", {"code": code, "transaction": "auto", "transaction_name": "Create Topography and BuildingPad"}, timeout=60)
-
-
-def inspect_rvt_readonly(args):
-    path = (args.get("path") or "").replace("\\", "\\\\").replace('"', '\\"')
-    if not path:
-        return {"ok": False, "error": "path is required"}
-    code = f'''
-Func<double, double> toMm = ft => ft * 304.8;
-string p = "{path}";
-if (!System.IO.File.Exists(p)) throw new Exception("File not found: " + p);
-Document bg = doc.Application.OpenDocumentFile(p);
-try {{
-    var levels = new FilteredElementCollector(bg).OfClass(typeof(Level)).Cast<Level>()
-        .OrderBy(l => l.Elevation).Select(l => l.Name + "=" + Math.Round(toMm(l.Elevation))).ToList();
-    BuiltInCategory[] cats = new BuiltInCategory[] {{
-        BuiltInCategory.OST_Walls, BuiltInCategory.OST_Floors, BuiltInCategory.OST_Roofs,
-        BuiltInCategory.OST_Doors, BuiltInCategory.OST_Windows, BuiltInCategory.OST_Stairs,
-        BuiltInCategory.OST_StairsRailing, BuiltInCategory.OST_Ramps, BuiltInCategory.OST_GenericModel,
-        BuiltInCategory.OST_Furniture, BuiltInCategory.OST_PlumbingFixtures, BuiltInCategory.OST_Planting,
-        BuiltInCategory.OST_Topography, BuiltInCategory.OST_BuildingPad, BuiltInCategory.OST_Dimensions, BuiltInCategory.OST_Sheets
-    }};
-    var counts = new Dictionary<string, int>();
-    foreach (var c in cats) {{
-        int n = new FilteredElementCollector(bg).OfCategory(c).WhereElementIsNotElementType().GetElementCount();
-        if (n > 0) counts[c.ToString().Replace("OST_", "")] = n;
-    }}
-    var fams = new FilteredElementCollector(bg).OfClass(typeof(FamilyInstance)).Cast<FamilyInstance>()
-        .Where(fi => fi.Category != null && fi.Category.CategoryType == CategoryType.Model)
-        .GroupBy(fi => fi.Category.Name + "::" + fi.Symbol.FamilyName)
-        .Select(g => g.Key + " x" + g.Count()).OrderBy(x => x).Take(50).ToList();
-    return new Dictionary<string, object> {{
-        {{ "title", bg.Title }},
-        {{ "levels", levels }},
-        {{ "counts", counts }},
-        {{ "families", fams }}
-    }};
-}} finally {{
-    bg.Close(false);
-}}
-'''
-    return call_bridge("/exec", {"code": code, "transaction": "none"}, timeout=120)
+def dispatch_tool(name, args):
+    args = args or {}
+    if name == "revit_health":
+        res = call_bridge("/health")
+        res["bridge_url"] = BASE_URL
+        res["library_root"] = LIBRARY_ROOT
+        res["library_exists"] = os.path.isdir(LIBRARY_ROOT)
+        res["token_loaded"] = bool(_load_bridge_token())
+        return res
+    if name == "revit_search_library":
+        return search_library(args)
+    if name == "revit_resolve_arch_family":
+        return resolve_arch_family(args)
+    if name == "revit_exec":
+        t_s = max(65, int(args.get("timeout_ms", 60000)) // 1000 + 10)
+        return call_bridge("/exec", args, timeout=t_s)
+    if name in DIRECT_ROUTES:
+        route, timeout = DIRECT_ROUTES[name]
+        payload = None if name in ("revit_summary", "revit_list_batches") else args
+        return call_bridge(route, payload, timeout=timeout)
+    return {"ok": False, "error": f"Unknown tool: {name}"}
 
 
 def send_msg(obj):

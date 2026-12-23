@@ -1,6 +1,11 @@
-# Revit 2018 Bridge v2.2 — Engineering Playbook & Verified Gotchas
+# Revit 2018 Bridge v3.0 — Engineering Playbook & Verified Gotchas
 
-This bridge connects Antigravity (or any MCP client) directly to Autodesk Revit 2018 over local loopback HTTP (`http://127.0.0.1:48884`) + stdio MCP (`revit2018_mcp.py`), eliminating Computer Use clicks, Dynamo manual runs, and desktop screenshots.
+This bridge connects any MCP client (Antigravity, Cursor, Claude Desktop, Cline, Cherry Studio, DeepSeek Harness `dsh`) directly to Autodesk Revit 2018 over token-authenticated local loopback HTTP (`http://127.0.0.1:48884`) + stdio MCP (`revit2018_mcp.py`, 30 native tools).
+
+## 0. v3.0 Golden Rules (Prefer Native JSON Tools & Safe Rollback!)
+- **Prefer JSON Building Blocks Over `revit_exec`**: Use `revit_create_levels_grids`, `revit_create_walls`, `revit_create_floor`, `revit_create_roof`, `revit_place_openings`, `revit_create_stair`, `revit_create_topography_and_pad`, and `revit_create_sloped_ramp` first. They run natively in compiled C# (zero dynamic compile overhead, zero memory leaks, works reliably with every LLM) and automatically tag elements with `MCP:<batch_id>`.
+- **Checkpoint & Rollback**: Before major edits, call `revit_checkpoint(label="before_roof")`. If a modeling batch turns out wrong, call `revit_rollback_batch(batch_id="latest")` (or inspect via `revit_list_batches()`) instead of leaving duplicate overlapping geometry.
+- **Local Security Gate**: v3.0 enforces `X-Bridge-Token` authentication and rejects any browser `Origin` header (`403`). `revit2018_mcp.py` auto-reads `%LOCALAPPDATA%\Revit2018Bridge\bridge.token` when `REVIT_BRIDGE_TOKEN` is unset.
 
 ## 1. Standard Modeling Workflow (Zero-Error Loop)
 1. **Context First**: Call `revit_health` + `revit_summary` + `revit_query_elements(level="F2")` to read exact grid coordinates, level elevations, and existing elements in mm. Never guess origin coordinates.

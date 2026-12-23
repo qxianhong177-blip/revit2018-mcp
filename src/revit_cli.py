@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""CLI client v2.0 for Revit2018Bridge (http://127.0.0.1:48884)."""
+"""CLI client v3.0 for Revit2018Bridge (http://127.0.0.1:48884)."""
 import argparse
 import json
 import os
@@ -10,10 +10,29 @@ import urllib.request
 BASE_URL = (os.environ.get("REVIT_BRIDGE_URL") or "http://127.0.0.1:48884").rstrip("/")
 
 
+def _load_token():
+    tok = (os.environ.get("REVIT_BRIDGE_TOKEN") or "").strip()
+    if tok:
+        return tok
+    local_app = os.environ.get("LOCALAPPDATA") or ""
+    if local_app:
+        p = os.path.join(local_app, "Revit2018Bridge", "bridge.token")
+        if os.path.isfile(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    return f.read().strip()
+            except Exception:
+                pass
+    return ""
+
+
 def call_bridge(route, payload=None, timeout=65):
     url = BASE_URL + route
     data = None
     headers = {"Accept": "application/json"}
+    tok = _load_token()
+    if tok:
+        headers["X-Bridge-Token"] = tok
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json; charset=utf-8"
@@ -83,6 +102,13 @@ def main():
     ps = sub.add_parser("save")
     ps.add_argument("--path", default=None)
 
+    sub.add_parser("audit")
+    sub.add_parser("batches")
+    prb = sub.add_parser("rollback")
+    prb.add_argument("--batch", default="latest")
+    pcp = sub.add_parser("checkpoint")
+    pcp.add_argument("--label", default="checkpoint")
+
     args = p.parse_args()
     if args.cmd == "ping":
         res = call_bridge("/ping")
@@ -126,6 +152,14 @@ def main():
         payload = {}
         if args.path: payload["path"] = args.path
         res = call_bridge("/save", payload, timeout=90)
+    elif args.cmd == "audit":
+        res = call_bridge("/audit_model", {})
+    elif args.cmd == "batches":
+        res = call_bridge("/list_batches")
+    elif args.cmd == "rollback":
+        res = call_bridge("/rollback_batch", {"batch_id": args.batch})
+    elif args.cmd == "checkpoint":
+        res = call_bridge("/checkpoint", {"label": args.label}, timeout=90)
     else:
         res = {"ok": False, "error": "Unknown command"}
 
