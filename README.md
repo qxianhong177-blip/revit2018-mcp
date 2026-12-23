@@ -54,18 +54,21 @@ cd revit2018-mcp
 ```
 （或直接点击 GitHub 右上角 `Code -> Download ZIP` 解压到本地目录。）
 
-### 第 2 步：运行一键安装脚本
-请先**关闭正在运行的 Revit 2018**（防止 DLL 文件被占用），在仓库根目录打开 PowerShell 运行：
+### 第 2 步：一键安装（双击即可）
+请先**关闭正在运行的 Revit 2018**（防止 DLL 文件被占用），然后：
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1
-```
+- **最简单（推荐小白）**：直接鼠标双击根目录下的 **`install.bat`**，等待 3 秒自动编译注册完成，窗口会停住显示可直接复制的 MCP 配置 JSON。
+- **命令行方式**（如需手动指定非常规 Revit 安装目录或先演练）：
+  ```powershell
+  # 默认自动探测安装
+  powershell -ExecutionPolicy Bypass -File .\install.ps1
 
-> 如果你的 Revit 2018 安装在非常规路径导致未自动检出，可手动指定目录：
-> ```powershell
-> powershell -ExecutionPolicy Bypass -File .\install.ps1 -RevitDir "E:\Autodesk\Revit 2018"
-> ```
-> 也可以先运行 `.\install.ps1 -DryRun` 预览检测结果而不写入任何文件。
+  # 手动指定非常规安装目录
+  powershell -ExecutionPolicy Bypass -File .\install.ps1 -RevitDir "E:\Autodesk\Revit 2018"
+
+  # 仅演练检测，不写入任何文件
+  powershell -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
+  ```
 
 脚本会自动完成：
 1. 自动探测 Revit 2018 安装目录与 `RevitAPI.dll` / `RevitAPIUI.dll`；
@@ -108,10 +111,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 > **多语言 / 自定义族库路径**：默认自动按 `China → Chinese → US Metric → Generic → Libraries` 探测 `C:\ProgramData\Autodesk\RVT 2018\Libraries`。如果你的族库在其它盘符，在 `env` 中补充 `"REVIT_LIBRARY_ROOT": "D:\\RVT2018\\Libraries\\China"` 即可。
 
 ### 一键卸载
-关闭 Revit 2018 后运行：
-```powershell
-powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
-```
+关闭 Revit 2018 后，直接双击 **`uninstall.bat`**（或在 PowerShell 中运行 `powershell -ExecutionPolicy Bypass -File .\uninstall.ps1`）。
 
 ---
 
