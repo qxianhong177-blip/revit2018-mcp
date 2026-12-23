@@ -75,8 +75,9 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 ### 第 3 步：启动 Revit 2018 并接入 AI 客户端
 1. 启动 Revit 2018，首次加载插件弹窗时点击 **“总是加载 (Always Load)”**。
-2. 将 `install.ps1` 输出的 JSON 粘贴到你使用的 MCP 客户端配置文件中（如 Antigravity / Cursor / Claude Desktop / Cline）：
+2. 将 `install.ps1` 输出的配置添加到你使用的 MCP 客户端中（不绑定特定客户端或大模型，支持 **Cursor / Claude Desktop / Cline / Cherry Studio / Trae / Antigravity / DeepSeek Harness (`dsh`)** 等所有标准 MCP 客户端）：
 
+**通用 MCP 客户端（JSON 格式：Cursor / Claude Desktop / Cline / Cherry Studio / Antigravity）**：
 ```json
 {
   "mcpServers": {
@@ -91,7 +92,20 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 }
 ```
 
-> **多语言 / 自定义族库路径**：默认自动按 `China → Chinese → US Metric → Generic → Libraries` 探测 `C:\ProgramData\Autodesk\RVT 2018\Libraries`。如果你的族库在其它盘符，在 `"env"` 中补充 `"REVIT_LIBRARY_ROOT": "D:\\RVT2018\\Libraries\\China"` 即可。
+**DeepSeek Harness (`dsh`) 接入（`cordis.yml`）**：
+```yaml
+- id: mcp-revit2018
+  name: '@deepseek-ai/dsh-mcp-client'
+  config:
+    serverName: revit2018
+    transport: stdio
+    command: 'C:\Path\To\python.exe'
+    args: ['C:\Path\To\revit2018-mcp\src\revit2018_mcp.py']
+    env:
+      REVIT_BRIDGE_URL: 'http://127.0.0.1:48884'
+```
+
+> **多语言 / 自定义族库路径**：默认自动按 `China → Chinese → US Metric → Generic → Libraries` 探测 `C:\ProgramData\Autodesk\RVT 2018\Libraries`。如果你的族库在其它盘符，在 `env` 中补充 `"REVIT_LIBRARY_ROOT": "D:\\RVT2018\\Libraries\\China"` 即可。
 
 ### 一键卸载
 关闭 Revit 2018 后运行：
@@ -127,7 +141,7 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 | | `revit_switch_view` | 切换 Revit 当前活动视图（精确区分 `FloorPlan` 与 `EngineeringPlan`） |
 | | `revit_save` | 静默保存或另存为当前 `.rvt` 文档 |
 
-> 更多实战提示词见 [examples/prompts.md](examples/prompts.md)，AI 工程建模避坑规范见 [docs/PLAYBOOK.md](docs/PLAYBOOK.md)（建议在提示词中让 AI 先阅读该手册）。
+> AI 工程建模避坑规范见 [docs/PLAYBOOK.md](docs/PLAYBOOK.md)（建议在首次对话中让 AI 先阅读该手册）。
 
 ---
 
