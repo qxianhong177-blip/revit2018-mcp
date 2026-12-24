@@ -6,6 +6,8 @@
 [![Revit](https://img.shields.io/badge/Autodesk%20Revit-2018%20(x64)-0696D7?style=flat-square)](#)
 [![MCP](https://img.shields.io/badge/Protocol-MCP%20stdio-10B981?style=flat-square)](#)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Stdlib%20%2B%20csc.exe)-F59E0B?style=flat-square)](#)
+[![Downloads](https://img.shields.io/github/downloads/qxianhong177-blip/revit2018-mcp/total?style=flat-square&label=Downloads&color=22C55E)](https://github.com/qxianhong177-blip/revit2018-mcp/releases/latest)
+[![Stars](https://img.shields.io/github/stars/qxianhong177-blip/revit2018-mcp?style=flat-square&color=EAB308)](https://github.com/qxianhong177-blip/revit2018-mcp/stargazers)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
 目前社区里绝大多数 Revit MCP 项目仅支持 Revit 2023–2026（.NET 8）且需要 Visual Studio / NuGet 编译；而国内高校机房、BIM 课程设计及“全国 BIM 技能等级考试”仍有大量同学在使用 **Revit 2018**。
@@ -50,12 +52,13 @@
 - Autodesk Revit 2018 (x64)
 - Python 3.8+（建议官方安装包，避开 Windows Store 空壳）
 
-### 第 1 步：下载仓库
-```powershell
-git clone https://github.com/qxianhong177-blip/revit2018-mcp.git
-cd revit2018-mcp
-```
-（或直接点击 GitHub 右上角 `Code -> Download ZIP` 解压到本地目录。）
+### 第 1 步：下载安装压缩包或克隆仓库
+- **小白直接下载（推荐）**：前往右侧 [Releases 最新发行版](https://github.com/qxianhong177-blip/revit2018-mcp/releases/latest)，下载 **`revit2018-mcp-v3.0.0.zip`** 并解压到本地任意文件夹。
+- **使用 Git / AI Agent 自动拉取**：
+  ```powershell
+  git clone https://github.com/qxianhong177-blip/revit2018-mcp.git
+  cd revit2018-mcp
+  ```
 
 ### 第 2 步：一键安装（双击即可）
 请先**关闭正在运行的 Revit 2018**（防止 DLL 文件被占用），然后：
@@ -181,4 +184,5 @@ cd revit2018-mcp
 
 ## License
 
-本项目基于 [MIT License](LICENSE) 开源，欢迎高校师生、BIM 社团及开发者提交 Issue 与 PR！
+本项目基于 [MIT License](LICENSE) 开源，欢迎高校师生、BIM 社团及开发者提交 Issue 与 PR！  
+如果这个项目帮到了你的课程设计或 BIM 等级考试，欢迎顺手点右上角 **⭐ Star** 支持一下，让更多用 Revit 2018 的同学看到它！
