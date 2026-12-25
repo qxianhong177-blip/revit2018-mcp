@@ -47,6 +47,102 @@ namespace Revit2018Bridge
 
         private static double Hypot2D(double dx, double dy) { return Math.Sqrt(dx * dx + dy * dy); }
 
+        private static bool RayHitsSegment2D(double px, double py, double dx, double dy, double x0, double y0, double x1, double y1, double minT, double maxT)
+        {
+            double sx = x1 - x0, sy = y1 - y0;
+            double denom = dx * sy - dy * sx;
+            if (Math.Abs(denom) < 1e-9) return false;
+            double qpx = x0 - px, qpy = y0 - py;
+            double t = (qpx * sy - qpy * sx) / denom;
+            double u = (qpx * dy - qpy * dx) / denom;
+            return t >= minT && t <= maxT && u >= -0.001 && u <= 1.001;
+        }
+
+        private static bool TryGetWallExteriorNormal2D(Wall hostWall, double pxMm, double pyMm, List<Wall> allWalls, double bMidX, double bMidY, out double ox, out double oy, out bool isClearExterior)
+        {
+            ox = 0; oy = 0; isClearExterior = false;
+            if (hostWall == null || hostWall.Orientation == null) return false;
+            double nx = hostWall.Orientation.X, ny = hostWall.Orientation.Y;
+            double nlen = Hypot2D(nx, ny);
+            if (nlen < 1e-6) return false;
+            nx /= nlen; ny /= nlen;
+
+            BoundingBoxXYZ hbb = hostWall.get_BoundingBox(null);
+            double hMidZ = hbb != null ? 0.5 * RevitHelpers.ToMM(hbb.Min.Z + hbb.Max.Z) : 1500.0;
+
+            int plusHits = 0, minusHits = 0;
+            foreach (Wall w in allWalls)
+            {
+                if (w.Id == hostWall.Id) continue;
+                string wtn = w.WallType != null ? w.WallType.Name : "";
+                if (wtn.Contains("挡土") || wtn.Contains("围墙")) continue;
+                BoundingBoxXYZ wbb = w.get_BoundingBox(null);
+                if (wbb != null)
+                {
+                    if (RevitHelpers.ToMM(wbb.Max.Z) < hMidZ - 500.0 || RevitHelpers.ToMM(wbb.Min.Z) > hMidZ + 500.0) continue;
+                }
+                LocationCurve lc = w.Location as LocationCurve;
+                if (lc == null) continue;
+                XYZ a = lc.Curve.GetEndPoint(0), b = lc.Curve.GetEndPoint(1);
+                double ax = RevitHelpers.ToMM(a.X), ay = RevitHelpers.ToMM(a.Y);
+                double bx = RevitHelpers.ToMM(b.X), by = RevitHelpers.ToMM(b.Y);
+                if (RayHitsSegment2D(pxMm, pyMm, nx, ny, ax, ay, bx, by, 300.0, 30000.0)) plusHits++;
+                if (RayHitsSegment2D(pxMm, pyMm, -nx, -ny, ax, ay, bx, by, 300.0, 30000.0)) minusHits++;
+            }
+
+            if (plusHits == 0 && minusHits > 0)
+            {
+                ox = nx; oy = ny; isClearExterior = true; return true;
+            }
+            if (minusHits == 0 && plusHits > 0)
+            {
+                ox = -nx; oy = -ny; isClearExterior = true; return true;
+            }
+            // Fallback: pick normal pointing away from building centroid
+            double awayX = pxMm - bMidX, awayY = pyMm - bMidY;
+            if (awayX * nx + awayY * ny >= 0) { ox = nx; oy = ny; }
+            else { ox = -nx; oy = -ny; }
+            return true;
+        }
+
+        private static bool PointInsideFloorTopFace(Floor fl, double xMm, double yMm, double zMm)
+        {
+            if (fl == null) return false;
+            var opt = new Options { DetailLevel = ViewDetailLevel.Coarse };
+            GeometryElement ge = fl.get_Geometry(opt);
+            if (ge == null) return false;
+            XYZ testPt = RevitHelpers.PT(xMm, yMm, zMm);
+            var stack = new Stack<GeometryElement>();
+            stack.Push(ge);
+            while (stack.Count > 0)
+            {
+                var cur = stack.Pop();
+                if (cur == null) continue;
+                foreach (GeometryObject obj in cur)
+                {
+                    Solid s = obj as Solid;
+                    if (s != null && s.Volume > 1e-6)
+                    {
+                        foreach (Face f in s.Faces)
+                        {
+                            PlanarFace pf = f as PlanarFace;
+                            if (pf != null && pf.FaceNormal.Z > 0.85)
+                            {
+                                IntersectionResult ir = pf.Project(testPt);
+                                if (ir != null) return true;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        GeometryInstance gi = obj as GeometryInstance;
+                        if (gi != null) stack.Push(gi.GetInstanceGeometry());
+                    }
+                }
+            }
+            return false;
+        }
+
         private static List<Dictionary<string, object>> GetDictList(Dictionary<string, object> payload, string key)
         {
             var list = new List<Dictionary<string, object>>();
@@ -241,6 +337,14 @@ namespace Revit2018Bridge
             var reqXGrids = GetDictList(payload, "x_grids");
             var reqYGrids = GetDictList(payload, "y_grids");
             double extMm = GetDouble(payload, "grid_extension_mm", 3000.0);
+            bool cleanupDefault = GetBool(payload, "cleanup_default_levels", false);
+            var cleanedDefaults = new List<string>();
+            var reqLevelNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var rl in reqLevels)
+            {
+                string rn = GetString(rl, "name", null);
+                if (!string.IsNullOrEmpty(rn)) reqLevelNames.Add(rn);
+            }
 
             BridgeFailurePreprocessor pre;
             using (var tx = RevitHelpers.StartSafeTx(doc, "Create Levels and Grids", out pre))
@@ -314,6 +418,31 @@ namespace Revit2018Bridge
                     gridOut.Add(new Dictionary<string, object> { { "id", g.Id.IntegerValue }, { "name", g.Name }, { "axis", "Y" }, { "pos_mm", yMm } });
                 }
 
+                if (cleanupDefault && reqLevelNames.Count > 0)
+                {
+                    var defaultNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "标高 1", "标高 2", "Level 1", "Level 2" };
+                    var usedLevelIds = new HashSet<int>();
+                    foreach (Element el in new FilteredElementCollector(doc).WhereElementIsNotElementType())
+                    {
+                        if (el is View || el is Level || el is Grid) continue;
+                        if (el.LevelId != null && el.LevelId.IntegerValue > 0) usedLevelIds.Add(el.LevelId.IntegerValue);
+                    }
+                    var allLvs = new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>().ToList();
+                    foreach (Level dlv in allLvs)
+                    {
+                        if (defaultNames.Contains(dlv.Name) && !reqLevelNames.Contains(dlv.Name) && !usedLevelIds.Contains(dlv.Id.IntegerValue))
+                        {
+                            string dname = dlv.Name;
+                            try
+                            {
+                                doc.Delete(dlv.Id);
+                                cleanedDefaults.Add(dname);
+                            }
+                            catch { }
+                        }
+                    }
+                }
+
                 TagBatch(doc, createdIds, batchId);
                 doc.Regenerate();
                 tx.Commit();
@@ -324,6 +453,7 @@ namespace Revit2018Bridge
                 { "ok", pre.Errors.Count == 0 },
                 { "batch_id", batchId },
                 { "levels", lvOut },
+                { "cleaned_default_levels", cleanedDefaults },
                 { "grids_created", gridOut },
                 { "warnings", pre.Warnings },
                 { "failure_errors", pre.Errors }
@@ -431,24 +561,45 @@ namespace Revit2018Bridge
             if (pts.Count < 3) return new Dictionary<string, object> { { "ok", false }, { "error", "points_mm requires at least 3 [x,y] vertices." } };
 
             string batchId = MakeBatchId(payload, "floor");
-            string lvName = GetString(payload, "level", "F1");
+            int replaceFloorId = GetInt(payload, "replace_floor_id", -1);
+            Floor oldFloor = replaceFloorId > 0 ? doc.GetElement(new ElementId(replaceFloorId)) as Floor : null;
+            if (replaceFloorId > 0 && oldFloor == null)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "replace_floor_id not found: " + replaceFloorId } };
+
+            string lvName = GetString(payload, "level", null);
             string ftName = GetString(payload, "floor_type", null);
-            double offsetMm = GetDouble(payload, "offset_mm", 0.0);
+            double? offsetOpt = GetNullableDouble(payload, "offset_mm");
             bool structural = GetBool(payload, "structural", false);
 
-            Level lv = RevitHelpers.GetLevel(doc, lvName);
-            if (lv == null) return new Dictionary<string, object> { { "ok", false }, { "error", "Level not found: " + lvName } };
+            Level lv = !string.IsNullOrEmpty(lvName) ? RevitHelpers.GetLevel(doc, lvName)
+                : (oldFloor != null ? doc.GetElement(oldFloor.LevelId) as Level : RevitHelpers.GetLevel(doc, "F1") ?? RevitHelpers.GetLevel(doc, "1F"));
+            if (lv == null) return new Dictionary<string, object> { { "ok", false }, { "error", "Level not found: " + (lvName ?? "F1/1F") } };
 
             var allFt = new FilteredElementCollector(doc).OfClass(typeof(FloorType)).Cast<FloorType>()
                 .Where(f => !f.IsFoundationSlab && f.GetCompoundStructure() != null).ToList();
             FloorType ft = !string.IsNullOrEmpty(ftName)
                 ? (allFt.FirstOrDefault(x => x.Name == ftName) ?? allFt.FirstOrDefault(x => x.Name.IndexOf(ftName, StringComparison.OrdinalIgnoreCase) >= 0) ?? allFt.First())
-                : allFt.First();
+                : (oldFloor != null ? oldFloor.FloorType : allFt.First());
+
+            double offsetMm = 0.0;
+            if (offsetOpt.HasValue) offsetMm = offsetOpt.Value;
+            else if (oldFloor != null)
+            {
+                Parameter oldOp = oldFloor.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM);
+                if (oldOp != null) offsetMm = RevitHelpers.ToMM(oldOp.AsDouble());
+            }
 
             BridgeFailurePreprocessor pre;
             ElementId newId = ElementId.InvalidElementId;
-            using (var tx = RevitHelpers.StartSafeTx(doc, "Create Floor", out pre))
+            var openingIds = new List<int>();
+            using (var tx = RevitHelpers.StartSafeTx(doc, replaceFloorId > 0 ? "Replace Floor" : "Create Floor", out pre))
             {
+                if (oldFloor != null)
+                {
+                    doc.Delete(oldFloor.Id);
+                    doc.Regenerate();
+                }
+
                 CurveArray ca = new CurveArray();
                 for (int i = 0; i < pts.Count; i++)
                 {
@@ -462,6 +613,58 @@ namespace Revit2018Bridge
                 newId = fl.Id;
                 TagBatch(doc, new[] { newId }, batchId);
                 doc.Regenerate();
+
+                // Optional v3.2 inline openings_mm: cut stairwell / shaft openings in the same atomic transaction
+                if (payload.ContainsKey("openings_mm") && payload["openings_mm"] is IEnumerable)
+                {
+                    double zMm = RevitHelpers.ToMM(lv.Elevation) + offsetMm;
+                    foreach (object oItem in (IEnumerable)payload["openings_mm"])
+                    {
+                        var oPts = new List<double[]>();
+                        var oDict = oItem as Dictionary<string, object>;
+                        if (oDict != null)
+                        {
+                            double x0 = GetDouble(oDict, "min_x_mm", 0), x1 = GetDouble(oDict, "max_x_mm", 0);
+                            double y0 = GetDouble(oDict, "min_y_mm", 0), y1 = GetDouble(oDict, "max_y_mm", 0);
+                            if (x1 > x0 + 50 && y1 > y0 + 50)
+                            {
+                                oPts.Add(new double[] { x0, y0 });
+                                oPts.Add(new double[] { x1, y0 });
+                                oPts.Add(new double[] { x1, y1 });
+                                oPts.Add(new double[] { x0, y1 });
+                            }
+                        }
+                        else if (oItem is IEnumerable)
+                        {
+                            foreach (object ptObj in (IEnumerable)oItem)
+                            {
+                                var arr = ptObj as IEnumerable;
+                                if (arr == null) continue;
+                                var vals = new List<double>();
+                                foreach (object v in arr)
+                                {
+                                    double dv;
+                                    if (v != null && double.TryParse(v.ToString(), out dv)) vals.Add(dv);
+                                }
+                                if (vals.Count >= 2) oPts.Add(new double[] { vals[0], vals[1] });
+                            }
+                        }
+                        if (oPts.Count >= 3)
+                        {
+                            CurveArray oca = new CurveArray();
+                            for (int i = 0; i < oPts.Count; i++)
+                            {
+                                double[] a = oPts[i], b = oPts[(i + 1) % oPts.Count];
+                                if (Hypot2D(b[0] - a[0], b[1] - a[1]) < 5.0) continue;
+                                oca.Append(Line.CreateBound(RevitHelpers.PT(a[0], a[1], zMm), RevitHelpers.PT(b[0], b[1], zMm)));
+                            }
+                            Opening cutOp = doc.Create.NewOpening(fl, oca, true);
+                            if (cutOp != null) openingIds.Add(cutOp.Id.IntegerValue);
+                        }
+                    }
+                    doc.Regenerate();
+                }
+
                 tx.Commit();
             }
 
@@ -470,6 +673,8 @@ namespace Revit2018Bridge
                 { "ok", pre.Errors.Count == 0 },
                 { "batch_id", batchId },
                 { "floor_id", newId.IntegerValue },
+                { "replaced_floor_id", replaceFloorId > 0 ? (object)replaceFloorId : null },
+                { "opening_ids", openingIds },
                 { "floor_type", ft.Name },
                 { "level", lv.Name },
                 { "warnings", pre.Warnings },
@@ -558,8 +763,23 @@ namespace Revit2018Bridge
 
             string batchId = MakeBatchId(payload, "openings");
             string defLvName = GetString(payload, "level", "F1");
+            bool hasTopAutoOrient = payload.ContainsKey("auto_orient_exterior");
+            bool topAutoOrient = GetBool(payload, "auto_orient_exterior", true);
             var allSyms = new FilteredElementCollector(doc).OfClass(typeof(FamilySymbol)).Cast<FamilySymbol>().ToList();
             var allWalls = new FilteredElementCollector(doc).OfClass(typeof(Wall)).Cast<Wall>().ToList();
+
+            // Precompute building wall centroid for exterior orientation tie-breaking
+            double bMinX = 1e9, bMaxX = -1e9, bMinY = 1e9, bMaxY = -1e9;
+            foreach (Wall w in allWalls)
+            {
+                if (w.WallType != null && (w.WallType.Name.Contains("挡土") || w.WallType.Name.Contains("围墙"))) continue;
+                BoundingBoxXYZ wbb = w.get_BoundingBox(null);
+                if (wbb == null) continue;
+                bMinX = Math.Min(bMinX, RevitHelpers.ToMM(wbb.Min.X)); bMaxX = Math.Max(bMaxX, RevitHelpers.ToMM(wbb.Max.X));
+                bMinY = Math.Min(bMinY, RevitHelpers.ToMM(wbb.Min.Y)); bMaxY = Math.Max(bMaxY, RevitHelpers.ToMM(wbb.Max.Y));
+            }
+            double bMidX = bMinX < bMaxX ? 0.5 * (bMinX + bMaxX) : 0.0;
+            double bMidY = bMinY < bMaxY ? 0.5 * (bMinY + bMaxY) : 0.0;
 
             var createdIds = new List<ElementId>();
             var placed = new List<object>();
@@ -578,6 +798,20 @@ namespace Revit2018Bridge
                             (string.IsNullOrEmpty(famName) || s.FamilyName.IndexOf(famName, StringComparison.OrdinalIgnoreCase) >= 0) &&
                             (string.IsNullOrEmpty(symName) || s.Name.IndexOf(symName, StringComparison.OrdinalIgnoreCase) >= 0));
                     if (sym == null) throw new Exception("Opening symbol not found: " + (famName ?? "") + "/" + (symName ?? symIdInt.ToString()));
+                    string typeMark = GetString(it, "type_mark", null);
+                    string instMark = GetString(it, "mark", null);
+                    if (!string.IsNullOrEmpty(typeMark))
+                    {
+                        Parameter tmP = sym.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
+                        string curTm = tmP != null ? (tmP.AsString() ?? "") : "";
+                        if (!string.IsNullOrEmpty(curTm) && !string.Equals(curTm, typeMark, StringComparison.OrdinalIgnoreCase))
+                        {
+                            string dupName = sym.Name + "_" + typeMark;
+                            sym = RevitHelpers.DupOrGet(doc, sym.Id.IntegerValue, dupName) ?? sym;
+                            tmP = sym.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
+                        }
+                        if (tmP != null && !tmP.IsReadOnly) try { tmP.Set(typeMark); } catch { }
+                    }
                     if (!sym.IsActive) sym.Activate();
 
                     string lvName = GetString(it, "level", defLvName);
@@ -591,6 +825,11 @@ namespace Revit2018Bridge
                     double? sillMm = GetNullableDouble(it, "sill_height_mm");
                     bool flipFacing = GetBool(it, "flip_facing", false);
                     bool flipHand = GetBool(it, "flip_hand", false);
+                    double[] extDir = GetDoubleArray(it, "exterior_dir");
+                    bool isWindow = sym.Category != null && sym.Category.Id.IntegerValue == (int)BuiltInCategory.OST_Windows;
+                    bool hasItemAuto = it.ContainsKey("auto_orient_exterior");
+                    bool autoOrient = hasItemAuto ? GetBool(it, "auto_orient_exterior", true)
+                        : (extDir.Length >= 2 ? true : (!flipFacing && (hasTopAutoOrient ? topAutoOrient : isWindow)));
 
                     Wall hostWall = wallIdInt > 0 ? doc.GetElement(new ElementId(wallIdInt)) as Wall : null;
                     XYZ placePt = RevitHelpers.PT(xMm, yMm, 0);
@@ -635,12 +874,79 @@ namespace Revit2018Bridge
                     if (flipFacing) try { fi.flipFacing(); } catch { }
                     if (flipHand) try { fi.flipHand(); } catch { }
 
+                    // v3.2 Automatic 3D Protrusion & Exterior Orientation Guardrail (fixes inverted C5 bay windows!)
+                    bool autoFlipped = false;
+                    double protrusionOutMm = 0.0;
+                    if (autoOrient)
+                    {
+                        doc.Regenerate();
+                        double ox = 0, oy = 0;
+                        bool clearExt = false;
+                        bool haveOut = false;
+                        if (extDir.Length >= 2)
+                        {
+                            double elen = Hypot2D(extDir[0], extDir[1]);
+                            if (elen > 1e-6) { ox = extDir[0] / elen; oy = extDir[1] / elen; clearExt = true; haveOut = true; }
+                        }
+                        else
+                        {
+                            haveOut = TryGetWallExteriorNormal2D(hostWall, RevitHelpers.ToMM(placePt.X), RevitHelpers.ToMM(placePt.Y), allWalls, bMidX, bMidY, out ox, out oy, out clearExt);
+                        }
+                        if (haveOut && (clearExt || extDir.Length >= 2))
+                        {
+                            double wx = RevitHelpers.ToMM(placePt.X), wy = RevitHelpers.ToMM(placePt.Y);
+                            LocationCurve hlc = hostWall.Location as LocationCurve;
+                            if (hlc != null)
+                            {
+                                IntersectionResult hir = hlc.Curve.Project(new XYZ(placePt.X, placePt.Y, hlc.Curve.GetEndPoint(0).Z));
+                                if (hir != null) { wx = RevitHelpers.ToMM(hir.XYZPoint.X); wy = RevitHelpers.ToMM(hir.XYZPoint.Y); }
+                            }
+                            var sbb = RevitHelpers.SolidBBoxMM(fi);
+                            bool flippedBySolid = false;
+                            if (sbb != null && sbb.ContainsKey("min") && sbb.ContainsKey("max"))
+                            {
+                                double[] mn = (double[])sbb["min"];
+                                double[] mx = (double[])sbb["max"];
+                                double smx = 0.5 * (mn[0] + mx[0]), smy = 0.5 * (mn[1] + mx[1]);
+                                protrusionOutMm = (smx - wx) * ox + (smy - wy) * oy;
+                                if (protrusionOutMm < -35.0)
+                                {
+                                    try { fi.flipFacing(); doc.Regenerate(); autoFlipped = true; flippedBySolid = true; } catch { }
+                                    var sbb2 = RevitHelpers.SolidBBoxMM(fi);
+                                    if (sbb2 != null && sbb2.ContainsKey("min") && sbb2.ContainsKey("max"))
+                                    {
+                                        double[] mn2 = (double[])sbb2["min"];
+                                        double[] mx2 = (double[])sbb2["max"];
+                                        protrusionOutMm = (0.5 * (mn2[0] + mx2[0]) - wx) * ox + (0.5 * (mn2[1] + mx2[1]) - wy) * oy;
+                                    }
+                                }
+                            }
+                            if (!flippedBySolid && Math.Abs(protrusionOutMm) <= 35.0 && fi.FacingOrientation != null)
+                            {
+                                if (fi.FacingOrientation.X * ox + fi.FacingOrientation.Y * oy < -0.1)
+                                {
+                                    try { fi.flipFacing(); doc.Regenerate(); autoFlipped = true; } catch { }
+                                }
+                            }
+                        }
+                    }
+
+                    if (!string.IsNullOrEmpty(instMark))
+                    {
+                        Parameter mkP = fi.get_Parameter(BuiltInParameter.ALL_MODEL_MARK);
+                        if (mkP != null && !mkP.IsReadOnly) try { mkP.Set(instMark); } catch { }
+                    }
+
                     createdIds.Add(fi.Id);
                     placed.Add(new Dictionary<string, object>
                     {
                         { "id", fi.Id.IntegerValue },
                         { "symbol", sym.FamilyName + " :: " + sym.Name },
-                        { "host_wall_id", hostWall.Id.IntegerValue }
+                        { "type_mark", typeMark },
+                        { "host_wall_id", hostWall.Id.IntegerValue },
+                        { "auto_flipped_exterior", autoFlipped },
+                        { "protrusion_outward_mm", Math.Round(protrusionOutMm, 1) },
+                        { "facing", fi.FacingOrientation != null ? new double[] { Math.Round(fi.FacingOrientation.X, 2), Math.Round(fi.FacingOrientation.Y, 2) } : null }
                     });
                 }
 
@@ -728,7 +1034,26 @@ namespace Revit2018Bridge
             using (var tx = RevitHelpers.StartSafeTx(doc, "Tag Stair Batch", out preTag))
             {
                 TagBatch(doc, new[] { stairId }, batchId);
+                doc.Regenerate();
                 tx.Commit();
+            }
+
+            Dictionary<string, object> bboxOut = null;
+            int actualRisers = 0;
+            Stairs stFinal = doc.GetElement(stairId) as Stairs;
+            if (stFinal != null)
+            {
+                actualRisers = stFinal.ActualRisersNumber;
+                BoundingBoxXYZ sbb = stFinal.get_BoundingBox(null);
+                if (sbb != null)
+                {
+                    bboxOut = new Dictionary<string, object>
+                    {
+                        { "min_mm", new double[] { RevitHelpers.ToMM(sbb.Min.X), RevitHelpers.ToMM(sbb.Min.Y), RevitHelpers.ToMM(sbb.Min.Z) } },
+                        { "max_mm", new double[] { RevitHelpers.ToMM(sbb.Max.X), RevitHelpers.ToMM(sbb.Max.Y), RevitHelpers.ToMM(sbb.Max.Z) } },
+                        { "size_mm", new double[] { RevitHelpers.ToMM(sbb.Max.X - sbb.Min.X), RevitHelpers.ToMM(sbb.Max.Y - sbb.Min.Y), RevitHelpers.ToMM(sbb.Max.Z - sbb.Min.Z) } }
+                    };
+                }
             }
 
             return new Dictionary<string, object>
@@ -737,8 +1062,422 @@ namespace Revit2018Bridge
                 { "batch_id", batchId },
                 { "stair_id", stairId.IntegerValue },
                 { "mode", mode },
+                { "actual_risers", actualRisers },
+                { "bbox_mm", bboxOut },
                 { "warnings", preStair.Warnings },
                 { "failure_errors", preStair.Errors }
+            };
+        }
+
+        // =====================================================================
+        // B2. v3.1 ANTI-FOOL SITE & ENTRANCE BUILDING BLOCKS
+        //     (Solid Grounded Steps + Real OST_Planting 3D Trees)
+        // =====================================================================
+        private Dictionary<string, object> HandleCreateSteps(Document doc, Dictionary<string, object> payload)
+        {
+            if (doc == null) return new Dictionary<string, object> { { "ok", false }, { "error", "No active document." } };
+            double[] orig = GetDoubleArray(payload, "origin_mm");
+            if (orig.Length < 2) return new Dictionary<string, object> { { "ok", false }, { "error", "origin_mm [x, y] is required (center of top edge against doorway/porch)." } };
+
+            string batchId = MakeBatchId(payload, "steps");
+            double[] dir = GetDoubleArray(payload, "direction");
+            double dx = dir.Length >= 2 ? dir[0] : 0.0;
+            double dy = dir.Length >= 2 ? dir[1] : -1.0;
+            double dlen = Hypot2D(dx, dy);
+            if (dlen < 1e-6) { dx = 0.0; dy = -1.0; dlen = 1.0; }
+            double ux = dx / dlen, uy = dy / dlen;
+            double rx = -uy, ry = ux;
+
+            double widthMm = GetDouble(payload, "width_mm", 1800.0);
+            double topZ = GetDouble(payload, "top_z_mm", 0.0);
+            double botZ = GetDouble(payload, "bottom_z_mm", -450.0);
+            int stepCount = Math.Max(1, GetInt(payload, "step_count", 3));
+            double treadMm = Math.Max(150.0, GetDouble(payload, "tread_mm", 300.0));
+            double topLandingMm = GetDouble(payload, "top_landing_mm", treadMm);
+            if (topLandingMm < 150.0) topLandingMm = treadMm;
+            string lvName = GetString(payload, "level", "1F");
+            string matName = GetString(payload, "material_name", "室外台阶石材");
+            double[] rgb = GetDoubleArray(payload, "rgb");
+            byte r = rgb.Length >= 3 ? (byte)rgb[0] : (byte)176;
+            byte g = rgb.Length >= 3 ? (byte)rgb[1] : (byte)173;
+            byte b = rgb.Length >= 3 ? (byte)rgb[2] : (byte)166;
+
+            if (topZ <= botZ + 20.0)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "top_z_mm must be greater than bottom_z_mm by at least 20mm." } };
+
+            Level lv = RevitHelpers.GetLevel(doc, lvName)
+                ?? new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>().OrderBy(l => Math.Abs(RevitHelpers.ToMM(l.Elevation) - topZ)).FirstOrDefault();
+            if (lv == null) return new Dictionary<string, object> { { "ok", false }, { "error", "No Level found in document." } };
+            double lvElevMm = RevitHelpers.ToMM(lv.Elevation);
+
+            var allFt = new FilteredElementCollector(doc).OfClass(typeof(FloorType)).Cast<FloorType>()
+                .Where(f => !f.IsFoundationSlab && f.GetCompoundStructure() != null).ToList();
+            FloorType baseFt = allFt.FirstOrDefault();
+            if (baseFt == null) return new Dictionary<string, object> { { "ok", false }, { "error", "No compound FloorType available." } };
+
+            double stepH = (topZ - botZ) / stepCount;
+            double halfW = widthMm * 0.5;
+            var createdIds = new List<ElementId>();
+            var tiersOut = new List<object>();
+
+            BridgeFailurePreprocessor pre;
+            using (var tx = RevitHelpers.StartSafeTx(doc, "Create Solid Grounded Entrance Steps", out pre))
+            {
+                Material mat = GetOrCreateMaterial(doc, matName, r, g, b);
+                double curD = 0.0;
+                for (int i = 0; i < stepCount; i++)
+                {
+                    double depth = (i == 0) ? topLandingMm : treadMm;
+                    double d0 = curD;
+                    double d1 = curD + depth;
+                    curD = d1;
+
+                    double tierTop = topZ - i * stepH;
+                    double tierThick = Math.Max(50.0, tierTop - botZ); // Grounded ALL THE WAY down to bottom_z_mm!
+                    string ftName = string.Format("室外踏步_{0}mm", Math.Round(tierThick));
+
+                    FloorType tierFt = new FilteredElementCollector(doc).OfClass(typeof(FloorType)).Cast<FloorType>()
+                        .FirstOrDefault(x => x.Name == ftName);
+                    if (tierFt == null)
+                    {
+                        tierFt = baseFt.Duplicate(ftName) as FloorType;
+                        var layers = new List<CompoundStructureLayer>
+                        {
+                            new CompoundStructureLayer(RevitHelpers.MM(tierThick), MaterialFunctionAssignment.Structure, mat.Id)
+                        };
+                        CompoundStructure cs = CompoundStructure.CreateSimpleCompoundStructure(layers);
+                        cs.SetNumberOfShellLayers(ShellLayerType.Exterior, 0);
+                        cs.SetNumberOfShellLayers(ShellLayerType.Interior, 0);
+                        tierFt.SetCompoundStructure(cs);
+                    }
+
+                    double[,] corners = new double[4, 2]
+                    {
+                        { orig[0] + d0 * ux - halfW * rx, orig[1] + d0 * uy - halfW * ry },
+                        { orig[0] + d1 * ux - halfW * rx, orig[1] + d1 * uy - halfW * ry },
+                        { orig[0] + d1 * ux + halfW * rx, orig[1] + d1 * uy + halfW * ry },
+                        { orig[0] + d0 * ux + halfW * rx, orig[1] + d0 * uy + halfW * ry }
+                    };
+                    CurveArray ca = new CurveArray();
+                    for (int k = 0; k < 4; k++)
+                    {
+                        int nk = (k + 1) % 4;
+                        ca.Append(Line.CreateBound(RevitHelpers.PT(corners[k, 0], corners[k, 1], 0), RevitHelpers.PT(corners[nk, 0], corners[nk, 1], 0)));
+                    }
+                    Floor fl = doc.Create.NewFloor(ca, tierFt, lv, false);
+                    Parameter op = fl.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM);
+                    if (op != null && !op.IsReadOnly) op.Set(RevitHelpers.MM(tierTop - lvElevMm));
+                    createdIds.Add(fl.Id);
+                    tiersOut.Add(new Dictionary<string, object>
+                    {
+                        { "id", fl.Id.IntegerValue },
+                        { "tier", i + 1 },
+                        { "top_z_mm", Math.Round(tierTop, 1) },
+                        { "bottom_z_mm", Math.Round(botZ, 1) },
+                        { "solid_thickness_mm", Math.Round(tierThick, 1) }
+                    });
+                }
+
+                TagBatch(doc, createdIds, batchId);
+                doc.Regenerate();
+                tx.Commit();
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "ok", pre.Errors.Count == 0 },
+                { "batch_id", batchId },
+                { "step_count", createdIds.Count },
+                { "riser_height_mm", Math.Round(stepH, 1) },
+                { "grounded_to_z_mm", botZ },
+                { "tiers", tiersOut },
+                { "warnings", pre.Warnings },
+                { "failure_errors", pre.Errors }
+            };
+        }
+
+        private static string EnsureSculptedTreeRfa(UIApplication uiapp, string rftPath, double heightMm, double crownRadiusMm)
+        {
+            if (string.IsNullOrEmpty(rftPath) || !File.Exists(rftPath)) return null;
+            string outDir = Path.Combine(Path.GetTempPath(), "Revit2018Bridge_Trees");
+            Directory.CreateDirectory(outDir);
+            string famBase = string.Format("园林乔木_3D_H{0}_R{1}", Math.Round(heightMm), Math.Round(crownRadiusMm));
+            string rfaPath = Path.Combine(outDir, famBase + ".rfa");
+            if (File.Exists(rfaPath)) return rfaPath;
+
+            Document fdoc = uiapp.Application.NewFamilyDocument(rftPath);
+            try
+            {
+                using (Transaction tx = new Transaction(fdoc, "Build 3D Sculpted Tree Family"))
+                {
+                    tx.Start();
+                    Material matTrunk = GetOrCreateMaterial(fdoc, "乔木树干", 112, 78, 52);
+                    Material matLeaf = GetOrCreateMaterial(fdoc, "乔木绿叶", 74, 140, 62);
+                    SketchPlane sp = SketchPlane.Create(fdoc, Plane.CreateByNormalAndOrigin(XYZ.BasisY, XYZ.Zero));
+                    Line axis = Line.CreateBound(new XYZ(0, 0, 0), new XYZ(0, 0, RevitHelpers.MM(heightMm)));
+
+                    double trunkR = Math.Max(90.0, crownRadiusMm * 0.11);
+                    double trunkH = heightMm * 0.42;
+                    CurveArrArray trunkProf = new CurveArrArray();
+                    CurveArray tLoop = new CurveArray();
+                    XYZ t0 = RevitHelpers.PT(0, 0, 0);
+                    XYZ t1 = RevitHelpers.PT(trunkR, 0, 0);
+                    XYZ t2 = RevitHelpers.PT(trunkR * 0.85, 0, trunkH);
+                    XYZ t3 = RevitHelpers.PT(0, 0, trunkH);
+                    tLoop.Append(Line.CreateBound(t0, t1));
+                    tLoop.Append(Line.CreateBound(t1, t2));
+                    tLoop.Append(Line.CreateBound(t2, t3));
+                    tLoop.Append(Line.CreateBound(t3, t0));
+                    trunkProf.Append(tLoop);
+                    Revolution revTrunk = fdoc.FamilyCreate.NewRevolution(true, trunkProf, sp, axis, 0.0, 2.0 * Math.PI);
+                    Parameter mp1 = revTrunk.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+                    if (mp1 != null && !mp1.IsReadOnly) mp1.Set(matTrunk.Id);
+
+                    double zBase = heightMm * 0.30;
+                    double cH = heightMm - zBase;
+                    XYZ[] cPts = new XYZ[]
+                    {
+                        RevitHelpers.PT(0, 0, zBase),
+                        RevitHelpers.PT(crownRadiusMm * 0.88, 0, zBase + cH * 0.08),
+                        RevitHelpers.PT(crownRadiusMm * 1.00, 0, zBase + cH * 0.25),
+                        RevitHelpers.PT(crownRadiusMm * 0.72, 0, zBase + cH * 0.42),
+                        RevitHelpers.PT(crownRadiusMm * 0.84, 0, zBase + cH * 0.56),
+                        RevitHelpers.PT(crownRadiusMm * 0.55, 0, zBase + cH * 0.74),
+                        RevitHelpers.PT(crownRadiusMm * 0.45, 0, zBase + cH * 0.86),
+                        RevitHelpers.PT(0, 0, heightMm)
+                    };
+                    CurveArrArray canopyProf = new CurveArrArray();
+                    CurveArray cLoop = new CurveArray();
+                    for (int i = 0; i < cPts.Length; i++)
+                    {
+                        cLoop.Append(Line.CreateBound(cPts[i], cPts[(i + 1) % cPts.Length]));
+                    }
+                    canopyProf.Append(cLoop);
+                    Revolution revCanopy = fdoc.FamilyCreate.NewRevolution(true, canopyProf, sp, axis, 0.0, 2.0 * Math.PI);
+                    Parameter mp2 = revCanopy.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
+                    if (mp2 != null && !mp2.IsReadOnly) mp2.Set(matLeaf.Id);
+
+                    tx.Commit();
+                }
+                SaveAsOptions sao = new SaveAsOptions();
+                sao.OverwriteExistingFile = true;
+                fdoc.SaveAs(rfaPath, sao);
+            }
+            finally
+            {
+                fdoc.Close(false);
+            }
+            return rfaPath;
+        }
+
+        private Dictionary<string, object> HandlePlaceTrees(UIApplication uiapp, Document doc, Dictionary<string, object> payload)
+        {
+            if (doc == null) return new Dictionary<string, object> { { "ok", false }, { "error", "No active document." } };
+            var items = GetDictList(payload, "trees");
+            if (items.Count == 0) return new Dictionary<string, object> { { "ok", false }, { "error", "trees array is empty." } };
+
+            string batchId = MakeBatchId(payload, "trees");
+            string style = GetString(payload, "style", "sculpted_3d");
+            string rfaPath = GetString(payload, "rfa_path", null);
+            string rftPath = GetString(payload, "rft_path", null);
+            string lvName = GetString(payload, "level", null);
+            double heightMm = GetDouble(payload, "height_mm", 4500.0);
+            double crownMm = GetDouble(payload, "crown_radius_mm", 1400.0);
+            double? defaultZMm = GetNullableDouble(payload, "z_mm");
+
+            string loadPath = null;
+            if (!string.IsNullOrEmpty(rfaPath) && File.Exists(rfaPath) && string.Equals(style, "rpc", StringComparison.OrdinalIgnoreCase))
+            {
+                loadPath = rfaPath;
+            }
+            else if (!string.IsNullOrEmpty(rftPath) && File.Exists(rftPath) && !string.Equals(style, "rpc", StringComparison.OrdinalIgnoreCase))
+            {
+                try { loadPath = EnsureSculptedTreeRfa(uiapp, rftPath, heightMm, crownMm); } catch { loadPath = null; }
+            }
+            if (string.IsNullOrEmpty(loadPath) && !string.IsNullOrEmpty(rfaPath) && File.Exists(rfaPath))
+            {
+                loadPath = rfaPath;
+            }
+
+            Level lv = !string.IsNullOrEmpty(lvName) ? RevitHelpers.GetLevel(doc, lvName) : null;
+            if (lv == null)
+            {
+                lv = RevitHelpers.GetLevel(doc, "GL") ?? RevitHelpers.GetLevel(doc, "场地")
+                    ?? RevitHelpers.GetLevel(doc, "室外地坪") ?? RevitHelpers.GetLevel(doc, "1F") ?? RevitHelpers.GetLevel(doc, "F1")
+                    ?? new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>().OrderBy(l => l.Elevation).FirstOrDefault();
+            }
+            if (lv == null) return new Dictionary<string, object> { { "ok", false }, { "error", "No Level found in document." } };
+
+            // Determine default ground Z from topography if present and z_mm not specified
+            double fallbackZ = RevitHelpers.ToMM(lv.Elevation);
+            if (defaultZMm.HasValue)
+            {
+                fallbackZ = defaultZMm.Value;
+            }
+            else
+            {
+                TopographySurface topo = new FilteredElementCollector(doc).OfClass(typeof(TopographySurface)).Cast<TopographySurface>().FirstOrDefault();
+                if (topo != null)
+                {
+                    BoundingBoxXYZ tbb = topo.get_BoundingBox(null);
+                    if (tbb != null) fallbackZ = RevitHelpers.ToMM(tbb.Max.Z);
+                }
+            }
+
+            FamilySymbol sym = null;
+            var createdIds = new List<ElementId>();
+            BridgeFailurePreprocessor pre;
+            using (var tx = RevitHelpers.StartSafeTx(doc, "Place Real OST_Planting Trees", out pre))
+            {
+                if (!string.IsNullOrEmpty(loadPath))
+                {
+                    Family fam = RevitHelpers.SafeLoadFamily(doc, loadPath, null, false);
+                    if (fam != null)
+                    {
+                        foreach (ElementId sid in fam.GetFamilySymbolIds())
+                        {
+                            sym = doc.GetElement(sid) as FamilySymbol;
+                            if (sym != null) break;
+                        }
+                    }
+                }
+                if (sym == null)
+                {
+                    sym = new FilteredElementCollector(doc).OfCategory(BuiltInCategory.OST_Planting).OfClass(typeof(FamilySymbol)).Cast<FamilySymbol>().FirstOrDefault();
+                }
+                if (sym == null)
+                    return new Dictionary<string, object> { { "ok", false }, { "error", "No OST_Planting tree family found or generated. Pass a valid rfa_path to a Revit tree .rfa (NEVER fake trees with DirectShape GenericModel!)." } };
+
+                if (!sym.IsActive) sym.Activate();
+
+                int idx = 0;
+                foreach (var it in items)
+                {
+                    double xMm = GetDouble(it, "x_mm", 0.0);
+                    double yMm = GetDouble(it, "y_mm", 0.0);
+                    double? zItem = GetNullableDouble(it, "z_mm");
+                    double zMm = zItem.HasValue ? zItem.Value : fallbackZ;
+                    double rotDeg = GetDouble(it, "rotate_deg", (idx * 47) % 360);
+
+                    XYZ pt = new XYZ(RevitHelpers.MM(xMm), RevitHelpers.MM(yMm), RevitHelpers.MM(zMm));
+                    FamilyInstance fi = doc.Create.NewFamilyInstance(pt, sym, lv, StructuralType.NonStructural);
+                    double offMm = zMm - RevitHelpers.ToMM(lv.Elevation);
+                    if (Math.Abs(offMm) > 1.0)
+                    {
+                        Parameter ep = fi.get_Parameter(BuiltInParameter.INSTANCE_ELEVATION_PARAM)
+                            ?? fi.get_Parameter(BuiltInParameter.INSTANCE_FREE_HOST_OFFSET_PARAM);
+                        if (ep != null && !ep.IsReadOnly) try { ep.Set(RevitHelpers.MM(offMm)); } catch { }
+                    }
+                    if (Math.Abs(rotDeg) > 0.5) RevitHelpers.RotateDeg(doc, fi, rotDeg);
+                    createdIds.Add(fi.Id);
+                    idx++;
+                }
+
+                TagBatch(doc, createdIds, batchId);
+                doc.Regenerate();
+                tx.Commit();
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "ok", pre.Errors.Count == 0 },
+                { "batch_id", batchId },
+                { "family_name", sym.FamilyName },
+                { "symbol_name", sym.Name },
+                { "placed_count", createdIds.Count },
+                { "tree_ids", createdIds.Select(x => x.IntegerValue).ToList() },
+                { "ground_z_mm", Math.Round(fallbackZ, 1) },
+                { "warnings", pre.Warnings },
+                { "failure_errors", pre.Errors }
+            };
+        }
+
+        // =====================================================================
+        // B3. v3.2 EXACT 3D SOLID BOUNDING-BOX ALIGNMENT FOR EXISTING ELEMENTS
+        //     (Fixes off-center loadable porches, gates, canopies, bay windows!)
+        // =====================================================================
+        private Dictionary<string, object> HandleAlignElement(Document doc, Dictionary<string, object> payload)
+        {
+            if (doc == null) return new Dictionary<string, object> { { "ok", false }, { "error", "No active document." } };
+            int elemId = GetInt(payload, "element_id", -1);
+            Element el = elemId > 0 ? doc.GetElement(new ElementId(elemId)) : null;
+            if (el == null) return new Dictionary<string, object> { { "ok", false }, { "error", "Element not found: " + elemId } };
+
+            var beforeSolid = RevitHelpers.SolidBBoxMM(el);
+            FamilyInstance fi = el as FamilyInstance;
+            double[] facing = GetDoubleArray(payload, "facing");
+            double rotateDeg = GetDouble(payload, "rotate_deg", 0.0);
+            bool flipFacing = GetBool(payload, "flip_facing", false);
+            bool flipHand = GetBool(payload, "flip_hand", false);
+            double dxMm = GetDouble(payload, "dx_mm", 0.0);
+            double dyMm = GetDouble(payload, "dy_mm", 0.0);
+            double dzMm = GetDouble(payload, "dz_mm", 0.0);
+
+            BridgeFailurePreprocessor pre;
+            using (var tx = RevitHelpers.StartSafeTx(doc, "Align Element 3D", out pre))
+            {
+                if (fi != null)
+                {
+                    if (flipFacing) try { fi.flipFacing(); doc.Regenerate(); } catch { }
+                    if (flipHand) try { fi.flipHand(); doc.Regenerate(); } catch { }
+                    if (facing.Length >= 2 && fi.Host == null)
+                        RevitHelpers.RotateToFacing(doc, fi, facing[0], facing[1]);
+                }
+                if (Math.Abs(rotateDeg) > 0.01 && (fi == null || fi.Host == null))
+                    RevitHelpers.RotateDeg(doc, el, rotateDeg);
+
+                if (Math.Abs(dxMm) > 0.1 || Math.Abs(dyMm) > 0.1)
+                {
+                    ElementTransformUtils.MoveElement(doc, el.Id, new XYZ(RevitHelpers.MM(dxMm), RevitHelpers.MM(dyMm), 0));
+                    doc.Regenerate();
+                }
+                if (Math.Abs(dzMm) > 0.1)
+                {
+                    bool zDone = false;
+                    if (fi != null)
+                    {
+                        Parameter ep = fi.get_Parameter(BuiltInParameter.INSTANCE_ELEVATION_PARAM)
+                            ?? fi.get_Parameter(BuiltInParameter.INSTANCE_FREE_HOST_OFFSET_PARAM);
+                        if (ep != null && !ep.IsReadOnly && ep.StorageType == StorageType.Double)
+                        {
+                            try { ep.Set(ep.AsDouble() + RevitHelpers.MM(dzMm)); zDone = true; } catch { }
+                        }
+                    }
+                    if (!zDone) try { ElementTransformUtils.MoveElement(doc, el.Id, new XYZ(0, 0, RevitHelpers.MM(dzMm))); } catch { }
+                    doc.Regenerate();
+                }
+
+                if (payload.ContainsKey("snap") && payload["snap"] is Dictionary<string, object>)
+                {
+                    var sn = (Dictionary<string, object>)payload["snap"];
+                    RevitHelpers.SnapBox3D(doc, el,
+                        GetNullableDouble(sn, "min_x") ?? GetNullableDouble(sn, "min_x_mm"),
+                        GetNullableDouble(sn, "max_x") ?? GetNullableDouble(sn, "max_x_mm"),
+                        GetNullableDouble(sn, "cx") ?? GetNullableDouble(sn, "cx_mm"),
+                        GetNullableDouble(sn, "min_y") ?? GetNullableDouble(sn, "min_y_mm"),
+                        GetNullableDouble(sn, "max_y") ?? GetNullableDouble(sn, "max_y_mm"),
+                        GetNullableDouble(sn, "cy") ?? GetNullableDouble(sn, "cy_mm"),
+                        GetNullableDouble(sn, "min_z") ?? GetNullableDouble(sn, "min_z_mm"),
+                        GetNullableDouble(sn, "max_z") ?? GetNullableDouble(sn, "max_z_mm"));
+                }
+
+                doc.Regenerate();
+                tx.Commit();
+            }
+
+            var afterSolid = RevitHelpers.SolidBBoxMM(el);
+            var afterBb = el.get_BoundingBox(null);
+            return new Dictionary<string, object>
+            {
+                { "ok", pre.Errors.Count == 0 },
+                { "element_id", el.Id.IntegerValue },
+                { "facing", fi != null && fi.FacingOrientation != null ? new double[] { Math.Round(fi.FacingOrientation.X, 2), Math.Round(fi.FacingOrientation.Y, 2) } : null },
+                { "before_solid_bbox_mm", beforeSolid },
+                { "after_solid_bbox_mm", afterSolid },
+                { "after_bbox_min_mm", afterBb != null ? new double[] { RevitHelpers.ToMM(afterBb.Min.X), RevitHelpers.ToMM(afterBb.Min.Y), RevitHelpers.ToMM(afterBb.Min.Z) } : null },
+                { "after_bbox_max_mm", afterBb != null ? new double[] { RevitHelpers.ToMM(afterBb.Max.X), RevitHelpers.ToMM(afterBb.Max.Y), RevitHelpers.ToMM(afterBb.Max.Z) } : null },
+                { "warnings", pre.Warnings },
+                { "failure_errors", pre.Errors }
             };
         }
 
@@ -771,10 +1510,17 @@ namespace Revit2018Bridge
 
             var floatingFurn = new List<string>();
             var unroofedIndoor = new List<string>();
+            var unroofedTopWalls = new List<string>();
+            var genericModelAbuses = new List<string>();
+            var floatingSlabsOrSteps = new List<string>();
             var colSlabClash = new List<string>();
             var flatRamps = new List<string>();
             var badElevs = new List<string>();
             var winWallIssues = new List<string>();
+            var missingOpeningMarks = new List<string>();
+            var unannotatedPlans = new List<string>();
+            var stairFloorClashes = new List<string>();
+            var invertedProtrudingOpenings = new List<string>();
 
             var furns = new FilteredElementCollector(doc)
                 .WherePasses(new ElementMulticategoryFilter(new BuiltInCategory[] { BuiltInCategory.OST_Furniture, BuiltInCategory.OST_PlumbingFixtures }))
@@ -883,13 +1629,296 @@ namespace Revit2018Bridge
                         op.Symbol.FamilyName, op.Id.IntegerValue, RevitHelpers.ToMM(obb.Max.Z), hw.Id.IntegerValue, RevitHelpers.ToMM(wbb.Max.Z)));
             }
 
-            int totalIssues = floatingFurn.Count + unroofedIndoor.Count + colSlabClash.Count + flatRamps.Count + badElevs.Count + winWallIssues.Count;
+            // --- v3.1 Audit #1: Roof coverage of top-story walls ---
+            double maxStoryTopZ = -1e9;
+            var tallWalls = new List<Tuple<Wall, BoundingBoxXYZ>>();
+            foreach (var w in walls)
+            {
+                string wtn = w.WallType.Name;
+                if (wtn.Contains("挡土") || wtn.Contains("女儿墙") || wtn.Contains("栏板") || wtn.Contains("围墙")) continue;
+                BoundingBoxXYZ wbb = w.get_BoundingBox(null);
+                if (wbb == null) continue;
+                double wH = RevitHelpers.ToMM(wbb.Max.Z - wbb.Min.Z);
+                if (wH < 1800.0) continue;
+                tallWalls.Add(Tuple.Create(w, wbb));
+                double topZ = RevitHelpers.ToMM(wbb.Max.Z);
+                if (topZ > maxStoryTopZ) maxStoryTopZ = topZ;
+            }
+            if (roofs.Count == 0 && tallWalls.Count >= 4)
+            {
+                unroofedTopWalls.Add("Model has NO Roof element at all! Create roof(s) via revit_create_roof covering all top-story rooms.");
+            }
+            else if (roofs.Count > 0 && tallWalls.Count > 0)
+            {
+                foreach (var tw in tallWalls)
+                {
+                    double topZ = RevitHelpers.ToMM(tw.Item2.Max.Z);
+                    if (topZ < maxStoryTopZ - 600.0) continue;
+                    LocationCurve lc = tw.Item1.Location as LocationCurve;
+                    XYZ mid = lc != null ? lc.Curve.Evaluate(0.5, true) : 0.5 * (tw.Item2.Min + tw.Item2.Max);
+                    double mx = RevitHelpers.ToMM(mid.X), my = RevitHelpers.ToMM(mid.Y);
+                    bool covered = false;
+                    foreach (var rb in roofBbs)
+                    {
+                        if (mx >= RevitHelpers.ToMM(rb.Min.X) - 350.0 && mx <= RevitHelpers.ToMM(rb.Max.X) + 350.0 &&
+                            my >= RevitHelpers.ToMM(rb.Min.Y) - 350.0 && my <= RevitHelpers.ToMM(rb.Max.Y) + 350.0 &&
+                            RevitHelpers.ToMM(rb.Max.Z) >= topZ - 350.0)
+                        {
+                            covered = true;
+                            break;
+                        }
+                    }
+                    if (!covered && unroofedTopWalls.Count < 15)
+                    {
+                        unroofedTopWalls.Add(string.Format("Top-story Wall Id={0} mid=({1:F0},{2:F0}) topZ={3:F0}mm has NO roof covering it — extend or add roof via revit_create_roof",
+                            tw.Item1.Id.IntegerValue, mx, my, topZ));
+                    }
+                }
+            }
+
+            // --- v3.1 Audit #2: DirectShape / crude GenericModel placeholder abuse ---
+            var dsGroups = new Dictionary<string, int>();
+            foreach (DirectShape ds in new FilteredElementCollector(doc).OfClass(typeof(DirectShape)).Cast<DirectShape>())
+            {
+                string cat = ds.Category != null ? ds.Category.Name : "DirectShape";
+                string key = cat + ": " + (string.IsNullOrEmpty(ds.Name) ? "(unnamed)" : ds.Name);
+                int cnt;
+                dsGroups.TryGetValue(key, out cnt);
+                dsGroups[key] = cnt + 1;
+            }
+            foreach (var kv in dsGroups)
+            {
+                genericModelAbuses.Add(string.Format("DirectShape '{0}' x{1} — DO NOT fake trees/columns/steps/doors with DirectShape; use revit_place_trees, revit_create_steps, or load real .rfa families!", kv.Key, kv.Value));
+            }
+            var gmFakeGroups = new Dictionary<string, int>();
+            string[] fakeKws = new string[] { "乔木", "灌木", "树", "植物", "Tree", "踏步", "台阶", "门廊柱" };
+            foreach (FamilyInstance gm in new FilteredElementCollector(doc).OfCategory(BuiltInCategory.OST_GenericModel).WhereElementIsNotElementType().Cast<FamilyInstance>())
+            {
+                string fn = gm.Symbol.FamilyName + " :: " + gm.Symbol.Name;
+                if (fakeKws.Any(k => fn.IndexOf(k, StringComparison.OrdinalIgnoreCase) >= 0))
+                {
+                    int cnt;
+                    gmFakeGroups.TryGetValue(fn, out cnt);
+                    gmFakeGroups[fn] = cnt + 1;
+                }
+            }
+            foreach (var kv in gmFakeGroups)
+            {
+                genericModelAbuses.Add(string.Format("GenericModel placeholder '{0}' x{1} — replace with real Revit category family (OST_Planting / OST_Columns / revit_create_steps)!", kv.Key, kv.Value));
+            }
+
+            // --- v3.1 Audit #3: Floating outdoor steps / ungrounded thin slabs ---
+            double groundZ = 0.0;
+            bool hasGround = false;
+            TopographySurface firstTopo = new FilteredElementCollector(doc).OfClass(typeof(TopographySurface)).Cast<TopographySurface>().FirstOrDefault();
+            if (firstTopo != null)
+            {
+                BoundingBoxXYZ tbb = firstTopo.get_BoundingBox(null);
+                if (tbb != null) { groundZ = RevitHelpers.ToMM(tbb.Max.Z); hasGround = true; }
+            }
+            if (!hasGround)
+            {
+                var lvs = new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>().OrderBy(l => l.Elevation).ToList();
+                if (lvs.Count > 0)
+                {
+                    Level gl = lvs.FirstOrDefault(l => l.Name.Equals("GL", StringComparison.OrdinalIgnoreCase) || l.Name.Contains("场地") || l.Name.Contains("室外"))
+                        ?? lvs.FirstOrDefault(l => RevitHelpers.ToMM(l.Elevation) <= 10.0) ?? lvs[0];
+                    groundZ = RevitHelpers.ToMM(gl.Elevation);
+                    hasGround = true;
+                }
+            }
+            if (hasGround)
+            {
+                foreach (var fb in floorBbs)
+                {
+                    Floor fl = fb.Item1;
+                    BoundingBoxXYZ bb = fb.Item2;
+                    Parameter pa = fl.get_Parameter(BuiltInParameter.HOST_AREA_COMPUTED);
+                    double areaM2 = pa != null ? pa.AsDouble() * 0.092903 : 99.0;
+                    double fzBot = RevitHelpers.ToMM(bb.Min.Z), fzTop = RevitHelpers.ToMM(bb.Max.Z);
+                    if (areaM2 > 12.0 || fzTop > 1200.0 || fzBot <= groundZ + 80.0) continue;
+                    // Small low slab hovering above outdoor ground — check if supported underneath
+                    double cx = 0.5 * RevitHelpers.ToMM(bb.Min.X + bb.Max.X);
+                    double cy = 0.5 * RevitHelpers.ToMM(bb.Min.Y + bb.Max.Y);
+                    bool supported = false;
+                    foreach (var other in floorBbs)
+                    {
+                        if (other.Item1.Id == fl.Id) continue;
+                        BoundingBoxXYZ obb = other.Item2;
+                        if (cx >= RevitHelpers.ToMM(obb.Min.X) - 100 && cx <= RevitHelpers.ToMM(obb.Max.X) + 100 &&
+                            cy >= RevitHelpers.ToMM(obb.Min.Y) - 100 && cy <= RevitHelpers.ToMM(obb.Max.Y) + 100)
+                        {
+                            double ozTop = RevitHelpers.ToMM(obb.Max.Z), ozBot = RevitHelpers.ToMM(obb.Min.Z);
+                            if (ozTop >= fzBot - 60.0 && ozBot < fzBot - 15.0) { supported = true; break; }
+                        }
+                    }
+                    if (!supported)
+                    {
+                        foreach (var w in walls)
+                        {
+                            BoundingBoxXYZ wbb = w.get_BoundingBox(null);
+                            if (wbb == null) continue;
+                            if (cx >= RevitHelpers.ToMM(wbb.Min.X) - 150 && cx <= RevitHelpers.ToMM(wbb.Max.X) + 150 &&
+                                cy >= RevitHelpers.ToMM(wbb.Min.Y) - 150 && cy <= RevitHelpers.ToMM(wbb.Max.Y) + 150 &&
+                                RevitHelpers.ToMM(wbb.Max.Z) >= fzBot - 60.0 && RevitHelpers.ToMM(wbb.Min.Z) <= fzBot - 15.0)
+                            {
+                                supported = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!supported)
+                    {
+                        floatingSlabsOrSteps.Add(string.Format("Floating slab/step Floor Id={0} ('{1}', area={2:F1}m2) Z=[{3:F0}..{4:F0}]mm hovers above ground Z={5:F0}mm — use revit_create_steps for solid grounded steps!",
+                            fl.Id.IntegerValue, fl.FloorType.Name, areaM2, fzBot, fzTop, groundZ));
+                    }
+                }
+            }
+
+            // --- v3.1 Audit #4: Missing Door/Window Marks & Unannotated FloorPlans ---
+            int untaggedOpenings = 0;
+            var untaggedSamples = new List<string>();
+            foreach (var op in openings)
+            {
+                Parameter tm = op.Symbol.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
+                Parameter mk = op.get_Parameter(BuiltInParameter.ALL_MODEL_MARK);
+                bool hasTm = tm != null && !string.IsNullOrWhiteSpace(tm.AsString());
+                bool hasMk = mk != null && !string.IsNullOrWhiteSpace(mk.AsString());
+                if (!hasTm && !hasMk)
+                {
+                    untaggedOpenings++;
+                    if (untaggedSamples.Count < 5)
+                    {
+                        string sample = op.Symbol.FamilyName + "::" + op.Symbol.Name;
+                        if (!untaggedSamples.Contains(sample)) untaggedSamples.Add(sample);
+                    }
+                }
+            }
+            if (untaggedOpenings > 0)
+            {
+                missingOpeningMarks.Add(string.Format("{0} of {1} doors/windows have NO Type Mark (类型标记) or Mark (e.g. {2}) — pass type_mark='M1'/'C1'/'C5' in revit_place_openings or revit_resolve_arch_family!",
+                    untaggedOpenings, openings.Count, string.Join(", ", untaggedSamples.ToArray())));
+            }
+
+            int gridCount = new FilteredElementCollector(doc).OfClass(typeof(Grid)).GetElementCount();
+            if (openings.Count >= 4)
+            {
+                foreach (ViewPlan vp in new FilteredElementCollector(doc).OfClass(typeof(ViewPlan)).Cast<ViewPlan>()
+                    .Where(v => !v.IsTemplate && v.ViewType == ViewType.FloorPlan))
+                {
+                    if (vp.Name.Contains("场地") || vp.Name.IndexOf("Site", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        vp.Name.Contains("屋顶") || vp.Name.IndexOf("Roof", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        vp.Name.StartsWith("标高 ") || vp.Name.StartsWith("Level ")) continue;
+                    int visWalls = new FilteredElementCollector(doc, vp.Id).OfClass(typeof(Wall)).GetElementCount();
+                    if (visWalls < 4) continue;
+                    int visTags = new FilteredElementCollector(doc, vp.Id).OfClass(typeof(IndependentTag)).GetElementCount();
+                    int visDims = new FilteredElementCollector(doc, vp.Id).OfClass(typeof(Dimension)).GetElementCount();
+                    if (visTags == 0)
+                        unannotatedPlans.Add(string.Format("FloorPlan '{0}' has 0 door/window tags — call revit_auto_annotate_plan(view_name='{0}')", vp.Name));
+                    if (gridCount >= 2 && visDims == 0)
+                        unannotatedPlans.Add(string.Format("FloorPlan '{0}' has 0 grid dimensions — call revit_auto_annotate_plan(view_name='{0}')", vp.Name));
+                }
+            }
+
+            // --- v3.2 Audit #12: Stairwell-vs-Upper-Floor Clash (Uncut Stair Opening — native & loadable stairs!) ---
+            var stairsList = new FilteredElementCollector(doc).OfCategory(BuiltInCategory.OST_Stairs)
+                .WhereElementIsNotElementType()
+                .Where(e => e is Stairs || e is FamilyInstance).ToList();
+            foreach (Element st in stairsList)
+            {
+                BoundingBoxXYZ sbb = st.get_BoundingBox(null);
+                if (sbb == null) continue;
+                double sMinX = RevitHelpers.ToMM(sbb.Min.X), sMaxX = RevitHelpers.ToMM(sbb.Max.X);
+                double sMinY = RevitHelpers.ToMM(sbb.Min.Y), sMaxY = RevitHelpers.ToMM(sbb.Max.Y);
+                double sMinZ = RevitHelpers.ToMM(sbb.Min.Z), sMaxZ = RevitHelpers.ToMM(sbb.Max.Z);
+                if (sMaxZ - sMinZ < 1500.0) continue;
+                double[,] samples = new double[3, 2]
+                {
+                    { 0.5 * (sMinX + sMaxX), 0.5 * (sMinY + sMaxY) },
+                    { sMinX + 0.3 * (sMaxX - sMinX), sMinY + 0.3 * (sMaxY - sMinY) },
+                    { sMinX + 0.7 * (sMaxX - sMinX), sMinY + 0.7 * (sMaxY - sMinY) }
+                };
+                foreach (var fb in floorBbs)
+                {
+                    Floor fl = fb.Item1;
+                    BoundingBoxXYZ fbb = fb.Item2;
+                    if (fl.FloorType.Name.StartsWith("场地_") || fl.FloorType.Name.StartsWith("室外踏步_")) continue;
+                    double fTopZ = RevitHelpers.ToMM(fbb.Max.Z), fBotZ = RevitHelpers.ToMM(fbb.Min.Z);
+                    if (fTopZ < sMinZ + 1200.0 || fBotZ > sMaxZ + 350.0) continue;
+                    if (sMaxX < RevitHelpers.ToMM(fbb.Min.X) || sMinX > RevitHelpers.ToMM(fbb.Max.X) ||
+                        sMaxY < RevitHelpers.ToMM(fbb.Min.Y) || sMinY > RevitHelpers.ToMM(fbb.Max.Y)) continue;
+
+                    bool blocked = false;
+                    for (int k = 0; k < 3; k++)
+                    {
+                        if (PointInsideFloorTopFace(fl, samples[k, 0], samples[k, 1], fTopZ))
+                        {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                    if (blocked)
+                    {
+                        stairFloorClashes.Add(string.Format(
+                            "Stair Id={0} XY=[{1:F0}..{2:F0}, {3:F0}..{4:F0}] Z=[{5:F0}..{6:F0}]mm is BLOCKED by upper Floor Id={7} ('{8}') at Z={9:F0}mm — call revit_cut_floor_opening(floor_id={7}, min_x_mm={1:F0}, max_x_mm={2:F0}, min_y_mm={3:F0}, max_y_mm={4:F0})!",
+                            st.Id.IntegerValue, sMinX, sMaxX, sMinY, sMaxY, sMinZ, sMaxZ, fl.Id.IntegerValue, fl.FloorType.Name, fTopZ));
+                    }
+                }
+            }
+
+            // --- v3.2 Audit #13: Inverted Protruding Windows/Doors (e.g. Bay Window C5 sticking INSIDE!) ---
+            double bMidX = bMinX < bMaxX ? 0.5 * (bMinX + bMaxX) : 0.0;
+            double bMidY = bMinY < bMaxY ? 0.5 * (bMinY + bMaxY) : 0.0;
+            foreach (var op in openings)
+            {
+                Wall hw = op.Host as Wall;
+                if (hw == null) continue;
+                LocationPoint lp = op.Location as LocationPoint;
+                if (lp == null) continue;
+                double px = RevitHelpers.ToMM(lp.Point.X), py = RevitHelpers.ToMM(lp.Point.Y);
+                double ox, oy;
+                bool clearExt;
+                if (!TryGetWallExteriorNormal2D(hw, px, py, walls, bMidX, bMidY, out ox, out oy, out clearExt) || !clearExt) continue;
+                LocationCurve hlc = hw.Location as LocationCurve;
+                double wx = px, wy = py;
+                if (hlc != null)
+                {
+                    IntersectionResult hir = hlc.Curve.Project(new XYZ(lp.Point.X, lp.Point.Y, hlc.Curve.GetEndPoint(0).Z));
+                    if (hir != null) { wx = RevitHelpers.ToMM(hir.XYZPoint.X); wy = RevitHelpers.ToMM(hir.XYZPoint.Y); }
+                }
+                var sbb = RevitHelpers.SolidBBoxMM(op);
+                if (sbb != null && sbb.ContainsKey("min") && sbb.ContainsKey("max"))
+                {
+                    double[] mn = (double[])sbb["min"];
+                    double[] mx = (double[])sbb["max"];
+                    double smx = 0.5 * (mn[0] + mx[0]), smy = 0.5 * (mn[1] + mx[1]);
+                    double protMm = (smx - wx) * ox + (smy - wy) * oy;
+                    if (protMm < -80.0)
+                    {
+                        invertedProtrudingOpenings.Add(string.Format(
+                            "Opening Id={0} ({1}::{2}) at ({3:F0},{4:F0}) protrudes {5:F0}mm INWARD into building instead of outward — call revit_align_element(element_id={0}, flip_facing=true)!",
+                            op.Id.IntegerValue, op.Symbol.FamilyName, op.Symbol.Name, wx, wy, -protMm));
+                    }
+                }
+            }
+
+            int totalIssues = floatingFurn.Count + unroofedIndoor.Count + unroofedTopWalls.Count + genericModelAbuses.Count
+                + floatingSlabsOrSteps.Count + colSlabClash.Count + flatRamps.Count + badElevs.Count
+                + winWallIssues.Count + missingOpeningMarks.Count + unannotatedPlans.Count
+                + stairFloorClashes.Count + invertedProtrudingOpenings.Count;
             return new Dictionary<string, object>
             {
                 { "ok", true },
                 { "passed", totalIssues == 0 },
                 { "total_issues", totalIssues },
                 { "ramp_summary", rampCnt > 0 ? string.Format("{0} segments, topZ={1:F0}mm..{2:F0}mm (drop={3:F0}mm)", rampCnt, rampMinTop, rampMaxTop, rampMaxTop - rampMinTop) : "none" },
+                { "stair_floor_clashes", stairFloorClashes },
+                { "inverted_protruding_openings", invertedProtrudingOpenings },
+                { "unroofed_top_walls", unroofedTopWalls },
+                { "generic_model_abuses", genericModelAbuses },
+                { "floating_slabs_or_steps", floatingSlabsOrSteps },
+                { "missing_opening_marks", missingOpeningMarks },
+                { "unannotated_plans", unannotatedPlans },
                 { "floating_furniture", floatingFurn },
                 { "unroofed_indoor_fixtures", unroofedIndoor },
                 { "column_slab_penetrations", colSlabClash },
@@ -1079,6 +2108,7 @@ namespace Revit2018Bridge
                 return new Dictionary<string, object> { { "ok", false }, { "error", "Family file not found: " + (rfaPath ?? "") } };
 
             string newType = GetString(payload, "new_type_name", null);
+            string typeMark = GetString(payload, "type_mark", null);
             double? wMm = GetNullableDouble(payload, "width_mm");
             double? hMm = GetNullableDouble(payload, "height_mm");
 
@@ -1110,6 +2140,11 @@ namespace Revit2018Bridge
                 {
                     if (!RevitHelpers.SetMM(sym, "高度", hMm.Value)) RevitHelpers.SetMM(sym, "Height", hMm.Value);
                 }
+                if (!string.IsNullOrEmpty(typeMark))
+                {
+                    Parameter tmP = sym.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
+                    if (tmP != null && !tmP.IsReadOnly) try { tmP.Set(typeMark); } catch { }
+                }
                 if (!sym.IsActive) sym.Activate();
                 doc.Regenerate();
                 tx.Commit();
@@ -1121,6 +2156,7 @@ namespace Revit2018Bridge
                 { "family_name", famName },
                 { "symbol_name", sym.Name },
                 { "symbol_id", sym.Id.IntegerValue },
+                { "type_mark", typeMark },
                 { "rfa_path", rfaPath },
                 { "warnings", pre.Warnings }
             };
@@ -1186,6 +2222,8 @@ namespace Revit2018Bridge
             bool doDoors = GetBool(payload, "tag_doors", true);
             bool doWins = GetBool(payload, "tag_windows", true);
             double offMm = GetDouble(payload, "dim_offset_mm", 1800.0);
+            string doorTagRfa = GetString(payload, "door_tag_rfa", null);
+            string winTagRfa = GetString(payload, "window_tag_rfa", null);
 
             ViewPlan vp = new FilteredElementCollector(doc).OfClass(typeof(ViewPlan)).Cast<ViewPlan>()
                 .FirstOrDefault(v => !v.IsTemplate && v.ViewType == ViewType.FloorPlan && v.Name == viewName);
@@ -1195,6 +2233,17 @@ namespace Revit2018Bridge
             BridgeFailurePreprocessor pre;
             using (var tx = RevitHelpers.StartSafeTx(doc, "Auto Annotate FloorPlan", out pre))
             {
+                if (doDoors && !string.IsNullOrEmpty(doorTagRfa) && File.Exists(doorTagRfa))
+                {
+                    bool hasDoorTag = new FilteredElementCollector(doc).OfCategory(BuiltInCategory.OST_DoorTags).OfClass(typeof(FamilySymbol)).GetElementCount() > 0;
+                    if (!hasDoorTag) RevitHelpers.SafeLoadFamily(doc, doorTagRfa, null, false);
+                }
+                if (doWins && !string.IsNullOrEmpty(winTagRfa) && File.Exists(winTagRfa))
+                {
+                    bool hasWinTag = new FilteredElementCollector(doc).OfCategory(BuiltInCategory.OST_WindowTags).OfClass(typeof(FamilySymbol)).GetElementCount() > 0;
+                    if (!hasWinTag) RevitHelpers.SafeLoadFamily(doc, winTagRfa, null, false);
+                }
+
                 if (doDims)
                 {
                     var grids = new FilteredElementCollector(doc).OfClass(typeof(Grid)).Cast<Grid>().ToList();
@@ -1236,15 +2285,24 @@ namespace Revit2018Bridge
                     }
                 }
 
+                var alreadyTagged = new HashSet<int>();
+                foreach (IndependentTag t in new FilteredElementCollector(doc, vp.Id).OfClass(typeof(IndependentTag)).Cast<IndependentTag>())
+                {
+                    if (t.TaggedLocalElementId != null && t.TaggedLocalElementId != ElementId.InvalidElementId)
+                        alreadyTagged.Add(t.TaggedLocalElementId.IntegerValue);
+                }
+
                 Action<BuiltInCategory> tagCat = (bic) =>
                 {
                     foreach (var el in new FilteredElementCollector(doc, vp.Id).OfCategory(bic).WhereElementIsNotElementType())
                     {
+                        if (alreadyTagged.Contains(el.Id.IntegerValue)) continue;
                         LocationPoint lp = el.Location as LocationPoint;
                         if (lp == null) continue;
                         try
                         {
                             IndependentTag.Create(doc, vp.Id, new Reference(el), false, TagMode.TM_ADDBY_CATEGORY, TagOrientation.Horizontal, lp.Point);
+                            alreadyTagged.Add(el.Id.IntegerValue);
                             tagsCreated++;
                         }
                         catch { }

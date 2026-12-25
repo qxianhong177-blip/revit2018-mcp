@@ -258,21 +258,68 @@ namespace Revit2018Bridge
 
         public static void SnapBox(Document doc, Element el, double? minX, double? maxX, double? cx, double? minY, double? maxY, double? cy)
         {
-            doc.Regenerate();
-            var bb = el.get_BoundingBox(null);
-            if (bb == null) return;
-            double dx = 0, dy = 0;
-            if (minX.HasValue) dx = minX.Value - bb.Min.X * 304.8;
-            else if (maxX.HasValue) dx = maxX.Value - bb.Max.X * 304.8;
-            else if (cx.HasValue) dx = cx.Value - 0.5 * (bb.Min.X + bb.Max.X) * 304.8;
+            SnapBox3D(doc, el, minX, maxX, cx, minY, maxY, cy, null, null);
+        }
 
-            if (minY.HasValue) dy = minY.Value - bb.Min.Y * 304.8;
-            else if (maxY.HasValue) dy = maxY.Value - bb.Max.Y * 304.8;
-            else if (cy.HasValue) dy = cy.Value - 0.5 * (bb.Min.Y + bb.Max.Y) * 304.8;
+        public static void SnapBox3D(Document doc, Element el, double? minX, double? maxX, double? cx, double? minY, double? maxY, double? cy, double? minZ, double? maxZ)
+        {
+            doc.Regenerate();
+            double bMinX, bMaxX, bMinY, bMaxY, bMinZ, bMaxZ;
+            var sbb = SolidBBoxMM(el);
+            if (sbb != null && sbb.ContainsKey("min") && sbb.ContainsKey("max"))
+            {
+                double[] mn = (double[])sbb["min"];
+                double[] mx = (double[])sbb["max"];
+                bMinX = mn[0]; bMinY = mn[1]; bMinZ = mn[2];
+                bMaxX = mx[0]; bMaxY = mx[1]; bMaxZ = mx[2];
+            }
+            else
+            {
+                var bb = el.get_BoundingBox(null);
+                if (bb == null) return;
+                bMinX = bb.Min.X * 304.8; bMinY = bb.Min.Y * 304.8; bMinZ = bb.Min.Z * 304.8;
+                bMaxX = bb.Max.X * 304.8; bMaxY = bb.Max.Y * 304.8; bMaxZ = bb.Max.Z * 304.8;
+            }
+
+            double dx = 0, dy = 0, dz = 0;
+            if (minX.HasValue) dx = minX.Value - bMinX;
+            else if (maxX.HasValue) dx = maxX.Value - bMaxX;
+            else if (cx.HasValue) dx = cx.Value - 0.5 * (bMinX + bMaxX);
+
+            if (minY.HasValue) dy = minY.Value - bMinY;
+            else if (maxY.HasValue) dy = maxY.Value - bMaxY;
+            else if (cy.HasValue) dy = cy.Value - 0.5 * (bMinY + bMaxY);
+
+            if (minZ.HasValue) dz = minZ.Value - bMinZ;
+            else if (maxZ.HasValue) dz = maxZ.Value - bMaxZ;
 
             if (Math.Abs(dx) > 0.1 || Math.Abs(dy) > 0.1)
             {
                 ElementTransformUtils.MoveElement(doc, el.Id, new XYZ(dx / 304.8, dy / 304.8, 0));
+                doc.Regenerate();
+            }
+            if (Math.Abs(dz) > 0.1)
+            {
+                bool zDone = false;
+                var fi = el as FamilyInstance;
+                if (fi != null)
+                {
+                    Parameter ep = fi.get_Parameter(BuiltInParameter.INSTANCE_ELEVATION_PARAM)
+                        ?? fi.get_Parameter(BuiltInParameter.INSTANCE_FREE_HOST_OFFSET_PARAM);
+                    if (ep != null && !ep.IsReadOnly && ep.StorageType == StorageType.Double)
+                    {
+                        try
+                        {
+                            ep.Set(ep.AsDouble() + dz / 304.8);
+                            zDone = true;
+                        }
+                        catch { }
+                    }
+                }
+                if (!zDone)
+                {
+                    try { ElementTransformUtils.MoveElement(doc, el.Id, new XYZ(0, 0, dz / 304.8)); } catch { }
+                }
                 doc.Regenerate();
             }
         }
@@ -377,7 +424,7 @@ namespace Revit2018Bridge
             "Revit2018Bridge"
         };
 
-        public string GetName() { return "Revit2018Bridge v3.0 ExternalEventHandler"; }
+        public string GetName() { return "Revit2018Bridge v3.2 ExternalEventHandler"; }
 
         public void Execute(UIApplication uiapp)
         {
@@ -439,6 +486,11 @@ namespace Revit2018Bridge
                 case "/create_roof": return HandleCreateRoof(doc, payload);
                 case "/place_openings": return HandlePlaceOpenings(doc, payload);
                 case "/create_stair": return HandleCreateStair(doc, payload);
+                // v3.1 Anti-Fool Site/Entrance Building Blocks
+                case "/create_steps": return HandleCreateSteps(doc, payload);
+                case "/place_trees": return HandlePlaceTrees(uiapp, doc, payload);
+                // v3.2 Exact 3D Solid Alignment for Loadable Families
+                case "/align_element": return HandleAlignElement(doc, payload);
                 // v3.0 Promoted Native C# Routes (eliminating dynamic /exec compilation leaks)
                 case "/audit_model": return HandleAuditModel(doc, payload);
                 case "/fix_elevations": return HandleFixElevations(doc, payload);
@@ -459,7 +511,7 @@ namespace Revit2018Bridge
             {
                 { "ok", true },
                 { "bridge", "Revit2018Bridge" },
-                { "version", "3.0.0" },
+                { "version", "3.2.0" },
                 { "auth_enabled", true },
                 { "exec_cache_entries", _execCache.Count },
                 { "revit_version", uiapp.Application.VersionName },
@@ -697,6 +749,8 @@ namespace Revit2018Bridge
             var fparams = new Dictionary<string, object>();
             string catName = "";
             string placement = "";
+            double allMinX = 1e9, allMinY = 1e9, allMinZ = 1e9;
+            double allMaxX = -1e9, allMaxY = -1e9, allMaxZ = -1e9;
 
             Document fdoc = uiapp.Application.OpenDocumentFile(path);
             try
@@ -711,6 +765,12 @@ namespace Revit2018Bridge
                     if (cls == "Extrusion" || cls == "Sweep" || cls == "Blend" || cls == "SweptBlend" || cls == "Revolution" || cls == "FreeFormElement")
                     {
                         var bb = e.get_BoundingBox(null);
+                        if (bb != null)
+                        {
+                            allMinX = Math.Min(allMinX, RevitHelpers.ToMM(bb.Min.X)); allMaxX = Math.Max(allMaxX, RevitHelpers.ToMM(bb.Max.X));
+                            allMinY = Math.Min(allMinY, RevitHelpers.ToMM(bb.Min.Y)); allMaxY = Math.Max(allMaxY, RevitHelpers.ToMM(bb.Max.Y));
+                            allMinZ = Math.Min(allMinZ, RevitHelpers.ToMM(bb.Min.Z)); allMaxZ = Math.Max(allMaxZ, RevitHelpers.ToMM(bb.Max.Z));
+                        }
                         string matName = null;
                         var pm = e.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM);
                         if (pm != null && pm.AsElementId().IntegerValue > 0)
@@ -758,6 +818,23 @@ namespace Revit2018Bridge
                 fdoc.Close(false);
             }
 
+            Dictionary<string, object> overallSolid = null;
+            string alignmentHint = "";
+            if (allMinX < allMaxX)
+            {
+                overallSolid = new Dictionary<string, object>
+                {
+                    { "min_mm", new double[] { Math.Round(allMinX, 1), Math.Round(allMinY, 1), Math.Round(allMinZ, 1) } },
+                    { "max_mm", new double[] { Math.Round(allMaxX, 1), Math.Round(allMaxY, 1), Math.Round(allMaxZ, 1) } },
+                    { "size_mm", new double[] { Math.Round(allMaxX - allMinX, 1), Math.Round(allMaxY - allMinY, 1), Math.Round(allMaxZ - allMinZ, 1) } }
+                };
+                double midX = 0.5 * (allMinX + allMaxX), midY = 0.5 * (allMinY + allMaxY);
+                if (Math.Abs(midY) > 40.0)
+                    alignmentHint += string.Format("Protrudes toward {0}Y (local Y=[{1:F0}..{2:F0}]mm). ", midY > 0 ? "+" : "-", allMinY, allMaxY);
+                if (Math.Abs(midX) > 40.0 || Math.Abs(allMinZ) > 20.0)
+                    alignmentHint += string.Format("Origin (0,0,0) is offset from center/base (local X=[{0:F0}..{1:F0}], Z=[{2:F0}..{3:F0}]mm) — use revit_place_furniture/revit_align_element with snap={{max_y_mm/min_y_mm/cx_mm/min_z_mm}} for 0mm wall & ground alignment!", allMinX, allMaxX, allMinZ, allMaxZ);
+            }
+
             return new Dictionary<string, object>
             {
                 { "ok", true },
@@ -766,6 +843,8 @@ namespace Revit2018Bridge
                 { "category", catName },
                 { "placement_type", placement },
                 { "forms_count", forms.Count },
+                { "overall_solid_bbox_mm", overallSolid },
+                { "alignment_hint", alignmentHint.Trim() },
                 { "forms", forms },
                 { "params", fparams }
             };
@@ -895,10 +974,19 @@ namespace Revit2018Bridge
                 if (payload.ContainsKey("snap") && payload["snap"] is Dictionary<string, object>)
                 {
                     var sn = (Dictionary<string, object>)payload["snap"];
-                    RevitHelpers.SnapBox(doc, fi,
-                        GetNullableDouble(sn, "min_x"), GetNullableDouble(sn, "max_x"), GetNullableDouble(sn, "cx"),
-                        GetNullableDouble(sn, "min_y"), GetNullableDouble(sn, "max_y"), GetNullableDouble(sn, "cy"));
+                    RevitHelpers.SnapBox3D(doc, fi,
+                        GetNullableDouble(sn, "min_x") ?? GetNullableDouble(sn, "min_x_mm"),
+                        GetNullableDouble(sn, "max_x") ?? GetNullableDouble(sn, "max_x_mm"),
+                        GetNullableDouble(sn, "cx") ?? GetNullableDouble(sn, "cx_mm"),
+                        GetNullableDouble(sn, "min_y") ?? GetNullableDouble(sn, "min_y_mm"),
+                        GetNullableDouble(sn, "max_y") ?? GetNullableDouble(sn, "max_y_mm"),
+                        GetNullableDouble(sn, "cy") ?? GetNullableDouble(sn, "cy_mm"),
+                        GetNullableDouble(sn, "min_z") ?? GetNullableDouble(sn, "min_z_mm"),
+                        GetNullableDouble(sn, "max_z") ?? GetNullableDouble(sn, "max_z_mm"));
                 }
+
+                string batchId = MakeBatchId(payload, "fam");
+                TagBatch(doc, new[] { fi.Id }, batchId);
 
                 if (tx.GetStatus() == TransactionStatus.Started)
                 {
@@ -911,6 +999,7 @@ namespace Revit2018Bridge
                 return new Dictionary<string, object> { { "ok", false }, { "failure_errors", pre.Errors }, { "warnings", pre.Warnings } };
 
             var bb = fi.get_BoundingBox(null);
+            var sbb = RevitHelpers.SolidBBoxMM(fi);
             return new Dictionary<string, object>
             {
                 { "ok", true },
@@ -919,6 +1008,7 @@ namespace Revit2018Bridge
                 { "min_mm", bb != null ? new double[] { RevitHelpers.ToMM(bb.Min.X), RevitHelpers.ToMM(bb.Min.Y), RevitHelpers.ToMM(bb.Min.Z) } : null },
                 { "max_mm", bb != null ? new double[] { RevitHelpers.ToMM(bb.Max.X), RevitHelpers.ToMM(bb.Max.Y), RevitHelpers.ToMM(bb.Max.Z) } : null },
                 { "size_mm", bb != null ? new double[] { RevitHelpers.ToMM(bb.Max.X - bb.Min.X), RevitHelpers.ToMM(bb.Max.Y - bb.Min.Y), RevitHelpers.ToMM(bb.Max.Z - bb.Min.Z) } : null },
+                { "solid_bbox_mm", sbb },
                 { "warnings", pre.Warnings }
             };
         }
@@ -1497,7 +1587,7 @@ namespace Revit2018Bridge
                         {
                             WriteHttpResponse(stream, 200, serializer.Serialize(new Dictionary<string, object>
                             {
-                                { "ok", true }, { "bridge", "Revit2018Bridge" }, { "version", "3.0.0" }, { "port", Port }, { "auth_required", true }
+                                { "ok", true }, { "bridge", "Revit2018Bridge" }, { "version", "3.2.0" }, { "port", Port }, { "auth_required", true }
                             }));
                             return;
                         }

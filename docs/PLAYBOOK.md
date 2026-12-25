@@ -1,11 +1,13 @@
-# Revit 2018 Bridge v3.0 — Engineering Playbook & Verified Gotchas
+# Revit 2018 Bridge v3.2 — Engineering Playbook & Verified Gotchas
 
-This bridge connects any MCP client (Antigravity, Cursor, Claude Desktop, Cline, Cherry Studio, DeepSeek Harness `dsh`) directly to Autodesk Revit 2018 over token-authenticated local loopback HTTP (`http://127.0.0.1:48884`) + stdio MCP (`revit2018_mcp.py`, 30 native tools).
+This bridge connects any MCP client (Antigravity, Cursor, Claude Desktop, Cline, Cherry Studio, DeepSeek Harness `dsh`) directly to Autodesk Revit 2018 over token-authenticated local loopback HTTP (`http://127.0.0.1:48884`) + stdio MCP (`revit2018_mcp.py`, 33 native tools with automatic `instructions` injection).
 
-## 0. v3.0 Golden Rules (Prefer Native JSON Tools & Safe Rollback!)
-- **Prefer JSON Building Blocks Over `revit_exec`**: Use `revit_create_levels_grids`, `revit_create_walls`, `revit_create_floor`, `revit_create_roof`, `revit_place_openings`, `revit_create_stair`, `revit_create_topography_and_pad`, and `revit_create_sloped_ramp` first. They run natively in compiled C# (zero dynamic compile overhead, zero memory leaks, works reliably with every LLM) and automatically tag elements with `MCP:<batch_id>`.
-- **Checkpoint & Rollback**: Before major edits, call `revit_checkpoint(label="before_roof")`. If a modeling batch turns out wrong, call `revit_rollback_batch(batch_id="latest")` (or inspect via `revit_list_batches()`) instead of leaving duplicate overlapping geometry.
-- **Local Security Gate**: v3.0 enforces `X-Bridge-Token` authentication and rejects any browser `Origin` header (`403`). `revit2018_mcp.py` auto-reads `%LOCALAPPDATA%\Revit2018Bridge\bridge.token` when `REVIT_BRIDGE_TOKEN` is unset.
+## 0. v3.2 Golden Rules (Anti-Fool Guardrails for Every LLM!)
+- **NEVER Fake Trees/Columns/Steps with `DirectShape` / `OST_GenericModel`**: Always use **`revit_place_trees`** (real `OST_Planting` 3D trees), **`revit_create_steps`** (solid grounded entrance steps with zero air gaps), **`revit_resolve_arch_family`** (16 China presets), or user-provided `.rfa` files via `revit_load_family`.
+- **Exact 3D Alignment for Custom Loadable `.rfa` Families**: External porch/gate/canopy/stair `.rfa` files often have off-center origins. Always inspect with `revit_inspect_rfa` (read `alignment_hint` & `overall_solid_bbox_mm`), then align with **`revit_place_furniture(snap={max_y_mm/min_y_mm/cx_mm/min_z_mm})`** or **`revit_align_element(element_id=..., snap={...})`** for 0.0mm wall & ground alignment!
+- **Reshaping Floors & Cutting Stairwell Openings**: Revit 2018 API does not allow in-place Floor sketch editing — use **`revit_create_floor(replace_floor_id=..., points_mm=..., openings_mm=[...])`** to atomically reshape a floor and cut stairwell holes in one call, or **`revit_cut_floor_opening`**.
+- **Automatic Outward Bay Windows (`C5` / 飘窗)**: Keep `auto_orient_exterior=true` (default) in `revit_place_openings` (or pass explicit `exterior_dir=[dx,dy]`). C# measures the true 3D solid protrusion relative to the host wall and auto-flips any inward-facing bay window outward!
+- **Mandatory 13-Check QA Finish Gate**: Before declaring done, ALWAYS run `revit_fix_elevations()` -> `revit_auto_annotate_plan(...)` -> `revit_audit_model()` (must pass 0 issues including `stair_floor_clashes` and `inverted_protruding_openings`) -> `revit_export_view(...)`.
 
 ## 1. Standard Modeling Workflow (Zero-Error Loop)
 1. **Context First**: Call `revit_health` + `revit_summary` + `revit_query_elements(level="F2")` to read exact grid coordinates, level elevations, and existing elements in mm. Never guess origin coordinates.

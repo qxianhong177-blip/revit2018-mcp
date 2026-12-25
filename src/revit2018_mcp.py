@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Zero-dependency stdio MCP Server v3.0 wrapping Revit2018Bridge (http://127.0.0.1:48884)."""
+"""Zero-dependency stdio MCP Server v3.2 wrapping Revit2018Bridge (http://127.0.0.1:48884)."""
 import json
 import os
 import sys
@@ -42,7 +42,82 @@ def _load_bridge_token():
 
 BASE_URL = (os.environ.get("REVIT_BRIDGE_URL") or "http://127.0.0.1:48884").rstrip("/")
 LIBRARY_ROOT = _detect_library_root()
-SERVER_INFO = {"name": "revit2018-bridge", "version": "3.0.0"}
+SERVER_INFO = {"name": "revit2018-bridge", "version": "3.2.0"}
+
+MCP_INSTRUCTIONS = (
+    "Revit 2018 Bridge v3.2 Mandatory Engineering Rules:\n"
+    "1. NEVER fake trees, columns, entrance steps, doors, windows, or stairs with DirectShape or OST_GenericModel gray blocks/octagons. "
+    "ALWAYS use revit_place_trees (real OST_Planting 3D trees), revit_create_steps (solid grounded steps), revit_resolve_arch_family, "
+    "revit_search_library, or user-provided .rfa files via revit_load_family.\n"
+    "2. Prefer native JSON building-block tools over revit_exec: revit_create_levels_grids (pass cleanup_default_levels=true on new projects), "
+    "revit_create_walls, revit_create_floor (supports replace_floor_id to reshape existing floors and openings_mm to cut stairwell holes!), "
+    "revit_create_roof, revit_place_openings (auto_orient_exterior=true auto-flips protruding bay windows like C5 outward!), revit_create_stair, "
+    "revit_create_steps, revit_place_trees, revit_align_element, revit_create_topography_and_pad, revit_create_sloped_ramp.\n"
+    "3. ALIGNING CUSTOM LOADABLE .RFA FAMILIES (porches 门廊, entrance canopies 雨棚, custom stairs, columns, furniture): "
+    "Custom .rfa origins are often off-center! ALWAYS call revit_inspect_rfa first to check alignment_hint/overall_solid_bbox_mm, "
+    "then place with revit_place_furniture(snap={max_y_mm/min_y_mm/cx_mm/min_z_mm}) or fix any already-placed element with revit_align_element "
+    "so it sits 0.0mm flush against the exterior wall face and ground.\n"
+    "4. FLOOR SLABS & STAIRWELL OPENINGS: Never leave upper-story floor slabs cutting through staircases! Use revit_create_floor(replace_floor_id=..., openings_mm=[...]) "
+    "or revit_cut_floor_opening to cut clean stairwell openings and match recessed/notched exterior wall boundaries.\n"
+    "5. BAY WINDOWS & OPENING MARKS: Load custom/exam .rfa families (e.g. bay windows C5/飘窗, entrance doors) first via revit_load_family. "
+    "Always pass type_mark (e.g. 'M1', 'C1', 'C5') in revit_resolve_arch_family or revit_place_openings. Keep auto_orient_exterior=true (or pass exterior_dir=[dx,dy]) "
+    "so protruding bay windows always face outward, and check protrusion_outward_mm.\n"
+    "6. MANDATORY FINISH GATE — before declaring done, ALWAYS run in order:\n"
+    "   (a) revit_fix_elevations()\n"
+    "   (b) revit_auto_annotate_plan(view_name=...) on every main FloorPlan (e.g. 1F, 2F)\n"
+    "   (c) revit_audit_model() (13 checks: stair_floor_clashes, inverted_protruding_openings, unroofed_top_walls, generic_model_abuses, floating_slabs_or_steps, missing_opening_marks, unannotated_plans, etc.) — fix EVERY reported issue until passed=true\n"
+    "   (d) revit_export_view(...) for {三维} + FloorPlans + Elevations and visually inspect the exported PNGs."
+)
+
+
+def _detect_planting_rft():
+    candidates = [
+        r"C:\ProgramData\Autodesk\RVT 2018\Family Templates\Chinese\公制植物.rft",
+        r"C:\ProgramData\Autodesk\RVT 2018\Family Templates\China\公制植物.rft",
+        r"C:\ProgramData\Autodesk\RVT 2018\Family Templates\English\Metric Planting.rft",
+        r"C:\ProgramData\Autodesk\RVT 2018\Family Templates\Chinese\公制RPC.rft",
+    ]
+    for p in candidates:
+        if os.path.isfile(p):
+            return p
+    ft_root = r"C:\ProgramData\Autodesk\RVT 2018\Family Templates"
+    if os.path.isdir(ft_root):
+        for dp, _, fns in os.walk(ft_root):
+            for fn in fns:
+                fl = fn.lower()
+                if fl.endswith(".rft") and ("植物" in fn or "planting" in fl):
+                    return os.path.join(dp, fn)
+    return ""
+
+
+def _find_tag_rfa(kind):
+    if not os.path.isdir(LIBRARY_ROOT):
+        return ""
+    # Prefer exact China/Metric architectural door & window tag families
+    preferred = (
+        ["标记_门.rfa", "门标记.rfa", "m_door tag.rfa", "door tag.rfa"]
+        if kind == "door"
+        else ["标记_窗.rfa", "标记_窗 - 编号.rfa", "窗标记.rfa", "m_window tag.rfa", "window tag.rfa"]
+    )
+    sub = os.path.join(LIBRARY_ROOT, "注释")
+    roots = [sub, LIBRARY_ROOT] if os.path.isdir(sub) else [LIBRARY_ROOT]
+    for target in preferred:
+        for r in roots:
+            for dp, _, fns in os.walk(r):
+                for fn in fns:
+                    if fn.lower() == target:
+                        return os.path.join(dp, fn)
+    keywords = ["标记_门", "门标记", "door tag"] if kind == "door" else ["标记_窗", "窗标记", "window tag"]
+    for r in roots:
+        for dp, _, fns in os.walk(r):
+            for fn in fns:
+                if not fn.lower().endswith(".rfa"):
+                    continue
+                fl = fn.lower()
+                if any(k in fn or k in fl for k in keywords):
+                    return os.path.join(dp, fn)
+    return ""
+
 
 ARCH_ROLE_PRESETS = {
     "garage_shutter":     (["卷帘门", "车库门"], "建筑\\门"),
@@ -51,10 +126,16 @@ ARCH_ROLE_PRESETS = {
     "combo_win_3x2":      (["组合窗 - 三层双列", "三层双列"], "建筑\\窗"),
     "combo_win_2x1":      (["组合窗 - 双层单列", "双层单列", "双层双列"], "建筑\\窗"),
     "awning_high_win":    (["上悬窗 - 带贴面", "上悬窗"], "建筑\\窗"),
+    "bay_window":         (["飘窗", "凸窗", "转角窗", "组合窗"], "建筑\\窗"),
+    "entrance_door":      (["防盗门", "入户门", "双面嵌板木门", "双面嵌板镶玻璃门"], "建筑\\门"),
     "glass_double_door":  (["双面嵌板镶玻璃门 3 - 带亮窗", "双面嵌板镶玻璃门", "嵌板玻璃门"], "建筑\\门"),
     "sliding_glass_door": (["双扇推拉门6 - 带亮窗", "双扇推拉门", "推拉门"], "建筑\\门"),
     "wood_panel_door":    (["单嵌板木门 1", "单嵌板木门", "木门"], "建筑\\门"),
     "double_wood_door":   (["双面嵌板木门 2", "双面嵌板木门", "双扇木门"], "建筑\\门"),
+    "arch_column_rect":   (["矩形柱", "柱 - 矩形", "建筑柱", "装饰柱"], "建筑\\柱"),
+    "arch_column_round":  (["圆柱", "圆形柱", "多立克", "罗马柱"], "建筑\\柱"),
+    "tree":               (["乔木", "落叶", "常绿", "RPC 树", "树"], "建筑\\植物"),
+    "shrub":              (["灌木", "绿篱", "花草"], "建筑\\植物"),
 }
 
 TOOLS = [
@@ -132,6 +213,7 @@ TOOLS = [
                     "items": {"type": "object"}
                 },
                 "grid_extension_mm": {"type": "number", "default": 3000},
+                "cleanup_default_levels": {"type": "boolean", "default": False, "description": "Set true on new projects to safely delete unused leftover template levels ('标高 1', '标高 2', 'Level 1', 'Level 2')."},
                 "batch_id": {"type": "string", "description": "Optional custom batch tag for rollback."}
             }
         }
@@ -159,14 +241,19 @@ TOOLS = [
     },
     {
         "name": "revit_create_floor",
-        "description": "Create a native Floor slab from a 2D polygon in mm (points_mm), with optional floor_type, level, height offset, and automatic batch_id rollback tagging.",
+        "description": "Create OR reshape/replace (via replace_floor_id) a native Floor slab from a 2D polygon in mm (points_mm), with optional inline stairwell/shaft openings_mm, floor_type, level, height offset, and automatic batch_id rollback tagging.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "points_mm": {"type": "array", "description": "Ordered 2D polygon vertices [[x0,y0], [x1,y1], ...] in mm.", "items": {"type": "array"}},
+                "replace_floor_id": {"type": "integer", "description": "Optional existing Floor ElementId to atomically replace in one transaction (inherits its floor_type/level/offset_mm if omitted — solves Revit 2018's lack of in-place Floor sketch editing!)."},
+                "openings_mm": {
+                    "type": "array",
+                    "description": "Optional inline floor openings to cut in the same transaction (e.g. stairwell holes): array of {'min_x_mm':..., 'max_x_mm':..., 'min_y_mm':..., 'max_y_mm':...} OR 2D polygons [[x0,y0],...]."
+                },
                 "level": {"type": "string", "default": "F1"},
                 "floor_type": {"type": "string"},
-                "offset_mm": {"type": "number", "default": 0},
+                "offset_mm": {"type": "number"},
                 "structural": {"type": "boolean", "default": False},
                 "batch_id": {"type": "string"}
             },
@@ -192,16 +279,17 @@ TOOLS = [
     },
     {
         "name": "revit_place_openings",
-        "description": "Batch-place Doors and Windows hosted on walls from JSON — either by wall_id + offset_along_wall_mm OR by (x_mm, y_mm) auto-matching the nearest wall on that level. Auto-tags batch_id.",
+        "description": "Batch-place Doors and Windows hosted on walls from JSON — auto-matching nearest wall by (x_mm, y_mm) or wall_id. Built-in v3.2 3D protrusion exterior auto-orientation (auto_orient_exterior=true by default for windows: measures actual 3D solid protrusion and auto-flips inverted bay windows like C5 outward!). Supports type_mark ('M1'/'C1'/'C5') & batch_id.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "openings": {
                     "type": "array",
-                    "description": "[{'symbol_id': 12345 (or family_name/symbol_name), 'level': 'F1', 'wall_id': optional, 'offset_along_wall_mm': optional, 'x_mm': 2700, 'y_mm': 0, 'sill_height_mm': 900, 'flip_facing': false, 'flip_hand': false}]",
+                    "description": "[{'symbol_id': 12345 (or family_name/symbol_name), 'type_mark': 'C5', 'mark': optional, 'level': '1F', 'wall_id': optional, 'offset_along_wall_mm': optional, 'x_mm': 2700, 'y_mm': 0, 'sill_height_mm': 900, 'exterior_dir': [0,-1] (optional explicit outward vector), 'auto_orient_exterior': true, 'flip_facing': false, 'flip_hand': false}]",
                     "items": {"type": "object"}
                 },
                 "level": {"type": "string", "default": "F1"},
+                "auto_orient_exterior": {"type": "boolean", "default": True, "description": "Auto-orient exterior windows/protruding bay windows outward using 2D wall raycast + 3D solid protrusion check."},
                 "batch_id": {"type": "string"}
             },
             "required": ["openings"]
@@ -209,7 +297,7 @@ TOOLS = [
     },
     {
         "name": "revit_create_stair",
-        "description": "Create a native Revit straight or spiral staircase via StairsEditScope from pure JSON parameters (center_mm/radius_mm/start_deg/sweep_deg for spiral; p0/p1 for straight). Auto-tags batch_id.",
+        "description": "Create a native Revit straight or spiral staircase via StairsEditScope from pure JSON parameters (center_mm/radius_mm/start_deg/sweep_deg for spiral; p0/p1 for straight). Returns actual_risers, verified bbox_mm (check footprint against plan!), and batch_id.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -228,6 +316,50 @@ TOOLS = [
                 "batch_id": {"type": "string"}
             },
             "required": ["mode", "base_level", "top_level"]
+        }
+    },
+    {
+        "name": "revit_create_steps",
+        "description": "Create solid, fully grounded outdoor entrance steps from top_z_mm down to bottom_z_mm (every tier extends solidly to bottom_z_mm with ZERO air gaps — NEVER build floating thin slabs for steps!). Auto-tags batch_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "origin_mm": {"type": "array", "items": {"type": "number"}, "description": "Center [x, y] mm of the top step edge flush against the entrance doorway/porch."},
+                "direction": {"type": "array", "items": {"type": "number"}, "description": "Outward step-down direction vector [dx, dy] (e.g. [0, -1] stepping south)."},
+                "width_mm": {"type": "number", "default": 1800},
+                "top_z_mm": {"type": "number", "default": 0, "description": "Top elevation of highest step/threshold in mm."},
+                "bottom_z_mm": {"type": "number", "default": -450, "description": "Outdoor ground/walkway elevation in mm where steps sit firmly."},
+                "step_count": {"type": "integer", "default": 3},
+                "tread_mm": {"type": "number", "default": 300},
+                "top_landing_mm": {"type": "number", "description": "Depth of the top step/landing closest to the doorway (defaults to tread_mm)."},
+                "level": {"type": "string", "default": "1F"},
+                "material_name": {"type": "string", "default": "室外台阶石材"},
+                "rgb": {"type": "array", "items": {"type": "integer"}},
+                "batch_id": {"type": "string"}
+            },
+            "required": ["origin_mm"]
+        }
+    },
+    {
+        "name": "revit_place_trees",
+        "description": "Batch-place real OST_Planting 3D trees (auto-builds a crisp green sculpted 3D planting .rfa family or loads an official library tree .rfa — NEVER fake trees with gray DirectShape GenericModel octagons!). Auto-grounds to TopographySurface and tags batch_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "trees": {
+                    "type": "array",
+                    "description": "[{'x_mm': -4000, 'y_mm': -3000, 'z_mm': optional, 'rotate_deg': optional}, ...]",
+                    "items": {"type": "object"}
+                },
+                "style": {"type": "string", "enum": ["sculpted_3d", "rpc"], "default": "sculpted_3d"},
+                "height_mm": {"type": "number", "default": 4500},
+                "crown_radius_mm": {"type": "number", "default": 1400},
+                "level": {"type": "string"},
+                "z_mm": {"type": "number", "description": "Optional explicit ground elevation in mm (auto-detects TopographySurface Z if omitted)."},
+                "rfa_path": {"type": "string", "description": "Optional explicit .rfa path to a planting family."},
+                "batch_id": {"type": "string"}
+            },
+            "required": ["trees"]
         }
     },
 
@@ -275,13 +407,14 @@ TOOLS = [
     },
     {
         "name": "revit_resolve_arch_family",
-        "description": "Resolve and natively load rich official Revit 2018 China architectural door/window families by semantic role ('garage_shutter', 'casement_mul', 'combo_win_3x3', 'combo_win_3x2', 'combo_win_2x1', 'awning_high_win', 'glass_double_door', 'sliding_glass_door', 'wood_panel_door', 'double_wood_door'), optionally duplicating a resized type.",
+        "description": "Resolve and natively load rich official Revit 2018 China architectural families by semantic role ('garage_shutter', 'casement_mul', 'combo_win_3x3', 'combo_win_3x2', 'combo_win_2x1', 'awning_high_win', 'bay_window', 'entrance_door', 'glass_double_door', 'sliding_glass_door', 'wood_panel_door', 'double_wood_door', 'arch_column_rect', 'arch_column_round', 'tree', 'shrub'), optionally duplicating a resized type and setting type_mark ('M1'/'C5').",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "role": {"type": "string"},
                 "load": {"type": "boolean", "default": False},
                 "new_type_name": {"type": "string"},
+                "type_mark": {"type": "string", "description": "Optional Type Mark (类型标记) such as 'M1', 'C1', 'C5' for automatic plan tags."},
                 "width_mm": {"type": "number"},
                 "height_mm": {"type": "number"}
             },
@@ -328,23 +461,59 @@ TOOLS = [
     },
     {
         "name": "revit_place_furniture",
-        "description": "One-call parametric resize, placement, orientation, and exact 0.0mm 3D bounding-box wall snapping for furniture, plumbing, or lighting families.",
+        "description": "One-call parametric resize, placement, orientation, and exact 0.0mm 3D SOLID bounding-box snapping (X/Y/Z) for ANY loadable non-hosted or wall-hosted family (porches 门廊, entrance canopies 雨棚, custom stairs, columns, furniture, plumbing, lighting). Returns exact solid_bbox_mm.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "symbol_id": {"type": "integer"},
-                "level": {"type": "string", "default": "F2"},
+                "level": {"type": "string", "default": "1F"},
                 "new_type_name": {"type": "string"},
                 "params_mm": {"type": "object"},
                 "x_mm": {"type": "number", "default": 0},
                 "y_mm": {"type": "number", "default": 0},
                 "elevation_mm": {"type": "number", "default": 0},
                 "host_wall_id": {"type": "integer", "default": -1},
-                "facing": {"type": "array", "items": {"type": "number"}},
+                "facing": {"type": "array", "items": {"type": "number"}, "description": "Target facing vector [dx, dy] (e.g. [0, -1] facing south)."},
                 "rotate_deg": {"type": "number", "default": 0},
-                "snap": {"type": "object"}
+                "snap": {
+                    "type": "object",
+                    "description": "Exact 0.0mm 3D solid bounding-box snap targets in mm (ignores off-center .rfa origins!): supports min_x_mm, max_x_mm, cx_mm, min_y_mm, max_y_mm, cy_mm, min_z_mm, max_z_mm (e.g. {'max_y_mm': -100, 'cx_mm': 6000, 'min_z_mm': -450} to snap a porch flush to a south exterior wall and ground).",
+                    "properties": {
+                        "min_x_mm": {"type": "number"}, "max_x_mm": {"type": "number"}, "cx_mm": {"type": "number"},
+                        "min_y_mm": {"type": "number"}, "max_y_mm": {"type": "number"}, "cy_mm": {"type": "number"},
+                        "min_z_mm": {"type": "number"}, "max_z_mm": {"type": "number"}
+                    }
+                },
+                "batch_id": {"type": "string"}
             },
             "required": ["symbol_id"]
+        }
+    },
+    {
+        "name": "revit_align_element",
+        "description": "Align, rotate, flip, nudge, or snap ANY already-placed element (loadable porch/gate/canopy, bay window C5, door, column, stair, furniture) to exact target X/Y/Z wall or ground coordinates with 0.0mm precision using its true 3D solid bounding box.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "element_id": {"type": "integer", "description": "Target ElementId to align or flip."},
+                "flip_facing": {"type": "boolean", "default": False, "description": "Flip inside/outside facing of a hosted window/door (e.g. fix inverted C5 bay window)."},
+                "flip_hand": {"type": "boolean", "default": False, "description": "Flip left/right hand of a hosted door/window."},
+                "facing": {"type": "array", "items": {"type": "number"}, "description": "Rotate free-standing family to face [dx, dy]."},
+                "rotate_deg": {"type": "number", "default": 0},
+                "dx_mm": {"type": "number", "default": 0},
+                "dy_mm": {"type": "number", "default": 0},
+                "dz_mm": {"type": "number", "default": 0},
+                "snap": {
+                    "type": "object",
+                    "description": "Exact 3D solid bounding-box snap targets in mm: min_x_mm, max_x_mm, cx_mm, min_y_mm, max_y_mm, cy_mm, min_z_mm, max_z_mm.",
+                    "properties": {
+                        "min_x_mm": {"type": "number"}, "max_x_mm": {"type": "number"}, "cx_mm": {"type": "number"},
+                        "min_y_mm": {"type": "number"}, "max_y_mm": {"type": "number"}, "cy_mm": {"type": "number"},
+                        "min_z_mm": {"type": "number"}, "max_z_mm": {"type": "number"}
+                    }
+                }
+            },
+            "required": ["element_id"]
         }
     },
     {
@@ -424,7 +593,7 @@ TOOLS = [
     # --- 6. Automated QA Audit, Annotation, View Switching, Export & Save ---
     {
         "name": "revit_audit_model",
-        "description": "Native one-call architectural QA auditor: catches floating furniture, unroofed indoor fixtures (beds/bathtubs/toilets/sofas), columns piercing upper slabs, flat ramps, interior elevation cameras, and windows exceeding host wall height.",
+        "description": "Native v3.2 one-call architectural QA auditor (13 checks): catches stairwell-vs-upper-floor clashes (uncut stair openings!), inverted protruding bay windows (C5 sticking inward!), uncovered top-story walls (missing/partial roofs), DirectShape/GenericModel placeholder abuse, floating outdoor steps/slabs, missing door/window Type Marks, unannotated FloorPlans, floating furniture, unroofed indoor fixtures, columns piercing upper slabs, flat ramps, interior elevation cameras, and windows exceeding host wall height.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -573,6 +742,8 @@ def resolve_arch_family(args):
     payload = {"rfa_path": best["path"]}
     if args.get("new_type_name"):
         payload["new_type_name"] = args["new_type_name"]
+    if args.get("type_mark"):
+        payload["type_mark"] = args["type_mark"]
     if args.get("width_mm") is not None:
         payload["width_mm"] = float(args["width_mm"])
     if args.get("height_mm") is not None:
@@ -594,6 +765,7 @@ DIRECT_ROUTES = {
     "revit_create_roof": ("/create_roof", 65),
     "revit_place_openings": ("/place_openings", 65),
     "revit_create_stair": ("/create_stair", 90),
+    "revit_create_steps": ("/create_steps", 65),
     "revit_list_batches": ("/list_batches", 65),
     "revit_rollback_batch": ("/rollback_batch", 65),
     "revit_checkpoint": ("/checkpoint", 90),
@@ -601,6 +773,7 @@ DIRECT_ROUTES = {
     "revit_load_family": ("/load_family", 90),
     "revit_create_asymmetric_wall_type": ("/create_asymmetric_wall_type", 65),
     "revit_place_furniture": ("/place_furniture", 65),
+    "revit_align_element": ("/align_element", 65),
     "revit_cut_floor_opening": ("/cut_floor_opening", 65),
     "revit_create_topography_and_pad": ("/create_topography_and_pad", 65),
     "revit_create_sloped_ramp": ("/create_sloped_ramp", 90),
@@ -626,6 +799,28 @@ def dispatch_tool(name, args):
         return search_library(args)
     if name == "revit_resolve_arch_family":
         return resolve_arch_family(args)
+    if name == "revit_place_trees":
+        payload = dict(args)
+        if not payload.get("rft_path"):
+            rft = _detect_planting_rft()
+            if rft:
+                payload["rft_path"] = rft
+        if not payload.get("rfa_path"):
+            res_tree = resolve_arch_family({"role": "tree", "load": False})
+            if res_tree.get("ok") and res_tree.get("resolved"):
+                payload["rfa_path"] = res_tree["resolved"]["path"]
+        return call_bridge("/place_trees", payload, timeout=90)
+    if name == "revit_auto_annotate_plan":
+        payload = dict(args)
+        if not payload.get("door_tag_rfa"):
+            dt = _find_tag_rfa("door")
+            if dt:
+                payload["door_tag_rfa"] = dt
+        if not payload.get("window_tag_rfa"):
+            wt = _find_tag_rfa("window")
+            if wt:
+                payload["window_tag_rfa"] = wt
+        return call_bridge("/auto_annotate_plan", payload, timeout=65)
     if name == "revit_exec":
         t_s = max(65, int(args.get("timeout_ms", 60000)) // 1000 + 10)
         return call_bridge("/exec", args, timeout=t_s)
@@ -668,7 +863,8 @@ def main():
                 "result": {
                     "protocolVersion": params.get("protocolVersion", "2024-11-05"),
                     "capabilities": {"tools": {}},
-                    "serverInfo": SERVER_INFO
+                    "serverInfo": SERVER_INFO,
+                    "instructions": MCP_INSTRUCTIONS
                 }
             })
         elif method == "notifications/initialized":
