@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Zero-dependency stdio MCP Server v3.2 wrapping Revit2018Bridge (http://127.0.0.1:48884)."""
+"""Zero-dependency stdio MCP Server v4.0 wrapping Revit2018Bridge (http://127.0.0.1:48884)."""
 import json
 import os
 import sys
@@ -42,31 +42,30 @@ def _load_bridge_token():
 
 BASE_URL = (os.environ.get("REVIT_BRIDGE_URL") or "http://127.0.0.1:48884").rstrip("/")
 LIBRARY_ROOT = _detect_library_root()
-SERVER_INFO = {"name": "revit2018-bridge", "version": "3.2.0"}
+SERVER_INFO = {"name": "revit2018-bridge", "version": "4.0.0"}
 
 MCP_INSTRUCTIONS = (
-    "Revit 2018 Bridge v3.2 Mandatory Engineering Rules:\n"
-    "1. NEVER fake trees, columns, entrance steps, doors, windows, or stairs with DirectShape or OST_GenericModel gray blocks/octagons. "
-    "ALWAYS use revit_place_trees (real OST_Planting 3D trees), revit_create_steps (solid grounded steps), revit_resolve_arch_family, "
-    "revit_search_library, or user-provided .rfa files via revit_load_family.\n"
-    "2. Prefer native JSON building-block tools over revit_exec: revit_create_levels_grids (pass cleanup_default_levels=true on new projects), "
-    "revit_create_walls, revit_create_floor (supports replace_floor_id to reshape existing floors and openings_mm to cut stairwell holes!), "
-    "revit_create_roof, revit_place_openings (auto_orient_exterior=true auto-flips protruding bay windows like C5 outward!), revit_create_stair, "
-    "revit_create_steps, revit_place_trees, revit_align_element, revit_create_topography_and_pad, revit_create_sloped_ramp.\n"
-    "3. ALIGNING CUSTOM LOADABLE .RFA FAMILIES (porches 门廊, entrance canopies 雨棚, custom stairs, columns, furniture): "
-    "Custom .rfa origins are often off-center! ALWAYS call revit_inspect_rfa first to check alignment_hint/overall_solid_bbox_mm, "
-    "then place with revit_place_furniture(snap={max_y_mm/min_y_mm/cx_mm/min_z_mm}) or fix any already-placed element with revit_align_element "
-    "so it sits 0.0mm flush against the exterior wall face and ground.\n"
-    "4. FLOOR SLABS & STAIRWELL OPENINGS: Never leave upper-story floor slabs cutting through staircases! Use revit_create_floor(replace_floor_id=..., openings_mm=[...]) "
-    "or revit_cut_floor_opening to cut clean stairwell openings and match recessed/notched exterior wall boundaries.\n"
-    "5. BAY WINDOWS & OPENING MARKS: Load custom/exam .rfa families (e.g. bay windows C5/飘窗, entrance doors) first via revit_load_family. "
-    "Always pass type_mark (e.g. 'M1', 'C1', 'C5') in revit_resolve_arch_family or revit_place_openings. Keep auto_orient_exterior=true (or pass exterior_dir=[dx,dy]) "
-    "so protruding bay windows always face outward, and check protrusion_outward_mm.\n"
+    "Revit 2018 Bridge v4.0 Mandatory Engineering Rules (40 Native Tools):\n"
+    "1. NEVER fake trees, columns, railings, entrance steps, doors, windows, or stairs with DirectShape or OST_GenericModel gray blocks/octagons. "
+    "ALWAYS use native tools: revit_place_trees (real OST_Planting 3D trees), revit_create_columns (real OST_Columns), revit_create_railing, "
+    "revit_create_steps (solid grounded steps), revit_resolve_arch_family, revit_search_library, or user-provided .rfa files via revit_load_family.\n"
+    "2. CAD (.dwg/.dxf) AUTO-CONVERSION: If the user provides or links a CAD drawing, ALWAYS call revit_read_linked_cad(summary_only=true) first "
+    "to inspect exact layer names and suggested_x_grids_mm/suggested_y_grids_mm, then query specific layers (e.g. layer_filter=['AXIS','WALL','COL']) "
+    "to model from exact 0.1mm coordinates instead of guessing.\n"
+    "3. PREFER NATIVE JSON BUILDING BLOCKS over revit_exec: revit_create_levels_grids (pass cleanup_default_levels=true on new projects), "
+    "revit_create_walls, revit_create_columns, revit_create_floor (supports replace_floor_id and openings_mm), revit_create_roof, "
+    "revit_place_openings (auto_orient_exterior=true auto-flips protruding bay windows like C5 outward!), revit_create_stair, revit_create_railing, "
+    "revit_create_steps, revit_place_trees, revit_align_element, revit_create_section, revit_create_rooms, revit_create_schedule, revit_create_sheet.\n"
+    "4. ALIGNING CUSTOM LOADABLE .RFA FAMILIES (porches 门廊, canopies 雨棚, custom stairs): Custom .rfa origins are often off-center! "
+    "Call revit_inspect_rfa first to check alignment_hint/overall_solid_bbox_mm, then align with revit_place_furniture(snap={...}) or revit_align_element(snap={...}) for 0.0mm wall & ground flushness.\n"
+    "5. FLOOR SLABS & BAY WINDOWS: Cut stairwell openings via revit_create_floor(openings_mm=[...]) or revit_cut_floor_opening. "
+    "Always pass type_mark ('M1'/'C1'/'C5') on doors/windows and keep auto_orient_exterior=true.\n"
     "6. MANDATORY FINISH GATE — before declaring done, ALWAYS run in order:\n"
     "   (a) revit_fix_elevations()\n"
     "   (b) revit_auto_annotate_plan(view_name=...) on every main FloorPlan (e.g. 1F, 2F)\n"
-    "   (c) revit_audit_model() (13 checks: stair_floor_clashes, inverted_protruding_openings, unroofed_top_walls, generic_model_abuses, floating_slabs_or_steps, missing_opening_marks, unannotated_plans, etc.) — fix EVERY reported issue until passed=true\n"
-    "   (d) revit_export_view(...) for {三维} + FloorPlans + Elevations and visually inspect the exported PNGs."
+    "   (c) Optional deliverables if requested: revit_create_section, revit_create_rooms, revit_create_schedule (doors/windows/rooms), revit_create_sheet\n"
+    "   (d) revit_audit_model() (13 checks) — fix EVERY reported issue until passed=true\n"
+    "   (e) revit_export_view(...) for {三维} + FloorPlans + Elevations/Sections and visually inspect the exported PNGs."
 )
 
 
@@ -115,6 +114,40 @@ def _find_tag_rfa(kind):
                     continue
                 fl = fn.lower()
                 if any(k in fn or k in fl for k in keywords):
+                    return os.path.join(dp, fn)
+    return ""
+
+
+def _find_room_tag_rfa():
+    if not os.path.isdir(LIBRARY_ROOT):
+        return ""
+    sub = os.path.join(LIBRARY_ROOT, "注释")
+    roots = [sub, LIBRARY_ROOT] if os.path.isdir(sub) else [LIBRARY_ROOT]
+    preferred_kws = ["标记_房间 - 有面积 - 施工", "标记_房间 - 有面积", "房间标记", "m_room tag", "room tag"]
+    for kw in preferred_kws:
+        for r in roots:
+            for dp, _, fns in os.walk(r):
+                for fn in fns:
+                    if not fn.lower().endswith(".rfa"):
+                        continue
+                    if kw in fn or kw in fn.lower():
+                        return os.path.join(dp, fn)
+    return ""
+
+
+def _find_titleblock_rfa(paper_size="A1"):
+    if not os.path.isdir(LIBRARY_ROOT):
+        return ""
+    ps = (paper_size or "A1").strip().upper()
+    sub_cn = os.path.join(LIBRARY_ROOT, "标题栏")
+    sub_en = os.path.join(LIBRARY_ROOT, "Titleblocks")
+    roots = [p for p in (sub_cn, sub_en, LIBRARY_ROOT) if os.path.isdir(p)]
+    for r in roots:
+        for dp, _, fns in os.walk(r):
+            for fn in fns:
+                if not fn.lower().endswith(".rfa"):
+                    continue
+                if ps in fn.upper():
                     return os.path.join(dp, fn)
     return ""
 
@@ -170,6 +203,26 @@ TOOLS = [
                 "path": {"type": "string", "description": "Absolute Windows path to the .rvt file to inspect."}
             },
             "required": ["path"]
+        }
+    },
+    {
+        "name": "revit_read_linked_cad",
+        "description": "Link a local .dwg/.dxf CAD drawing (optional dwg_path) and/or extract exact 0.1mm vector coordinates, layer statistics, bounds, and suggested X/Y grid lines from an already-linked CAD (ImportInstance) in Revit 2018 — enables precision CAD-to-BIM modeling without guessing from screenshots!",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dwg_path": {"type": "string", "description": "Optional absolute path to a .dwg/.dxf file to link onto 'level' automatically."},
+                "cad_id": {"type": "integer", "description": "Optional ElementId of an existing ImportInstance (auto-selects latest if omitted)."},
+                "level": {"type": "string", "description": "Target FloorPlan level name when linking a new dwg_path (e.g. '1F')."},
+                "layer_filter": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional CAD layer substring filters (e.g. ['WALL', 'AXIS', 'DOTE', '墙', '柱'])."
+                },
+                "min_length_mm": {"type": "number", "default": 100},
+                "max_segments": {"type": "integer", "default": 800},
+                "summary_only": {"type": "boolean", "default": False, "description": "Set true on first call to inspect all layer names, counts, and suggested grids cleanly before querying wall/axis layers."}
+            }
         }
     },
     {
@@ -338,6 +391,115 @@ TOOLS = [
                 "batch_id": {"type": "string"}
             },
             "required": ["origin_mm"]
+        }
+    },
+    {
+        "name": "revit_create_columns",
+        "description": "Batch-create native Revit architectural or structural Columns (OST_Columns / OST_StructuralColumns) from pure JSON coordinates in mm. Auto-loads official China 矩形柱.rfa / 圆形柱.rfa and resizes into clean parametric types — NEVER fake columns with DirectShape!",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "columns": {
+                    "type": "array",
+                    "description": "[{'x_mm': 0, 'y_mm': 0, 'base_level': '1F', 'top_level': '2F', 'base_offset_mm': 0, 'top_offset_mm': 0, 'shape': 'rect'|'round', 'width_mm': 400, 'depth_mm': 400, 'diameter_mm': optional, 'rotate_deg': 0, 'structural': false}]",
+                    "items": {"type": "object"}
+                },
+                "base_level": {"type": "string", "default": "1F"},
+                "top_level": {"type": "string", "default": "2F"},
+                "shape": {"type": "string", "enum": ["rect", "round"], "default": "rect"},
+                "batch_id": {"type": "string"}
+            },
+            "required": ["columns"]
+        }
+    },
+    {
+        "name": "revit_create_railing",
+        "description": "Create a native Revit Railing along a 2D polyline (points_mm for balconies/terraces/openings) OR attach railings directly to an existing staircase (stair_id). Auto-tags batch_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "points_mm": {"type": "array", "description": "Ordered 2D vertices [[x0,y0], [x1,y1], ...] in mm.", "items": {"type": "array"}},
+                "closed": {"type": "boolean", "default": False},
+                "level": {"type": "string", "default": "2F"},
+                "offset_mm": {"type": "number", "default": 0},
+                "railing_type": {"type": "string"},
+                "stair_id": {"type": "integer", "description": "Optional Stair ElementId to host railings directly on stair treads/stringer."},
+                "position": {"type": "string", "enum": ["treads", "stringer"], "default": "treads"},
+                "batch_id": {"type": "string"}
+            }
+        }
+    },
+    {
+        "name": "revit_create_section",
+        "description": "Create a native architectural Section view (e.g. '1-1剖面图') from two cut-line endpoints p0/p1 in mm, automatically computing right-handed viewing direction, full building Z height, Fine + ShadingWithEdges display, and hiding planting.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "default": "1-1剖面图"},
+                "p0": {"type": "array", "items": {"type": "number"}, "description": "Start [x0, y0] mm of the section cut line."},
+                "p1": {"type": "array", "items": {"type": "number"}, "description": "End [x1, y1] mm of the section cut line."},
+                "look_dir": {"type": "array", "items": {"type": "number"}, "description": "Optional viewing direction [dx, dy] perpendicular to p0->p1 (auto-points into building center if omitted)."},
+                "depth_mm": {"type": "number", "default": 8000},
+                "min_z_mm": {"type": "number", "description": "Optional bottom crop elevation in mm (auto-detects model min Z - 1500mm)."},
+                "max_z_mm": {"type": "number", "description": "Optional top crop elevation in mm (auto-detects model max Z + 2000mm)."},
+                "scale": {"type": "integer", "default": 100},
+                "hide_planting": {"type": "boolean", "default": True}
+            },
+            "required": ["p0", "p1"]
+        }
+    },
+    {
+        "name": "revit_create_rooms",
+        "description": "Batch-create native Revit Rooms on a level — either at explicit named points (rooms=[{'name':'客厅','x_mm':...,'y_mm':...}]) OR auto-detecting every enclosed room circuit (auto_detect=true) — and automatically place Room Area Tags (auto-loading China '标记_房间 - 有面积'). Returns exact room areas in m2.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "level": {"type": "string", "default": "1F"},
+                "view_name": {"type": "string", "description": "Optional FloorPlan view name for RoomTags (defaults to matching level's FloorPlan)."},
+                "rooms": {
+                    "type": "array",
+                    "description": "Optional list of [{'name': '客厅', 'number': '101', 'x_mm': 3000, 'y_mm': 2400}, ...]. Omit or set auto_detect=true to auto-discover all enclosed spaces.",
+                    "items": {"type": "object"}
+                },
+                "auto_detect": {"type": "boolean", "default": False},
+                "tag_rooms": {"type": "boolean", "default": True},
+                "batch_id": {"type": "string"}
+            }
+        }
+    },
+    {
+        "name": "revit_create_schedule",
+        "description": "Create a native national-standard Revit Schedule (门明细表 / 窗明细表 / 房间面积明细表 / 墙体工程量明细表 / 柱明细表) grouped by Type Mark with counts and grand totals, and return the tabulated rows as JSON.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "category": {"type": "string", "enum": ["doors", "windows", "rooms", "walls", "columns"], "default": "doors"},
+                "name": {"type": "string", "description": "Optional custom schedule title (defaults to '门明细表', '窗明细表', '房间面积明细表', etc.)."},
+                "itemize_every_instance": {"type": "boolean", "description": "False (default for doors/windows) groups identical Type Marks with Count; True (default for rooms) lists every room."}
+            },
+            "required": ["category"]
+        }
+    },
+    {
+        "name": "revit_create_sheet",
+        "description": "Create a native Revit Sheet (图纸) with auto-loaded A0/A1/A2/A3 metric TitleBlock and automatically arrange requested views (FloorPlans, Elevations, Sections, 3D) and Schedules into a clean non-overlapping grid layout.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sheet_number": {"type": "string", "default": "A-101"},
+                "sheet_name": {"type": "string", "default": "建筑平立剖面及门窗表"},
+                "paper_size": {"type": "string", "enum": ["A0", "A1", "A2", "A3"], "default": "A1"},
+                "views": {
+                    "type": "array",
+                    "description": "List of view names (e.g. ['1F', '2F', '南', '1-1剖面图']) OR objects [{'view_name':'1F', 'view_type':'FloorPlan', 'scale':100}]."
+                },
+                "schedules": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of schedule names to place along the right side of the sheet (e.g. ['门明细表', '窗明细表'])."
+                },
+                "default_scale": {"type": "integer", "default": 100}
+            }
         }
     },
     {
@@ -758,6 +920,7 @@ DIRECT_ROUTES = {
     "revit_summary": ("/summary", 65),
     "revit_open_document": ("/open_doc", 120),
     "revit_inspect_rvt_readonly": ("/inspect_rvt_readonly", 120),
+    "revit_read_linked_cad": ("/read_linked_cad", 120),
     "revit_query_elements": ("/query_elements", 65),
     "revit_create_levels_grids": ("/create_levels_grids", 65),
     "revit_create_walls": ("/create_walls", 65),
@@ -766,6 +929,9 @@ DIRECT_ROUTES = {
     "revit_place_openings": ("/place_openings", 65),
     "revit_create_stair": ("/create_stair", 90),
     "revit_create_steps": ("/create_steps", 65),
+    "revit_create_railing": ("/create_railing", 65),
+    "revit_create_section": ("/create_section", 65),
+    "revit_create_schedule": ("/create_schedule", 65),
     "revit_list_batches": ("/list_batches", 65),
     "revit_rollback_batch": ("/rollback_batch", 65),
     "revit_checkpoint": ("/checkpoint", 90),
@@ -799,6 +965,31 @@ def dispatch_tool(name, args):
         return search_library(args)
     if name == "revit_resolve_arch_family":
         return resolve_arch_family(args)
+    if name == "revit_create_columns":
+        payload = dict(args)
+        if not payload.get("rect_rfa_path"):
+            r1 = resolve_arch_family({"role": "arch_column_rect", "load": False})
+            if r1.get("ok") and r1.get("resolved"):
+                payload["rect_rfa_path"] = r1["resolved"]["path"]
+        if not payload.get("round_rfa_path"):
+            r2 = resolve_arch_family({"role": "arch_column_round", "load": False})
+            if r2.get("ok") and r2.get("resolved"):
+                payload["round_rfa_path"] = r2["resolved"]["path"]
+        return call_bridge("/create_columns", payload, timeout=90)
+    if name == "revit_create_rooms":
+        payload = dict(args)
+        if not payload.get("room_tag_rfa"):
+            rt = _find_room_tag_rfa()
+            if rt:
+                payload["room_tag_rfa"] = rt
+        return call_bridge("/create_rooms", payload, timeout=65)
+    if name == "revit_create_sheet":
+        payload = dict(args)
+        if not payload.get("titleblock_rfa"):
+            tb = _find_titleblock_rfa(payload.get("paper_size", "A1"))
+            if tb:
+                payload["titleblock_rfa"] = tb
+        return call_bridge("/create_sheet", payload, timeout=90)
     if name == "revit_place_trees":
         payload = dict(args)
         if not payload.get("rft_path"):

@@ -17,7 +17,9 @@
 param(
     [string]$RevitDir = "",
     [string]$InstallDir = "",
-    [switch]$DryRun
+    [switch]$DryRun,
+    [switch]$AutoConfigure,
+    [switch]$NoAutoConfigure
 )
 
 $ErrorActionPreference = "Stop"
@@ -122,14 +124,16 @@ function Find-Python3 {
 $repoRoot  = $PSScriptRoot
 $csCore    = Join-Path $repoRoot "src\Revit2018Bridge.cs"
 $csModel   = Join-Path $repoRoot "src\Revit2018Bridge.Modeling.cs"
+$csPro     = Join-Path $repoRoot "src\Revit2018Bridge.Pro.cs"
 $mcpPy     = Join-Path $repoRoot "src\revit2018_mcp.py"
+$cfgPy     = Join-Path $repoRoot "src\configure_clients.py"
 
-if (-not (Test-Path $csCore) -or -not (Test-Path $csModel)) {
-    Write-Err "Cannot find src\Revit2018Bridge.cs or src\Revit2018Bridge.Modeling.cs. Please run install.ps1 from the repository root."
+if (-not (Test-Path $csCore) -or -not (Test-Path $csModel) -or -not (Test-Path $csPro)) {
+    Write-Err "Cannot find src\Revit2018Bridge*.cs. Please run install.ps1 from the repository root."
     exit 1
 }
 
-Write-Step "1/5 Detecting Autodesk Revit 2018 installation..."
+Write-Step "1/6 Detecting Autodesk Revit 2018 installation..."
 $detectedRevit = Find-Revit2018Dir $RevitDir
 if (-not $detectedRevit) {
     Write-Err "Revit 2018 was not found automatically (RevitAPI.dll / RevitAPIUI.dll missing)."
@@ -160,9 +164,9 @@ $tokenFile = Join-Path $InstallDir "bridge.token"
 $addinDir  = Join-Path $env:APPDATA "Autodesk\Revit\Addins\2018"
 $addinXml  = Join-Path $addinDir "Revit2018Bridge.addin"
 
-Write-Step "2/5 Compiling Revit2018Bridge v3.2 DLL (core + native modeling, 3D alignment & 13-check QA)..."
+Write-Step "2/6 Compiling Revit2018Bridge v4.0 DLL (40 native tools: CAD, Modeling, QA, Rooms, Schedules, Sheets)..."
 if ($DryRun) {
-    Write-Warn "[DryRun] Would compile $csCore + $csModel -> $outDll"
+    Write-Warn "[DryRun] Would compile $csCore + $csModel + $csPro -> $outDll"
 } else {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     & $csc /nologo /target:library /platform:x64 /optimize+ `
@@ -171,7 +175,7 @@ if ($DryRun) {
         "/r:$revitApiUi" `
         "/r:$sysWebExt" `
         /r:System.dll /r:System.Core.dll /r:Microsoft.CSharp.dll `
-        "$csCore" "$csModel"
+        "$csCore" "$csModel" "$csPro"
     if ($LASTEXITCODE -ne 0) {
         Write-Err "Compilation failed (exit code $LASTEXITCODE). If Revit 2018 is currently open, close Revit first so the DLL is not locked."
         exit $LASTEXITCODE
@@ -183,7 +187,7 @@ if ($DryRun) {
 # =========================================================================
 # 3. Generate / Preserve Local Security Token (bridge.token)
 # =========================================================================
-Write-Step "3/5 Setting up local security token (X-Bridge-Token)..."
+Write-Step "3/6 Setting up local security token (X-Bridge-Token)..."
 $bridgeToken = ""
 if (Test-Path $tokenFile) {
     $bridgeToken = (Get-Content $tokenFile -Raw -Encoding UTF8).Trim()
@@ -209,7 +213,7 @@ if ($bridgeToken.Length -lt 16) {
 # =========================================================================
 # 4. Generate Revit 2018 .addin Manifest
 # =========================================================================
-Write-Step "4/5 Registering Revit 2018 Add-in manifest..."
+Write-Step "4/6 Registering Revit 2018 Add-in manifest..."
 $addinContent = @"
 <?xml version="1.0" encoding="utf-8" standalone="no"?>
 <RevitAddIns>
@@ -235,13 +239,44 @@ if ($DryRun) {
 # =========================================================================
 # 4. Detect Python 3 and Print Ready-to-Paste MCP Configuration
 # =========================================================================
-Write-Step "5/5 Checking Python 3 and generating MCP client config..."
+Write-Step "5/6 Checking Python 3 and generating MCP client config..."
 $pyExe = Find-Python3
+$hasRealPy = $false
 if ($pyExe) {
+    $hasRealPy = $true
     Write-Ok "Python 3 found: $pyExe"
 } else {
     Write-Warn "Python 3 not auto-detected. Install Python 3.8+ from https://www.python.org/downloads/ and replace 'python' below."
     $pyExe = "python"
+}
+
+# =========================================================================
+# 6. Auto-Detect & Optionally Auto-Configure Local AI MCP Clients
+# =========================================================================
+Write-Step "6/6 Detecting local AI clients (DeepSeek Harness / Cursor / Claude Desktop)..."
+if ($hasRealPy -and (Test-Path $cfgPy) -and (-not $NoAutoConfigure)) {
+    $detected = & $pyExe $cfgPy --python $pyExe --mcp $mcpPy --token $bridgeToken --detect-only 2>$null
+    if ($detected -and ($detected -notcontains "NO_CLIENTS_DETECTED")) {
+        foreach ($line in $detected) { Write-Ok "Detected client: $line" }
+        $doApply = $false
+        if ($DryRun) {
+            & $pyExe $cfgPy --python $pyExe --mcp $mcpPy --token $bridgeToken --dry-run | ForEach-Object { Write-Warn $_ }
+        } elseif ($AutoConfigure) {
+            $doApply = $true
+        } else {
+            try {
+                if (-not [Console]::IsInputRedirected) {
+                    $ans = Read-Host "  Auto-write revit2018-bridge config into detected AI clients (auto-backups existing files)? [Y/n]"
+                    if ([string]::IsNullOrWhiteSpace($ans) -or $ans.Trim().ToLower().StartsWith("y")) { $doApply = $true }
+                }
+            } catch {}
+        }
+        if ($doApply) {
+            & $pyExe $cfgPy --python $pyExe --mcp $mcpPy --token $bridgeToken | ForEach-Object { Write-Ok $_ }
+        }
+    } else {
+        Write-Warn "No pre-existing DSH / Cursor / Claude Desktop config folders detected (you can paste the JSON below manually)."
+    }
 }
 
 $pyJson  = $pyExe.Replace('\', '\\')

@@ -424,7 +424,7 @@ namespace Revit2018Bridge
             "Revit2018Bridge"
         };
 
-        public string GetName() { return "Revit2018Bridge v3.2 ExternalEventHandler"; }
+        public string GetName() { return "Revit2018Bridge v4.0 ExternalEventHandler"; }
 
         public void Execute(UIApplication uiapp)
         {
@@ -491,6 +491,14 @@ namespace Revit2018Bridge
                 case "/place_trees": return HandlePlaceTrees(uiapp, doc, payload);
                 // v3.2 Exact 3D Solid Alignment for Loadable Families
                 case "/align_element": return HandleAlignElement(doc, payload);
+                // v4.0 Full-Lifecycle Pro Tools (CAD Auto-Conversion, Columns, Railings, Sections, Rooms, Schedules, Sheets)
+                case "/read_linked_cad": return HandleReadLinkedCad(doc, payload);
+                case "/create_columns": return HandleCreateColumns(doc, payload);
+                case "/create_railing": return HandleCreateRailing(doc, payload);
+                case "/create_section": return HandleCreateSection(doc, payload);
+                case "/create_rooms": return HandleCreateRooms(doc, payload);
+                case "/create_schedule": return HandleCreateSchedule(doc, payload);
+                case "/create_sheet": return HandleCreateSheet(doc, payload);
                 // v3.0 Promoted Native C# Routes (eliminating dynamic /exec compilation leaks)
                 case "/audit_model": return HandleAuditModel(doc, payload);
                 case "/fix_elevations": return HandleFixElevations(doc, payload);
@@ -511,7 +519,7 @@ namespace Revit2018Bridge
             {
                 { "ok", true },
                 { "bridge", "Revit2018Bridge" },
-                { "version", "3.2.0" },
+                { "version", "4.0.0" },
                 { "auth_enabled", true },
                 { "exec_cache_entries", _execCache.Count },
                 { "revit_version", uiapp.Application.VersionName },
@@ -1587,7 +1595,7 @@ namespace Revit2018Bridge
                         {
                             WriteHttpResponse(stream, 200, serializer.Serialize(new Dictionary<string, object>
                             {
-                                { "ok", true }, { "bridge", "Revit2018Bridge" }, { "version", "3.2.0" }, { "port", Port }, { "auth_required", true }
+                                { "ok", true }, { "bridge", "Revit2018Bridge" }, { "version", "4.0.0" }, { "port", Port }, { "auth_required", true }
                             }));
                             return;
                         }

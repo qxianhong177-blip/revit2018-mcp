@@ -1,7 +1,7 @@
 # Revit 2018 Bridge MCP (`revit2018-bridge`)
 
 > **专为国内高校建筑 / 土木 / BIM 专业大学生打造的开源 Revit 2018 MCP 服务**  
-> Zero-dependency C# Add-in + Python stdio MCP Server (`v3.2.0`, **33 Native Tools**) for **Autodesk Revit 2018** (.NET Framework 4.6)
+> Zero-dependency C# Add-in + Python stdio MCP Server (`v4.0.0`, **40 Native Tools**) for **Autodesk Revit 2018** (.NET Framework 4.6)
 
 [![Revit](https://img.shields.io/badge/Autodesk%20Revit-2018%20(x64)-0696D7?style=flat-square)](#)
 [![MCP](https://img.shields.io/badge/Protocol-MCP%20stdio-10B981?style=flat-square)](#)
@@ -35,15 +35,15 @@
   - MCP 端 `revit2018_mcp.py` 仅使用 Python 3 标准库，**不需要 `pip install`**；
   - 本地回环纯 TCP 通信（`127.0.0.1:48884`），**不需要管理员权限或 `netsh urlacl`**，机房普通账号也能跑。
 - **杜绝模态弹窗卡死**：内置 `IFailuresPreprocessor` 自动吞并警告、安全回滚致命错误；载入带 `.txt` 类型目录的族（如 `办公桌 1.rfa`）时自动调用 `LoadFamilySymbol`，不再弹出卡死对话框。
-- **弱模型防呆护栏 + 真实几何自动纠偏（v3.1–v3.2 升级）**：
-  - **可载入族 0.0 mm 三维实体贴墙/贴地对齐（v3.2）**：新增 **`revit_align_element`** 并升级 `revit_place_furniture` 的 `snap`（支持 X/Y/Z 实体包围盒精准吸附），无视外部 `.rfa` 门廊/雨棚/大门族偏心原点；`revit_inspect_rfa` 自动给出原点偏移与外凸方向提示；
-  - **楼板一键重修 + 楼梯间开洞质检（v3.2）**：`revit_create_floor` 支持 **`replace_floor_id`**（绕过 Revit 2018 API 无法原地改楼板草图的限制，一键重修外轮廓）与 **`openings_mm`**（创建楼板时同步切出楼梯洞口）；
-  - **飘窗/异形窗自动识别外凸朝向（v3.2）**：`revit_place_openings` 默认开启 **`auto_orient_exterior`**，通过二维墙体射线 + 真实 3D 实体重心检测，自动把反装凸进屋里的飘窗（如 `C5`）翻回室外；
+- **CAD `.dwg`/`.dxf` 精准自动翻模（v4.0 王炸新增）**：新增 **`revit_read_linked_cad`**，可自动链接老师下发的 `.dwg` 图纸并原生提取全部 CAD 图层统计、轴网坐标聚类与精确到 `0.1 mm` 的矢量墙/柱线段，告别 AI 盲猜 PDF 截图尺寸！
+- **打通大作业/BIM 考试“最后 1 公里”（v4.0 新增）**：新增 **`revit_create_rooms`**（自动识别围合房间 + 载入中国有面积房间标记）、**`revit_create_schedule`**（一键生成国标门明细表/窗明细表/房间面积表/墙柱工程量表并回传表格数据）与 **`revit_create_sheet`**（自动载入 A0–A3 国标图框并将平/立/剖面图与门窗表自动网格排版布图）；
+- **全套原生建筑构件零代码 JSON 积木（v3.0–v4.0）**：覆盖标高轴网、墙体、**建筑/结构柱（`revit_create_columns`）**、楼板（支持 `replace_floor_id` 重修与 `openings_mm` 开洞）、坡屋顶、门窗（自动外翻反装飘窗）、直跑/螺旋楼梯、**阳台/楼梯栏杆（`revit_create_railing`）**、**标准剖面图（`revit_create_section`）**、实体落地踏步、立体绿化树——95%+ 常规建筑构件零 C# 门槛！
+- **弱模型防呆护栏 + 真实几何自动纠偏（v3.1–v3.2）**：
+  - **可载入族 0.0 mm 三维实体贴墙/贴地对齐**：`revit_align_element` 与 `revit_place_furniture` 按真实 3D 实体包围盒对齐 X/Y/Z，无视外部 `.rfa` 门廊/雨棚偏心原点；`revit_inspect_rfa` 自动给出原点偏移与外凸方向提示；
   - **MCP 自动上岗守则 + 13 项全模型体检**：连接即自动注入工程铁律，禁止用灰色 `DirectShape`/常规模型冒充树、柱、踏步；`revit_audit_model` 一键抓包**楼梯穿楼板未开洞**、**飘窗内凹反装**、**屋顶漏盖**、**悬空踏步**、**常规模型滥用**、**门窗缺编号**及**平面图零标注**；
-  - 新增 **`revit_create_steps`**（实体落地室外踏步）与 **`revit_place_trees`**（真实 `OST_Planting` 立体绿树）。
-- **零 C# 门槛的纯 JSON 建模积木（v3.0–v3.1）**：覆盖标高轴网、墙体、楼板、坡屋顶、门窗、直跑/螺旋楼梯、实体室外踏步、立体绿化树 8 个原生 JSON 工具——哪怕用普通大模型、DeepSeek 或轻量模型，**无需手写一行 C# 代码**，填毫米坐标就能稳稳画图；
-- **一键撤回与快照备份（v3.0 新增）**：每次建模自动写入 `MCP:<batch_id>` 批次标签，画错直接 `revit_rollback_batch` 一键清空重来；大改前可 `revit_checkpoint` 一键留存时间戳备份；
-- **全原生编译 + 内存防泄漏 + 本地门锁（v3.0–v3.2）**：全部 33 个内置工具均为 C# 原生路由（告别每次调用动态编译造成的内存堆积与卡顿），`/exec` 启用 SHA-256 编译缓存；本地端口内置 **`X-Bridge-Token` 鉴权 + 拒绝浏览器跨域 `Origin` 请求**，安全放心；
+- **小白一键自动写入 AI 客户端配置（v4.0 新增）**：双击 `install.bat` 编译完插件后，自动探测本机的 **DeepSeek Harness (`dsh`) / Cursor / Claude Desktop**，按一下回车即可自动备份原配置并无痛写入 MCP 配置（不再手改 JSON/YAML！）；
+- **一键撤回与快照备份**：每次建模自动写入 `MCP:<batch_id>` 批次标签，画错直接 `revit_rollback_batch` 一键清空重来；大改前可 `revit_checkpoint` 一键留存时间戳备份；
+- **全原生编译 + 内存防泄漏 + 本地门锁**：全部 40 个内置工具均为 C# 原生路由（零动态编译内存泄漏），`/exec` 启用 SHA-256 编译缓存；本地端口内置 **`X-Bridge-Token` 鉴权 + 拒绝浏览器跨域 `Origin` 请求**。
 - **深度适配中国本土建筑建模与 BIM 考试**：
   - 内置 16 类高频中国族库语义解析（卷帘门、带贴面平开窗/上悬窗、三层三列组合窗、飘窗、入户防盗门、带亮窗嵌板玻璃门/推拉门、建筑矩形柱/圆柱、乔木/灌木等）；
   - 支持核心居轴 + 外保温偏心复合墙、原生 `TopographySurface` + `BuildingPad` 基坑开挖、防呆斜坡道生成器、平面多道轴网标注与门窗自动标记；
@@ -59,7 +59,7 @@
 - Python 3.8+（建议官方安装包，避开 Windows Store 空壳）
 
 ### 第 1 步：下载安装压缩包或克隆仓库
-- **小白直接下载（推荐）**：前往右侧 [Releases 最新发行版](https://github.com/qxianhong177-blip/revit2018-mcp/releases/latest)，下载 **`revit2018-mcp-v3.2.0.zip`** 并解压到本地任意文件夹。
+- **小白直接下载（推荐）**：前往右侧 [Releases 最新发行版](https://github.com/qxianhong177-blip/revit2018-mcp/releases/latest)，下载 **`revit2018-mcp-v4.0.0.zip`** 并解压到本地任意文件夹。
 - **使用 Git / AI Agent 自动拉取**：
   ```powershell
   git clone https://github.com/qxianhong177-blip/revit2018-mcp.git
@@ -69,11 +69,14 @@
 ### 第 2 步：一键安装（双击即可）
 请先**关闭正在运行的 Revit 2018**（防止 DLL 文件被占用），然后：
 
-- **最简单（推荐小白）**：直接鼠标双击根目录下的 **`install.bat`**，等待 3 秒自动编译注册完成，窗口会停住显示可直接复制的 MCP 配置 JSON。
-- **命令行方式**（如需手动指定非常规 Revit 安装目录或先演练）：
+- **最简单（推荐小白）**：直接鼠标双击根目录下的 **`install.bat`**，等待 3 秒自动编译注册完成，最后脚本会自动识别你电脑上已安装的 **DeepSeek Harness / Cursor / Claude Desktop**，按一下回车 **`Y`** 即可自动备份并写好配置！
+- **命令行方式**（如需手动指定非常规 Revit 安装目录、全自动静默配置或先演练）：
   ```powershell
-  # 默认自动探测安装
+  # 默认自动探测安装（交互确认是否自动写客户端配置）
   powershell -ExecutionPolicy Bypass -File .\install.ps1
+
+  # 全自动编译 + 自动写入检测到的 AI 客户端配置
+  powershell -ExecutionPolicy Bypass -File .\install.ps1 -AutoConfigure
 
   # 手动指定非常规安装目录
   powershell -ExecutionPolicy Bypass -File .\install.ps1 -RevitDir "E:\Autodesk\Revit 2018"
@@ -133,23 +136,30 @@
 
 ---
 
-## 全部 33 个原生 MCP 工具一览
+## 全部 40 个原生 MCP 工具一览
 
 | 分类 | 工具名 | 核心能力 |
 |---|---|---|
-| **连通与安全巡检** | `revit_health` | 检查桥接连通性、鉴权状态、Revit 版本、当前文档与族库路径 |
+| **连通、巡检与 CAD 翻模** | `revit_health` | 检查桥接连通性、鉴权状态、Revit 版本、当前文档与族库路径 |
 | | `revit_summary` | 只读 X-Ray 透视当前文档的标高(mm)、轴网(mm)、可打印视图与构件统计 |
 | | `revit_query_elements` | 按楼层/类别查询构件 ID、三维包围盒(mm)、墙端点、板面积与门窗朝向 |
 | | `revit_open_document` | 静默打开并激活本地 `.rvt` 项目文件 |
 | | `revit_inspect_rvt_readonly` | **防崩后台只读巡检**：不切 UI 标签页、自动关闭，安全对比多个 `.rvt` |
-| **零代码 JSON 建模积木 (v3.0–v3.1)** | `revit_create_levels_grids` | 纯 JSON 批量创建/更新标高与 X/Y 轴网（支持自动清理多余默认 `标高 1/2`） |
+| | `revit_read_linked_cad` | **v4.0 新增**：自动链接 `.dwg`/`.dxf` 并提取全部图层、轴网坐标与 0.1 mm 精确矢量线段 |
+| **零代码 JSON 建筑建模积木** | `revit_create_levels_grids` | 纯 JSON 批量创建/更新标高与 X/Y 轴网（支持自动清理多余默认 `标高 1/2`） |
 | | `revit_create_walls` | 纯 JSON 批量建直墙/弧墙（支持 CoreCenterline 偏心定位与顶底约束） |
+| | `revit_create_columns` | **v4.0 新增**：纯 JSON 批量放真建筑/结构柱（自动载入并缩放官方矩形柱/圆柱族） |
 | | `revit_create_floor` | 纯 JSON 创建或替换（`replace_floor_id`）楼板，支持同步切出楼梯洞口（`openings_mm`） |
 | | `revit_create_roof` | 纯 JSON 创建平/坡屋顶（支持全局坡度或逐边坡度） |
 | | `revit_place_openings` | 纯 JSON 批量放门窗（自动吸附宿主墙、**自动外翻反装飘窗**、支持 `type_mark` 自动编号） |
 | | `revit_create_stair` | 纯 JSON 创建原生直跑/螺旋楼梯并回传真实占地包围盒与踏步数 |
-| | `revit_create_steps` | **v3.1 新增**：实体落地室外入口踏步（每级直抵地坪，零悬空缝隙） |
-| | `revit_place_trees` | **v3.1 新增**：批量布置真实 `OST_Planting` 立体绿化乔木（告别灰色常规模型） |
+| | `revit_create_railing` | **v4.0 新增**：按折线生成阳台/露台栏杆扶手，或一键绑定至已有楼梯 |
+| | `revit_create_steps` | 实体落地室外入口踏步（每级直抵地坪，零悬空缝隙） |
+| | `revit_place_trees` | 批量布置真实 `OST_Planting` 立体绿化乔木（告别灰色常规模型） |
+| **房间、明细表、剖面与布图 (v4.0)** | `revit_create_section` | **v4.0 新增**：两点一键切出标准建筑剖面图（如 `1-1剖面图`），自动算好方向与全楼高度 |
+| | `revit_create_rooms` | **v4.0 新增**：批量放房间（支持自动探测全部围合空间）并自动贴中国有面积房间标记 |
+| | `revit_create_schedule` | **v4.0 新增**：一键生成门/窗/房间面积/墙体/柱国标明细表并返回结构化表格数据 |
+| | `revit_create_sheet` | **v4.0 新增**：自动套用 A0–A3 国标图框并网格排版平面、立面、剖面、三维与门窗表 |
 | **一键撤回与备份 (v3.0)** | `revit_list_batches` | 列出模型内所有 MCP 建模批次（`MCP:<batch_id>`）与构件分类统计 |
 | | `revit_rollback_batch` | 一键删除指定批次或最新一批（`batch_id="latest"`）构件，防画错重叠 |
 | | `revit_checkpoint` | 自动保存并复制带时间戳的 `.rvt` 安全快照至 `checkpoints/` 目录 |
@@ -171,7 +181,8 @@
 | | `revit_switch_view` | 切换 Revit 活动视图（精确区分 `FloorPlan` 与 `EngineeringPlan`） |
 | | `revit_save` | 静默保存或另存为当前 `.rvt` 文档 |
 
-> AI 工程建模避坑规范见 [docs/PLAYBOOK.md](docs/PLAYBOOK.md)（建议在首次对话中让 AI 先阅读该手册）。
+> - 大学生开箱即用提示词模板见 [examples/prompts.md](examples/prompts.md)（含看 PDF 建模、读 CAD 自动翻模、13 项体检修复、一键出房间表/门窗表/排版图纸 4 套黄金模板）！
+> - AI 工程建模避坑规范见 [docs/PLAYBOOK.md](docs/PLAYBOOK.md)（v4.0 已通过 MCP `instructions` 自动下发核心铁律）。
 
 ---
 
