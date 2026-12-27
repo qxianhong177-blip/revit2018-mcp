@@ -325,7 +325,7 @@ namespace Revit2018Bridge
         // =====================================================================
         // B. PURE-JSON MODELING BUILDING BLOCKS (Item 1 — zero C# needed!)
         // =====================================================================
-        private Dictionary<string, object> HandleCreateLevelsGrids(Document doc, Dictionary<string, object> payload)
+        private Dictionary<string, object> HandleCreateLevelsGrids(UIDocument uidoc, Document doc, Dictionary<string, object> payload)
         {
             if (doc == null) return new Dictionary<string, object> { { "ok", false }, { "error", "No active document." } };
             string batchId = MakeBatchId(payload, "lvgrid");
@@ -418,31 +418,6 @@ namespace Revit2018Bridge
                     gridOut.Add(new Dictionary<string, object> { { "id", g.Id.IntegerValue }, { "name", g.Name }, { "axis", "Y" }, { "pos_mm", yMm } });
                 }
 
-                if (cleanupDefault && reqLevelNames.Count > 0)
-                {
-                    var defaultNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "标高 1", "标高 2", "Level 1", "Level 2" };
-                    var usedLevelIds = new HashSet<int>();
-                    foreach (Element el in new FilteredElementCollector(doc).WhereElementIsNotElementType())
-                    {
-                        if (el is View || el is Level || el is Grid) continue;
-                        if (el.LevelId != null && el.LevelId.IntegerValue > 0) usedLevelIds.Add(el.LevelId.IntegerValue);
-                    }
-                    var allLvs = new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>().ToList();
-                    foreach (Level dlv in allLvs)
-                    {
-                        if (defaultNames.Contains(dlv.Name) && !reqLevelNames.Contains(dlv.Name) && !usedLevelIds.Contains(dlv.Id.IntegerValue))
-                        {
-                            string dname = dlv.Name;
-                            try
-                            {
-                                doc.Delete(dlv.Id);
-                                cleanedDefaults.Add(dname);
-                            }
-                            catch { }
-                        }
-                    }
-                }
-
                 // Auto-stretch ALL Grids vertically across full building Z range so upper tower stories (6F..RF) show full grids!
                 var allDocLevels = new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>().ToList();
                 if (allDocLevels.Count > 0)
@@ -499,6 +474,52 @@ namespace Revit2018Bridge
                 TagBatch(doc, createdIds, batchId);
                 doc.Regenerate();
                 tx.Commit();
+            }
+
+            // v5.0.1 Fix #5: Clean up unused template default levels AFTER switching active view off '标高 1' (outside open tx!)
+            if (cleanupDefault && reqLevelNames.Count > 0)
+            {
+                var defaultNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "标高 1", "标高 2", "Level 1", "Level 2" };
+                try
+                {
+                    if (uidoc != null && uidoc.ActiveView != null && uidoc.ActiveView.GenLevel != null &&
+                        defaultNames.Contains(uidoc.ActiveView.GenLevel.Name) && !reqLevelNames.Contains(uidoc.ActiveView.GenLevel.Name))
+                    {
+                        var candidatePlans = new FilteredElementCollector(doc).OfClass(typeof(ViewPlan)).Cast<ViewPlan>()
+                            .Where(v => !v.IsTemplate && v.ViewType == ViewType.FloorPlan && v.GenLevel != null && reqLevelNames.Contains(v.GenLevel.Name))
+                            .OrderBy(v => Math.Abs(v.GenLevel.Elevation)).ToList();
+                        if (candidatePlans.Count > 0)
+                            uidoc.ActiveView = candidatePlans[0];
+                    }
+                }
+                catch { }
+
+                BridgeFailurePreprocessor cleanPre;
+                using (var txClean = RevitHelpers.StartSafeTx(doc, "Cleanup Default Template Levels", out cleanPre))
+                {
+                    var usedLevelIds = new HashSet<int>();
+                    foreach (Element el in new FilteredElementCollector(doc).WhereElementIsNotElementType())
+                    {
+                        if (el is View || el is Level || el is Grid) continue;
+                        if (el.LevelId != null && el.LevelId.IntegerValue > 0) usedLevelIds.Add(el.LevelId.IntegerValue);
+                    }
+                    var allLvs = new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>().ToList();
+                    foreach (Level dlv in allLvs)
+                    {
+                        if (defaultNames.Contains(dlv.Name) && !reqLevelNames.Contains(dlv.Name) && !usedLevelIds.Contains(dlv.Id.IntegerValue))
+                        {
+                            string dname = dlv.Name;
+                            try
+                            {
+                                doc.Delete(dlv.Id);
+                                cleanedDefaults.Add(dname);
+                            }
+                            catch { }
+                        }
+                    }
+                    doc.Regenerate();
+                    txClean.Commit();
+                }
             }
 
             return new Dictionary<string, object>
@@ -899,21 +920,41 @@ namespace Revit2018Bridge
                     }
                     else if (hostWall == null)
                     {
-                        // Auto-match nearest wall on this level
+                        // v5.0.1 Fix #1: NEVER mutate queryPt inside loop; skip Curtain Walls & prefer full-height Basic Walls (>=1500mm)!
+                        XYZ queryPt = placePt;
+                        XYZ bestPt = placePt;
                         double bestDist = 1e9;
+                        Wall fallbackWall = null;
+                        XYZ fallbackPt = placePt;
+                        double fallbackDist = 1e9;
                         foreach (Wall w in allWalls)
                         {
                             if (w.LevelId != lv.Id) continue;
+                            if (w.WallType == null || w.WallType.Kind == WallKind.Curtain) continue;
                             LocationCurve lc = w.Location as LocationCurve;
                             if (lc == null) continue;
-                            IntersectionResult ir = lc.Curve.Project(new XYZ(placePt.X, placePt.Y, lc.Curve.GetEndPoint(0).Z));
-                            if (ir != null && ir.Distance < bestDist)
+                            IntersectionResult ir = lc.Curve.Project(new XYZ(queryPt.X, queryPt.Y, lc.Curve.GetEndPoint(0).Z));
+                            if (ir == null) continue;
+                            BoundingBoxXYZ wbb = w.get_BoundingBox(null);
+                            double wH = (wbb != null) ? RevitHelpers.ToMM(wbb.Max.Z - wbb.Min.Z) : 3000.0;
+                            if (wH >= 1500.0)
                             {
-                                bestDist = ir.Distance;
-                                hostWall = w;
-                                placePt = ir.XYZPoint;
+                                if (ir.Distance < bestDist)
+                                {
+                                    bestDist = ir.Distance;
+                                    hostWall = w;
+                                    bestPt = ir.XYZPoint;
+                                }
+                            }
+                            else if (ir.Distance < fallbackDist)
+                            {
+                                fallbackDist = ir.Distance;
+                                fallbackWall = w;
+                                fallbackPt = ir.XYZPoint;
                             }
                         }
+                        if (hostWall != null) placePt = bestPt;
+                        else if (fallbackWall != null) { hostWall = fallbackWall; placePt = fallbackPt; }
                     }
                     if (hostWall == null) throw new Exception(string.Format("No host wall found near ({0},{1}) on {2}", xMm, yMm, lvName));
 
@@ -1194,14 +1235,15 @@ namespace Revit2018Bridge
                     if (tierFt == null)
                     {
                         tierFt = baseFt.Duplicate(ftName) as FloorType;
-                        var layers = new List<CompoundStructureLayer>
+                        // v5.0.1 Fix #3: Edit duplicated FloorType's CompoundStructure in-place (avoids EndCapCondition mismatch on fresh templates!)
+                        CompoundStructure cs = tierFt.GetCompoundStructure();
+                        if (cs != null && cs.LayerCount > 0)
                         {
-                            new CompoundStructureLayer(RevitHelpers.MM(tierThick), MaterialFunctionAssignment.Structure, mat.Id)
-                        };
-                        CompoundStructure cs = CompoundStructure.CreateSimpleCompoundStructure(layers);
-                        cs.SetNumberOfShellLayers(ShellLayerType.Exterior, 0);
-                        cs.SetNumberOfShellLayers(ShellLayerType.Interior, 0);
-                        tierFt.SetCompoundStructure(cs);
+                            cs.SetLayerWidth(0, RevitHelpers.MM(tierThick));
+                            cs.SetMaterialId(0, mat.Id);
+                            for (int li = cs.LayerCount - 1; li >= 1; li--) cs.DeleteLayer(li);
+                            tierFt.SetCompoundStructure(cs);
+                        }
                     }
 
                     double[,] corners = new double[4, 2]
@@ -1697,11 +1739,21 @@ namespace Revit2018Bridge
                 double topZ = RevitHelpers.ToMM(wbb.Max.Z);
                 if (topZ > maxStoryTopZ) maxStoryTopZ = topZ;
             }
-            if (roofs.Count == 0 && tallWalls.Count >= 4)
+            // v5.0.1 Fix #7c: Accept flat RC roof slabs covering top-story walls as valid flat roofs!
+            var flatRoofBbs = new List<BoundingBoxXYZ>(roofBbs);
+            if (maxStoryTopZ > 1500.0)
+            {
+                foreach (var fb in floorBbs)
+                {
+                    if (RevitHelpers.ToMM(fb.Item2.Max.Z) >= maxStoryTopZ - 600.0)
+                        flatRoofBbs.Add(fb.Item2);
+                }
+            }
+            if (flatRoofBbs.Count == 0 && tallWalls.Count >= 4)
             {
                 unroofedTopWalls.Add("Model has NO Roof element at all! Create roof(s) via revit_create_roof covering all top-story rooms.");
             }
-            else if (roofs.Count > 0 && tallWalls.Count > 0)
+            else if (flatRoofBbs.Count > 0 && tallWalls.Count > 0)
             {
                 foreach (var tw in tallWalls)
                 {
@@ -1711,7 +1763,7 @@ namespace Revit2018Bridge
                     XYZ mid = lc != null ? lc.Curve.Evaluate(0.5, true) : 0.5 * (tw.Item2.Min + tw.Item2.Max);
                     double mx = RevitHelpers.ToMM(mid.X), my = RevitHelpers.ToMM(mid.Y);
                     bool covered = false;
-                    foreach (var rb in roofBbs)
+                    foreach (var rb in flatRoofBbs)
                     {
                         if (mx >= RevitHelpers.ToMM(rb.Min.X) - 350.0 && mx <= RevitHelpers.ToMM(rb.Max.X) + 350.0 &&
                             my >= RevitHelpers.ToMM(rb.Min.Y) - 350.0 && my <= RevitHelpers.ToMM(rb.Max.Y) + 350.0 &&
@@ -1860,8 +1912,9 @@ namespace Revit2018Bridge
                     .Where(v => !v.IsTemplate && v.ViewType == ViewType.FloorPlan))
                 {
                     if (vp.Name.Contains("场地") || vp.Name.IndexOf("Site", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        vp.Name.Contains("地坪") || vp.Name.Equals("GL", StringComparison.OrdinalIgnoreCase) ||
                         vp.Name.Contains("屋顶") || vp.Name.IndexOf("Roof", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        string.Equals(vp.Name, "RF", StringComparison.OrdinalIgnoreCase) ||
+                        vp.Name.StartsWith("RF", StringComparison.OrdinalIgnoreCase) ||
                         vp.Name.StartsWith("标高 ") || vp.Name.StartsWith("Level ")) continue;
                     int visWalls = new FilteredElementCollector(doc, vp.Id).OfClass(typeof(Wall)).GetElementCount();
                     if (visWalls < 4) continue;
@@ -2053,6 +2106,12 @@ namespace Revit2018Bridge
                     try { targetView.CropBoxActive = false; targetView.CropBoxVisible = false; } catch { }
                     if (hidePlant) try { targetView.SetCategoryHidden(plantCat, true); } catch { }
                 }
+                // v5.0.1 Fix #7c: Remove orphaned empty ElevationMarker host circles left after recreating views
+                foreach (ElevationMarker oldEm in new FilteredElementCollector(doc).OfClass(typeof(ElevationMarker)).Cast<ElevationMarker>().ToList())
+                {
+                    if (oldEm.CurrentViewCount == 0)
+                        try { doc.Delete(oldEm.Id); } catch { }
+                }
                 doc.Regenerate();
                 tx.Commit();
             }
@@ -2118,6 +2177,7 @@ namespace Revit2018Bridge
                     SlabShapeEditor sse = fl.SlabShapeEditor;
                     sse.Enable();
                     doc.Regenerate(); // CRITICAL: populate SlabShapeVertices after Enable()!
+                    double lvElevMm = RevitHelpers.ToMM(lv.Elevation);
                     foreach (SlabShapeVertex v in sse.SlabShapeVertices)
                     {
                         double vx = RevitHelpers.ToMM(v.Position.X), vy = RevitHelpers.ToMM(v.Position.Y);
@@ -2128,14 +2188,11 @@ namespace Revit2018Bridge
                             if (d < bd) { bd = d; bi = k; }
                         }
                         sse.ModifySubElement(v, RevitHelpers.MM(zs[bi]));
+                        double vz = lvElevMm + zs[bi];
+                        minTop = Math.Min(minTop, vz);
+                        maxTop = Math.Max(maxTop, vz);
                     }
                     doc.Regenerate();
-                    BoundingBoxXYZ bb = fl.get_BoundingBox(null);
-                    if (bb != null)
-                    {
-                        minTop = Math.Min(minTop, RevitHelpers.ToMM(bb.Max.Z));
-                        maxTop = Math.Max(maxTop, RevitHelpers.ToMM(bb.Max.Z));
-                    }
                     createdIds.Add(fl.Id);
                 }
 
@@ -2420,6 +2477,9 @@ namespace Revit2018Bridge
                 {
                     Level lvPad = RevitHelpers.GetLevel(doc, padLvName);
                     BuildingPadType padType = new FilteredElementCollector(doc).OfClass(typeof(BuildingPadType)).Cast<BuildingPadType>().FirstOrDefault();
+                    // v5.0.1 Fix #4: DefaultCHSCHS.rte lacks a preloaded BuildingPadType — auto-create default!
+                    if (padType == null)
+                        try { padType = BuildingPadType.CreateDefault(doc); } catch { }
                     if (lvPad != null && padType != null)
                     {
                         CurveLoop cl = new CurveLoop();

@@ -166,7 +166,7 @@ $tokenFile = Join-Path $InstallDir "bridge.token"
 $addinDir  = Join-Path $env:APPDATA "Autodesk\Revit\Addins\2018"
 $addinXml  = Join-Path $addinDir "Revit2018Bridge.addin"
 
-Write-Step "2/6 Compiling Revit2018Bridge v5.0 DLL (48 native tools: 16G101 3D Rebar, Smart CAD Wall/Col Recognition, Civil Frame, Curtain Walls, Clash Radar, BOM CSV)..."
+Write-Step "2/6 Compiling Revit2018Bridge v5.0.1 DLL (48 native tools: 16G101 3D Rebar, Smart CAD Wall/Col Recognition, Civil Frame, Curtain Walls, Clash Radar, BOM CSV)..."
 if ($DryRun) {
     Write-Warn "[DryRun] Would compile $csCore + $csModel + $csPro + $csStruct + $csRebar -> $outDll"
 } else {

@@ -481,7 +481,7 @@ namespace Revit2018Bridge
                 case "/rollback_batch": return HandleRollbackBatch(doc, payload);
                 case "/checkpoint": return HandleCheckpoint(doc, payload);
                 // v3.0 Native JSON Building Blocks (zero C# needed for LLMs)
-                case "/create_levels_grids": return HandleCreateLevelsGrids(doc, payload);
+                case "/create_levels_grids": return HandleCreateLevelsGrids(uidoc, doc, payload);
                 case "/create_walls": return HandleCreateWalls(doc, payload);
                 case "/create_floor": return HandleCreateFloor(doc, payload);
                 case "/create_roof": return HandleCreateRoof(doc, payload);
@@ -529,7 +529,7 @@ namespace Revit2018Bridge
             {
                 { "ok", true },
                 { "bridge", "Revit2018Bridge" },
-                { "version", "5.0.0" },
+                { "version", "5.0.1" },
                 { "auth_enabled", true },
                 { "exec_cache_entries", _execCache.Count },
                 { "revit_version", uiapp.Application.VersionName },

@@ -235,17 +235,28 @@ namespace Revit2018Bridge
             }
         }
 
-        private static void EnableRebar3DVisibility(Rebar rb, List<View3D> views3d, List<View> otherViews, bool showSolid)
+        private static bool IsDedicatedRebarView(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            return name.Contains("配筋") || name.Contains("钢筋") || name.Contains("结构") || name.Contains("透视") ||
+                   name.IndexOf("rebar", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("xray", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("struct", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static void EnableRebar3DVisibility(Rebar rb, List<View3D> views3d, List<View> secViews, bool showSolid, bool hasDedicatedRebar3d)
         {
             if (rb == null || !showSolid) return;
             foreach (View3D v3 in views3d)
             {
-                try { rb.SetUnobscuredInView(v3, true); } catch { }
                 try { rb.SetSolidInView(v3, true); } catch { }
+                // v5.0.1 Fix #7a: If dedicated rebar/structural 3D view(s) exist, keep exterior architectural {三维} unobscured-free!
+                if (!hasDedicatedRebar3d || IsDedicatedRebarView(v3.Name))
+                    try { rb.SetUnobscuredInView(v3, true); } catch { }
             }
-            foreach (View ov in otherViews)
+            foreach (View sv in secViews)
             {
-                try { rb.SetUnobscuredInView(ov, true); } catch { }
+                try { rb.SetUnobscuredInView(sv, true); } catch { }
             }
         }
 
@@ -867,8 +878,10 @@ namespace Revit2018Bridge
                 return new Dictionary<string, object> { { "ok", false }, { "error", "No host elements matched. Pass host_id, host_ids=[...], or target_category='beams'|'columns'|'foundations'|'floors'." } };
 
             var views3d = new FilteredElementCollector(doc).OfClass(typeof(View3D)).Cast<View3D>().Where(v => !v.IsTemplate).ToList();
+            bool hasDedicatedRebar3d = views3d.Any(v => IsDedicatedRebarView(v.Name));
+            // v5.0.1 Fix #7a: Only set unobscured on Section cuts (never bleed dark rebar through exterior Elevations!)
             var secViews = new FilteredElementCollector(doc).OfClass(typeof(View)).Cast<View>()
-                .Where(v => !v.IsTemplate && (v.ViewType == ViewType.Section || v.ViewType == ViewType.Elevation)).ToList();
+                .Where(v => !v.IsTemplate && v.ViewType == ViewType.Section).ToList();
 
             var allCreatedIds = new List<ElementId>();
             var hostResults = new List<object>();
@@ -951,7 +964,7 @@ namespace Revit2018Bridge
                     int hBars = 0; double hLen = 0.0; double hKg = 0.0;
                     foreach (Rebar rb in made)
                     {
-                        EnableRebar3DVisibility(rb, views3d, secViews, spec.ShowSolid3D);
+                        EnableRebar3DVisibility(rb, views3d, secViews, spec.ShowSolid3D, hasDedicatedRebar3d);
                         allCreatedIds.Add(rb.Id);
                         int q; double lm, kg, dm;
                         ComputeRebarSteelStats(doc, rb, out q, out lm, out kg, out dm);

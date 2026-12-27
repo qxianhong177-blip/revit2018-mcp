@@ -42,7 +42,7 @@ def _load_bridge_token():
 
 BASE_URL = (os.environ.get("REVIT_BRIDGE_URL") or "http://127.0.0.1:48884").rstrip("/")
 LIBRARY_ROOT = _detect_library_root()
-SERVER_INFO = {"name": "revit2018-bridge", "version": "5.0.0"}
+SERVER_INFO = {"name": "revit2018-bridge", "version": "5.0.1"}
 
 MCP_INSTRUCTIONS = (
     "Revit 2018 Bridge v5.0 Mandatory Engineering Rules (48 Native Tools — Architecture + Civil Frame + 16G101 3D Rebar + Smart CAD):\n"
@@ -678,7 +678,8 @@ TOOLS = [
                     "description": "Optional list of schedule names to place along the right side of the sheet (e.g. ['门明细表', '窗明细表'])."
                 },
                 "default_scale": {"type": "integer", "default": 100},
-                "auto_crop_plans": {"type": "boolean", "default": True, "description": "Auto-enable tidy CropBox on uncropped FloorPlans so distant elevation markers never push viewports off-sheet."}
+                "auto_crop_plans": {"type": "boolean", "default": True, "description": "Auto-enable tidy CropBox & AnnotationCrop on uncropped FloorPlans so distant elevation markers never push viewports off-sheet."},
+                "auto_fit_scale": {"type": "boolean", "default": True, "description": "Auto-step large FloorPlans to the next standard national scale (1:150/200/250/300) if default_scale would overflow their sheet cell."}
             }
         }
     },

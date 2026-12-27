@@ -738,26 +738,38 @@ namespace Revit2018Bridge
                 };
             }
 
-            // Snapshot source base/top offsets before copying so story-height changes NEVER leave residual +600mm top offsets!
-            var srcBaseOffByIdx = new double[copyGroupIds.Count];
-            var srcTopOffByIdx = new double[copyGroupIds.Count];
+            // v5.0.1 Fix #2: Match copied walls/columns by geometric XY + TypeId instead of pasted[pi] array index!
+            // (ElementTransformUtils.CopyElements can reorder returned IDs when Curtain Walls + Mullions are in the batch!)
+            var srcWallSpecs = new List<Tuple<int, double, double, double, double>>();
+            var srcColSpecs  = new List<Tuple<int, double, double, double, double>>();
             for (int si = 0; si < copyGroupIds.Count; si++)
             {
                 Element se = doc.GetElement(copyGroupIds[si]);
-                if (se is Wall)
+                Wall sw = se as Wall;
+                if (sw != null)
                 {
-                    Parameter bo = se.get_Parameter(BuiltInParameter.WALL_BASE_OFFSET);
-                    Parameter to = se.get_Parameter(BuiltInParameter.WALL_TOP_OFFSET);
-                    srcBaseOffByIdx[si] = bo != null ? bo.AsDouble() : 0.0;
-                    srcTopOffByIdx[si] = to != null ? to.AsDouble() : 0.0;
+                    LocationCurve lc = sw.Location as LocationCurve;
+                    XYZ smid = lc != null ? lc.Curve.Evaluate(0.5, true) : XYZ.Zero;
+                    Parameter bo = sw.get_Parameter(BuiltInParameter.WALL_BASE_OFFSET);
+                    Parameter to = sw.get_Parameter(BuiltInParameter.WALL_TOP_OFFSET);
+                    srcWallSpecs.Add(Tuple.Create(
+                        sw.GetTypeId().IntegerValue,
+                        RevitHelpers.ToMM(smid.X), RevitHelpers.ToMM(smid.Y),
+                        bo != null ? bo.AsDouble() : 0.0,
+                        to != null ? to.AsDouble() : 0.0));
                 }
                 else if (se is FamilyInstance && se.Category != null &&
                     (se.Category.Id.IntegerValue == (int)BuiltInCategory.OST_Columns || se.Category.Id.IntegerValue == (int)BuiltInCategory.OST_StructuralColumns))
                 {
+                    LocationPoint lp = se.Location as LocationPoint;
+                    XYZ spt = lp != null ? lp.Point : XYZ.Zero;
                     Parameter bo = se.get_Parameter(BuiltInParameter.FAMILY_BASE_LEVEL_OFFSET_PARAM);
                     Parameter to = se.get_Parameter(BuiltInParameter.FAMILY_TOP_LEVEL_OFFSET_PARAM);
-                    srcBaseOffByIdx[si] = bo != null ? bo.AsDouble() : 0.0;
-                    srcTopOffByIdx[si] = to != null ? to.AsDouble() : 0.0;
+                    srcColSpecs.Add(Tuple.Create(
+                        se.GetTypeId().IntegerValue,
+                        RevitHelpers.ToMM(spt.X), RevitHelpers.ToMM(spt.Y),
+                        bo != null ? bo.AsDouble() : 0.0,
+                        to != null ? to.AsDouble() : 0.0));
                 }
             }
 
@@ -787,7 +799,6 @@ namespace Revit2018Bridge
                     {
                         var pasted = ElementTransformUtils.CopyElements(
                             doc, copyGroupIds, doc, Transform.CreateTranslation(new XYZ(0, 0, dzFt)), copyOpts).ToList();
-                        bool exactOrder = pasted.Count == copyGroupIds.Count;
 
                         for (int pi = 0; pi < pasted.Count; pi++)
                         {
@@ -796,28 +807,50 @@ namespace Revit2018Bridge
                             if (ne == null) continue;
                             allCreatedIds.Add(nid);
                             lvCreated++;
-                            double origBaseOff = exactOrder ? srcBaseOffByIdx[pi] : 0.0;
-                            double origTopOff = exactOrder ? srcTopOffByIdx[pi] : 0.0;
 
                             Wall nw = ne as Wall;
                             if (nw != null)
                             {
+                                double origBaseOff = 0.0, origTopOff = 0.0;
+                                bool matchedWall = false;
+                                LocationCurve nlc = nw.Location as LocationCurve;
+                                if (nlc != null)
+                                {
+                                    XYZ nmid = nlc.Curve.Evaluate(0.5, true);
+                                    double nx = RevitHelpers.ToMM(nmid.X), ny = RevitHelpers.ToMM(nmid.Y);
+                                    int ntid = nw.GetTypeId().IntegerValue;
+                                    double bestD = 250.0;
+                                    foreach (var sp in srcWallSpecs)
+                                    {
+                                        if (sp.Item1 != ntid) continue;
+                                        double d = Math.Sqrt((sp.Item2 - nx) * (sp.Item2 - nx) + (sp.Item3 - ny) * (sp.Item3 - ny));
+                                        if (d < bestD)
+                                        {
+                                            bestD = d;
+                                            origBaseOff = sp.Item4;
+                                            origTopOff = sp.Item5;
+                                            matchedWall = true;
+                                        }
+                                    }
+                                }
+
                                 Parameter bp = nw.get_Parameter(BuiltInParameter.WALL_BASE_CONSTRAINT);
                                 Parameter bo = nw.get_Parameter(BuiltInParameter.WALL_BASE_OFFSET);
                                 Parameter tp = nw.get_Parameter(BuiltInParameter.WALL_HEIGHT_TYPE);
                                 Parameter to = nw.get_Parameter(BuiltInParameter.WALL_TOP_OFFSET);
+                                bool hasTopLv = tp != null && !tp.IsReadOnly && tp.AsElementId() != ElementId.InvalidElementId;
 
-                                if (movingUp && adjustTop && tgtNextLv != null && tp != null && !tp.IsReadOnly && tp.AsElementId() != ElementId.InvalidElementId)
+                                if (movingUp && adjustTop && tgtNextLv != null && hasTopLv)
                                 {
                                     try { tp.Set(tgtNextLv.Id); } catch { }
-                                    if (to != null && !to.IsReadOnly) try { to.Set(origTopOff); } catch { }
+                                    if (matchedWall && to != null && !to.IsReadOnly) try { to.Set(origTopOff); } catch { }
                                 }
                                 if (bp != null && !bp.IsReadOnly) try { bp.Set(tgtLv.Id); } catch { }
-                                if (bo != null && !bo.IsReadOnly) try { bo.Set(origBaseOff); } catch { }
-                                if (!movingUp && adjustTop && tgtNextLv != null && tp != null && !tp.IsReadOnly && tp.AsElementId() != ElementId.InvalidElementId)
+                                if (matchedWall && bo != null && !bo.IsReadOnly) try { bo.Set(origBaseOff); } catch { }
+                                if (!movingUp && adjustTop && tgtNextLv != null && hasTopLv)
                                 {
                                     try { tp.Set(tgtNextLv.Id); } catch { }
-                                    if (to != null && !to.IsReadOnly) try { to.Set(origTopOff); } catch { }
+                                    if (matchedWall && to != null && !to.IsReadOnly) try { to.Set(origTopOff); } catch { }
                                 }
                                 continue;
                             }
@@ -860,6 +893,25 @@ namespace Revit2018Bridge
                                 int bic = nfi.Category.Id.IntegerValue;
                                 if (bic == (int)BuiltInCategory.OST_Columns || bic == (int)BuiltInCategory.OST_StructuralColumns)
                                 {
+                                    double colBaseOff = 0.0, colTopOff = 0.0;
+                                    LocationPoint nlp = nfi.Location as LocationPoint;
+                                    if (nlp != null)
+                                    {
+                                        double nx = RevitHelpers.ToMM(nlp.Point.X), ny = RevitHelpers.ToMM(nlp.Point.Y);
+                                        int ntid = nfi.GetTypeId().IntegerValue;
+                                        double bestD = 250.0;
+                                        foreach (var sp in srcColSpecs)
+                                        {
+                                            if (sp.Item1 != ntid) continue;
+                                            double d = Math.Sqrt((sp.Item2 - nx) * (sp.Item2 - nx) + (sp.Item3 - ny) * (sp.Item3 - ny));
+                                            if (d < bestD)
+                                            {
+                                                bestD = d;
+                                                colBaseOff = sp.Item4;
+                                                colTopOff = sp.Item5;
+                                            }
+                                        }
+                                    }
                                     Parameter cbp = nfi.get_Parameter(BuiltInParameter.FAMILY_BASE_LEVEL_PARAM);
                                     Parameter ctp = nfi.get_Parameter(BuiltInParameter.FAMILY_TOP_LEVEL_PARAM);
                                     Parameter cbo = nfi.get_Parameter(BuiltInParameter.FAMILY_BASE_LEVEL_OFFSET_PARAM);
@@ -874,8 +926,8 @@ namespace Revit2018Bridge
                                         if (cbp != null && !cbp.IsReadOnly) try { cbp.Set(tgtLv.Id); } catch { }
                                         if (adjustTop && tgtNextLv != null && ctp != null && !ctp.IsReadOnly) try { ctp.Set(tgtNextLv.Id); } catch { }
                                     }
-                                    if (cbo != null && !cbo.IsReadOnly) try { cbo.Set(origBaseOff); } catch { }
-                                    if (cto != null && !cto.IsReadOnly && adjustTop && tgtNextLv != null) try { cto.Set(origTopOff); } catch { }
+                                    if (cbo != null && !cbo.IsReadOnly) try { cbo.Set(colBaseOff); } catch { }
+                                    if (cto != null && !cto.IsReadOnly && adjustTop && tgtNextLv != null) try { cto.Set(colTopOff); } catch { }
                                 }
                                 else if (bic == (int)BuiltInCategory.OST_Doors || bic == (int)BuiltInCategory.OST_Windows)
                                 {

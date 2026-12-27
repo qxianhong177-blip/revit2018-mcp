@@ -1618,34 +1618,52 @@ namespace Revit2018Bridge
                     }
                 }
 
-                // Resolve target views
+                // Resolve target views + v5.0.1 Fix #6: enable AnnotationCropActive & auto-fit scale for large buildings!
+                bool autoFitScale = GetBool(payload, "auto_fit_scale", true);
                 var resolvedViews = new List<View>();
+                var explicitScales = new List<bool>();
                 foreach (var rv in reqViews)
                 {
                     string vn = GetString(rv, "view_name", null);
                     string vt = GetString(rv, "view_type", null);
                     int vid = GetInt(rv, "view_id", -1);
+                    bool hasExplicitScale = rv.ContainsKey("scale") && GetInt(rv, "scale", -1) > 0;
                     int vScale = GetInt(rv, "scale", defScale);
                     View v = RevitHelpers.FindView(doc, vn, vt, vid);
                     if (v == null) { skipped.Add("View not found: " + (vn ?? vid.ToString())); continue; }
                     if (!Viewport.CanAddViewToSheet(doc, sheet.Id, v.Id)) { skipped.Add("Cannot add view (already on another sheet?): " + v.Name); continue; }
                     if (vScale > 0 && v.ViewType != ViewType.Schedule) try { v.Scale = vScale; } catch { }
                     ViewPlan vpPlan = v as ViewPlan;
-                    if (autoCropPlans && vpPlan != null && !vpPlan.CropBoxActive && mMinX < mMaxX)
+                    if (autoCropPlans && vpPlan != null && mMinX < mMaxX)
                     {
                         try
                         {
-                            double pad = RevitHelpers.MM(6500.0);
-                            BoundingBoxXYZ cb = new BoundingBoxXYZ();
-                            cb.Min = new XYZ(mMinX - pad, mMinY - pad, RevitHelpers.MM(-1000.0));
-                            cb.Max = new XYZ(mMaxX + pad, mMaxY + pad, RevitHelpers.MM(1000.0));
-                            vpPlan.CropBoxActive = true;
-                            vpPlan.CropBoxVisible = false;
-                            vpPlan.CropBox = cb;
+                            BoundingBoxXYZ curCb = vpPlan.CropBox;
+                            bool hugeOrOff = !vpPlan.CropBoxActive || curCb == null ||
+                                Math.Abs(curCb.Max.X - curCb.Min.X) > RevitHelpers.MM(1e7) ||
+                                Math.Abs(curCb.Max.Y - curCb.Min.Y) > RevitHelpers.MM(1e7);
+                            if (hugeOrOff)
+                            {
+                                double pad = RevitHelpers.MM(6500.0);
+                                BoundingBoxXYZ cb = new BoundingBoxXYZ();
+                                cb.Min = new XYZ(mMinX - pad, mMinY - pad, RevitHelpers.MM(-1000.0));
+                                cb.Max = new XYZ(mMaxX + pad, mMaxY + pad, RevitHelpers.MM(1000.0));
+                                vpPlan.CropBox = cb;
+                                vpPlan.CropBoxActive = true;
+                                vpPlan.CropBoxVisible = false;
+                            }
+                            // Enable Annotation Crop only when CropBox is strictly finite (prevents 1e30 blank view!)
+                            BoundingBoxXYZ checkCb = vpPlan.CropBox;
+                            if (checkCb != null && Math.Abs(checkCb.Max.X - checkCb.Min.X) < RevitHelpers.MM(1e6))
+                            {
+                                Parameter acp = vpPlan.get_Parameter(BuiltInParameter.VIEWER_ANNOTATION_CROP_ACTIVE);
+                                if (acp != null && !acp.IsReadOnly) acp.Set(1);
+                            }
                         }
                         catch { }
                     }
                     resolvedViews.Add(v);
+                    explicitScales.Add(hasExplicitScale);
                 }
 
                 var resolvedScheds = new List<ViewSchedule>();
@@ -1669,6 +1687,28 @@ namespace Revit2018Bridge
                     int rows = (int)Math.Ceiling((double)nV / cols);
                     double cellW = (viewMaxX - minX) / cols;
                     double cellH = (maxY - minY) / rows;
+
+                    // Auto-step to next standard national scale when large buildings would overflow their A1 cell
+                    int[] stdScales = new int[] { 50, 100, 150, 200, 250, 300, 400, 500 };
+                    if (autoFitScale && mMinX < mMaxX)
+                    {
+                        double modelSpanX = (mMaxX - mMinX) + RevitHelpers.MM(13000.0);
+                        double modelSpanY = (mMaxY - mMinY) + RevitHelpers.MM(13000.0);
+                        for (int i = 0; i < nV; i++)
+                        {
+                            View v = resolvedViews[i];
+                            if (explicitScales[i] || !(v is ViewPlan)) continue;
+                            int curSc = Math.Max(50, v.Scale);
+                            if (modelSpanX / curSc > cellW * 0.94 || modelSpanY / curSc > cellH * 0.94)
+                            {
+                                double reqSc = Math.Max(modelSpanX / (cellW * 0.92), modelSpanY / (cellH * 0.92));
+                                int pick = stdScales[stdScales.Length - 1];
+                                foreach (int ss in stdScales) { if (ss >= reqSc) { pick = ss; break; } }
+                                try { v.Scale = pick; } catch { }
+                            }
+                        }
+                    }
+
                     for (int i = 0; i < nV; i++)
                     {
                         int r = i / cols;
@@ -1679,13 +1719,24 @@ namespace Revit2018Bridge
                         try
                         {
                             Viewport vp = Viewport.Create(doc, sheet.Id, v.Id, new XYZ(cx, cy, 0));
+                            // Re-center viewport strictly by its actual outline so asymmetric bubbles/titles never spill out!
+                            doc.Regenerate();
+                            Outline ol = vp.GetBoxOutline();
+                            if (ol != null)
+                            {
+                                XYZ actualMid = 0.5 * (ol.MinimumPoint + ol.MaximumPoint);
+                                XYZ shift = new XYZ(cx - actualMid.X, cy - actualMid.Y, 0);
+                                if (shift.GetLength() > RevitHelpers.MM(2.0) && shift.GetLength() < RevitHelpers.MM(300.0))
+                                    vp.SetBoxCenter(vp.GetBoxCenter() + shift);
+                            }
+                            XYZ finalC = vp.GetBoxCenter();
                             placedViews.Add(new Dictionary<string, object>
                             {
                                 { "viewport_id", vp.Id.IntegerValue },
                                 { "view_name", v.Name },
                                 { "view_type", v.ViewType.ToString() },
                                 { "scale", v.Scale },
-                                { "center_mm", new double[] { RevitHelpers.ToMM(cx), RevitHelpers.ToMM(cy) } }
+                                { "center_mm", new double[] { Math.Round(RevitHelpers.ToMM(finalC.X), 2), Math.Round(RevitHelpers.ToMM(finalC.Y), 2) } }
                             });
                         }
                         catch (Exception ex) { skipped.Add("Viewport failed for " + v.Name + ": " + ex.Message); }

@@ -1,7 +1,7 @@
 # Revit 2018 Bridge MCP (`revit2018-bridge`)
 
 > **专为国内高校土木 / 建筑 / 工程造价 / BIM 专业大学生打造的开源 Revit 2018 MCP 服务**  
-> Zero-dependency C# Add-in + Python stdio MCP Server (`v5.0.0`, **48 Native Tools**) for **Autodesk Revit 2018** (.NET Framework 4.6)
+> Zero-dependency C# Add-in + Python stdio MCP Server (`v5.0.1`, **48 Native Tools**) for **Autodesk Revit 2018** (.NET Framework 4.6)
 
 [![Revit](https://img.shields.io/badge/Autodesk%20Revit-2018%20(x64)-0696D7?style=flat-square)](#)
 [![MCP](https://img.shields.io/badge/Protocol-MCP%20stdio-10B981?style=flat-square)](#)
@@ -18,7 +18,16 @@
 
 ## 实测效果展示
 
-### 1. v5.0 旗舰实测：12 层双塔四翼商业中心 + 16G101 平法真三维配筋 + 国标 A1 施工图
+### 1. v5.0.1 极限实测：5 层圆角玻璃幕墙双创孵化中心 + 16G101 真三维配筋 + 地下室基坑开挖
+全新空样板从起始页静默新建，全自动生成 **5 层四角圆弧（`R=6.6m`）玻璃幕墙公建 + 中央圆角钢构采光中庭天窗 + 首层环绕悬挑雨篷 + 三座出屋面机房/楼梯间 + `-1F` 地下室建筑地坪开挖**（42 独基、252 框架柱、452 框架/天窗 H 型钢梁、56 道直线/弧线幕墙、53 间房间净面积 `8,378.01 m²`、**1,368 根实体三维钢筋 / 5.91 吨**，`revit_clash_check` **1.57 秒零碰撞通过**）：
+
+| 5 层圆角双创孵化中心三维全景（弧形幕墙 + 环绕雨篷 + 采光天窗） | v5.0.1 16G101 平法真三维配筋透视（1,368 根实体钢筋 / 5.91 t） |
+| :---: | :---: |
+| ![Incubator Center 3D](docs/showcase/09_incubator_3d_hero.png) | ![Incubator 3D Rebar X-Ray](docs/showcase/10_incubator_rebar_xray.png) |
+| **1-1 纵向建筑剖面图（地下室基坑挖空 + 5 层贯通中庭 + 采光天窗）** | **国标 A1 建筑施工图（`A-101` 首层/标准层自动注释裁剪居中 + 门窗表）** |
+| ![Incubator Section 1-1](docs/showcase/11_incubator_sec_1_1.png) | ![Incubator Sheet A-101](docs/showcase/12_incubator_sheet_a101.png) |
+
+### 2. v5.0 旗舰实测：12 层双塔四翼商业中心 + 16G101 平法真三维配筋 + 国标 A1 施工图
 全楼 **696 根框架柱、1,036 根框架梁、60 个独立基础、306 道玻璃幕墙/核心筒墙、22 座楼梯、402 根实体三维钢筋** 均由本 MCP 驱动 Revit 2018 全自动生成（标准层一键复刻、`revit_clash_check` **0 碰撞通过**、一键导出现浇混凝土 `8,070.87 m³` + 实配钢筋 `2,139.69 kg` Excel 算量表）：
 
 | 12 层双塔四翼商业中心三维全景（基座 + 幕墙 + 钢雨棚） | v5.0 16G101 平法真三维钢筋透视（柱/梁/腰筋/加密箍筋/基础双网） |
@@ -27,7 +36,7 @@
 | **国标 A1 综合施工图（`A-101` 平立剖面 + 门/房间表自动排版）** | **2-2 建筑横剖面图（12 层连续楼梯核心筒 + 独立基础）** |
 | ![Sheet A-101](docs/showcase/07_commercial_sheet_a101.png) | ![Section 2-2](docs/showcase/08_commercial_sec_2_2.png) |
 
-### 2. 建筑与 BIM 考证实测（第二十四期 BIM 二级建筑真题全楼实测）
+### 3. 建筑与 BIM 考证实测（第二十四期 BIM 二级建筑真题全楼实测）
 
 以下四张视图均由本 MCP 驱动 Revit 2018 全自动建模（含自定义弧顶落地窗 `C7` 族、三类参数化装饰柱族、90° 弧形 7.2% 下沉车库坡道、弧形道路与立体绿化、自动立面校准与模型质检）并静默导出：
 
@@ -76,7 +85,7 @@
 - Python 3.8+（建议官方安装包，避开 Windows Store 空壳）
 
 ### 第 1 步：下载安装压缩包或克隆仓库
-- **小白直接下载（推荐）**：前往右侧 [Releases 最新发行版](https://github.com/qxianhong177-blip/revit2018-mcp/releases/latest)，下载 **`revit2018-mcp-v5.0.0.zip`** 并解压到本地任意文件夹。
+- **小白直接下载（推荐）**：前往右侧 [Releases 最新发行版](https://github.com/qxianhong177-blip/revit2018-mcp/releases/latest)，下载 **`revit2018-mcp-v5.0.1.zip`** 并解压到本地任意文件夹。
 - **使用 Git / AI Agent 自动拉取**：
   ```powershell
   git clone https://github.com/qxianhong177-blip/revit2018-mcp.git
