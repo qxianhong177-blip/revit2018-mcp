@@ -11,19 +11,416 @@ using Autodesk.Revit.UI;
 namespace Revit2018Bridge
 {
     // =========================================================================
-    // v4.0 Full-Lifecycle BIM Pro Endpoints (C# 5 / Revit 2018 API):
-    //   1. /read_linked_cad  — Link/Read DWG/DXF CAD geometry & layers in mm
+    // v4.0 + v5.0 Full-Lifecycle BIM Pro Endpoints (C# 5 / Revit 2018 API):
+    //   1. /read_linked_cad  — Link/Read DWG/DXF + v5.0 Auto Wall-Centerline Merger & Column Box Detector
     //   2. /create_columns   — Batch native Arch/Structural Columns
     //   3. /create_railing   — Native Balcony/Terrace/Stair Railings
     //   4. /create_section   — Native Architectural Section Views (1-1剖面图)
     //   5. /create_rooms     — Batch Rooms (explicit or auto-detect) + Area Tags
-    //   6. /create_schedule  — Native Door/Window/Room/Wall/Column Schedules
+    //   6. /create_schedule  — Native Door/Window/Room/Wall/Column/Beam/Foundation Schedules
     //   7. /create_sheet     — One-Click Sheet Creation + Auto-Layout Viewports
     // =========================================================================
     public partial class BridgeEventHandler
     {
+        private class CadLineSeg
+        {
+            public double X0, Y0, X1, Y1, Len;
+            public double Ux, Uy, AngDeg, Perp, T0, T1;
+            public string Layer;
+        }
+
+        private class CadWallCand
+        {
+            public double Ux, Uy, AngDeg, MidPerp, T0, T1, ThickMm;
+            public string Layer;
+        }
+
+        private static bool IsCadNoiseLayer(string layer)
+        {
+            if (string.IsNullOrEmpty(layer)) return false;
+            string u = layer.ToUpperInvariant();
+            return u.Contains("AXIS") || u.Contains("DOTE") || u.Contains("GRID") || u.Contains("DIM")
+                || u.Contains("TEXT") || u.Contains("ANNO") || u.Contains("FURN") || u.Contains("HATCH")
+                || u.Contains("TITLE") || u.Contains("FRAME") || u.Contains("DOOR") || u.Contains("WIN")
+                || layer.Contains("轴") || layer.Contains("标注") || layer.Contains("文字") || layer.Contains("家具")
+                || layer.Contains("填充") || layer.Contains("图框") || layer.Contains("标题") || layer.Contains("洁具")
+                || layer.Contains("门") || layer.Contains("窗");
+        }
+
+        private static bool IsCadWallLayer(string layer)
+        {
+            if (string.IsNullOrEmpty(layer) || IsCadNoiseLayer(layer)) return false;
+            string u = layer.ToUpperInvariant();
+            return u.Contains("WALL") || layer.Contains("墙");
+        }
+
+        private static bool IsCadColLayer(string layer)
+        {
+            if (string.IsNullOrEmpty(layer) || IsCadNoiseLayer(layer)) return false;
+            string u = layer.ToUpperInvariant();
+            return u.Contains("COL") || u.Contains("PILLAR") || u.Contains("KZ") || layer.Contains("柱");
+        }
+
+        private static CadLineSeg MakeCadSeg(double x0, double y0, double x1, double y1, string layer)
+        {
+            double dx = x1 - x0, dy = y1 - y0;
+            double len = Hypot2D(dx, dy);
+            if (len < 1e-3) return null;
+            double ux = dx / len, uy = dy / len;
+            // Canonicalize direction to half-plane [0, 180 deg)
+            if (ux < -1e-6 || (Math.Abs(ux) <= 1e-6 && uy < 0.0))
+            {
+                ux = -ux; uy = -uy;
+            }
+            double ang = Math.Atan2(uy, ux) * 180.0 / Math.PI;
+            if (ang < 0.0) ang += 180.0;
+            if (ang >= 180.0) ang -= 180.0;
+            double perp = -uy * x0 + ux * y0;
+            double p0t = ux * x0 + uy * y0;
+            double p1t = ux * x1 + uy * y1;
+            return new CadLineSeg
+            {
+                X0 = x0, Y0 = y0, X1 = x1, Y1 = y1, Len = len,
+                Ux = ux, Uy = uy, AngDeg = ang, Perp = perp,
+                T0 = Math.Min(p0t, p1t), T1 = Math.Max(p0t, p1t),
+                Layer = layer ?? "0"
+            };
+        }
+
+        private static List<object> DetectDoubleLineWalls(List<CadLineSeg> allSegs, bool hasExplicitFilter,
+            double minThickMm, double maxThickMm, double minLenMm)
+        {
+            var result = new List<object>();
+            if (allSegs == null || allSegs.Count < 2) return result;
+
+            List<CadLineSeg> pool;
+            if (hasExplicitFilter)
+            {
+                pool = allSegs.Where(s => s.Len >= minLenMm).ToList();
+            }
+            else
+            {
+                var wallNamed = allSegs.Where(s => s.Len >= minLenMm && IsCadWallLayer(s.Layer)).ToList();
+                pool = wallNamed.Count >= 2
+                    ? wallNamed
+                    : allSegs.Where(s => s.Len >= minLenMm && !IsCadNoiseLayer(s.Layer) && !IsCadColLayer(s.Layer)).ToList();
+            }
+            if (pool.Count < 2) return result;
+            if (pool.Count > 3500)
+                pool = pool.OrderByDescending(s => s.Len).Take(3500).ToList();
+
+            // Bucket by quantized orientation (2-degree buckets across [0..180))
+            var buckets = new Dictionary<int, List<int>>();
+            for (int i = 0; i < pool.Count; i++)
+            {
+                int b = ((int)Math.Floor(pool[i].AngDeg / 2.0)) % 90;
+                List<int> list;
+                if (!buckets.TryGetValue(b, out list)) { list = new List<int>(); buckets[b] = list; }
+                list.Add(i);
+            }
+
+            var rawWalls = new List<CadWallCand>();
+            for (int i = 0; i < pool.Count; i++)
+            {
+                CadLineSeg a = pool[i];
+                int b = ((int)Math.Floor(a.AngDeg / 2.0)) % 90;
+                int[] checkBuckets = new int[] { (b + 89) % 90, b, (b + 1) % 90 };
+
+                // Track closest valid parallel partner on the +perp side and -perp side separately
+                int bestPosIdx = -1; double bestPosDist = 1e9;
+                int bestNegIdx = -1; double bestNegDist = 1e9;
+
+                for (int bi = 0; bi < checkBuckets.Length; bi++)
+                {
+                    List<int> idxs;
+                    if (!buckets.TryGetValue(checkBuckets[bi], out idxs)) continue;
+                    for (int k = 0; k < idxs.Count; k++)
+                    {
+                        int j = idxs[k];
+                        if (j <= i) continue;
+                        CadLineSeg segB = pool[j];
+                        if (!string.Equals(a.Layer, segB.Layer, StringComparison.OrdinalIgnoreCase)) continue;
+                        double dAng = Math.Abs(a.AngDeg - segB.AngDeg);
+                        if (dAng > 90.0) dAng = 180.0 - dAng;
+                        if (dAng > 2.5) continue;
+
+                        double signedPerp = (-a.Uy * segB.X0 + a.Ux * segB.Y0) - a.Perp;
+                        double dist = Math.Abs(signedPerp);
+                        if (dist < minThickMm || dist > maxThickMm) continue;
+
+                        double bt0 = a.Ux * segB.X0 + a.Uy * segB.Y0;
+                        double bt1 = a.Ux * segB.X1 + a.Uy * segB.Y1;
+                        double ov0 = Math.Max(a.T0, Math.Min(bt0, bt1));
+                        double ov1 = Math.Min(a.T1, Math.Max(bt0, bt1));
+                        if (ov1 - ov0 < minLenMm) continue;
+
+                        if (signedPerp > 0.0 && dist < bestPosDist) { bestPosDist = dist; bestPosIdx = j; }
+                        else if (signedPerp < 0.0 && dist < bestNegDist) { bestNegDist = dist; bestNegIdx = j; }
+                    }
+                }
+
+                int[] winners = new int[] { bestPosIdx, bestNegIdx };
+                for (int wi = 0; wi < winners.Length; wi++)
+                {
+                    int j = winners[wi];
+                    if (j < 0) continue;
+                    CadLineSeg segB = pool[j];
+                    double perpB = -a.Uy * segB.X0 + a.Ux * segB.Y0;
+                    double thick = Math.Abs(perpB - a.Perp);
+                    double bt0 = a.Ux * segB.X0 + a.Uy * segB.Y0;
+                    double bt1 = a.Ux * segB.X1 + a.Uy * segB.Y1;
+                    double ov0 = Math.Max(a.T0, Math.Min(bt0, bt1));
+                    double ov1 = Math.Min(a.T1, Math.Max(bt0, bt1));
+                    rawWalls.Add(new CadWallCand
+                    {
+                        Ux = a.Ux, Uy = a.Uy, AngDeg = a.AngDeg,
+                        MidPerp = 0.5 * (a.Perp + perpB),
+                        T0 = ov0, T1 = ov1, ThickMm = thick,
+                        Layer = a.Layer
+                    });
+                }
+            }
+
+            // Merge collinear overlapping/adjacent wall centerlines of matching thickness
+            var merged = new List<CadWallCand>();
+            var used = new bool[rawWalls.Count];
+            for (int i = 0; i < rawWalls.Count; i++)
+            {
+                if (used[i]) continue;
+                used[i] = true;
+                CadWallCand seed = rawWalls[i];
+                var group = new List<CadWallCand> { seed };
+
+                for (int j = i + 1; j < rawWalls.Count; j++)
+                {
+                    if (used[j]) continue;
+                    CadWallCand cand = rawWalls[j];
+                    double dAng = Math.Abs(seed.AngDeg - cand.AngDeg);
+                    if (dAng > 90.0) dAng = 180.0 - dAng;
+                    if (dAng > 2.5) continue;
+                    // Check signed perp difference using seed's basis
+                    double cx0 = cand.Ux * cand.T0 - cand.Uy * cand.MidPerp;
+                    double cy0 = cand.Uy * cand.T0 + cand.Ux * cand.MidPerp;
+                    double candPerpInSeed = -seed.Uy * cx0 + seed.Ux * cy0;
+                    if (Math.Abs(candPerpInSeed - seed.MidPerp) > 20.0) continue;
+                    if (Math.Abs(cand.ThickMm - seed.ThickMm) > 25.0) continue;
+
+                    double cx1 = cand.Ux * cand.T1 - cand.Uy * cand.MidPerp;
+                    double cy1 = cand.Uy * cand.T1 + cand.Ux * cand.MidPerp;
+                    double nt0 = seed.Ux * cx0 + seed.Uy * cy0;
+                    double nt1 = seed.Ux * cx1 + seed.Uy * cy1;
+                    group.Add(new CadWallCand
+                    {
+                        Ux = seed.Ux, Uy = seed.Uy, AngDeg = seed.AngDeg,
+                        MidPerp = candPerpInSeed,
+                        T0 = Math.Min(nt0, nt1), T1 = Math.Max(nt0, nt1),
+                        ThickMm = cand.ThickMm, Layer = seed.Layer
+                    });
+                    used[j] = true;
+                }
+
+                group.Sort((x, y) => x.T0.CompareTo(y.T0));
+                CadWallCand cur = group[0];
+                double thickSum = cur.ThickMm; int thickCnt = 1;
+                for (int g = 1; g < group.Count; g++)
+                {
+                    if (group[g].T0 <= cur.T1 + 30.0)
+                    {
+                        cur.T1 = Math.Max(cur.T1, group[g].T1);
+                        thickSum += group[g].ThickMm; thickCnt++;
+                    }
+                    else
+                    {
+                        cur.ThickMm = thickSum / thickCnt;
+                        merged.Add(cur);
+                        cur = group[g];
+                        thickSum = cur.ThickMm; thickCnt = 1;
+                    }
+                }
+                cur.ThickMm = thickSum / thickCnt;
+                merged.Add(cur);
+            }
+
+            foreach (CadWallCand w in merged.OrderByDescending(x => x.T1 - x.T0).Take(300))
+            {
+                double len = w.T1 - w.T0;
+                if (len < minLenMm) continue;
+                double x0 = w.Ux * w.T0 - w.Uy * w.MidPerp;
+                double y0 = w.Uy * w.T0 + w.Ux * w.MidPerp;
+                double x1 = w.Ux * w.T1 - w.Uy * w.MidPerp;
+                double y1 = w.Uy * w.T1 + w.Ux * w.MidPerp;
+                double stdThick = Math.Round(w.ThickMm / 5.0) * 5.0;
+                result.Add(new Dictionary<string, object>
+                {
+                    { "p0", new double[] { Math.Round(x0, 1), Math.Round(y0, 1) } },
+                    { "p1", new double[] { Math.Round(x1, 1), Math.Round(y1, 1) } },
+                    { "thickness_mm", stdThick },
+                    { "raw_thickness_mm", Math.Round(w.ThickMm, 1) },
+                    { "length_mm", Math.Round(len, 1) },
+                    { "layer", w.Layer }
+                });
+            }
+            return result;
+        }
+
+        private static bool TryExtractRectColumn(double[][] pts4, string layer, double minColMm, double maxColMm,
+            out double cx, out double cy, out double wMm, out double dMm, out double rotDeg)
+        {
+            cx = 0; cy = 0; wMm = 0; dMm = 0; rotDeg = 0;
+            if (pts4 == null || pts4.Length != 4) return false;
+            double[] lens = new double[4];
+            double[][] dirs = new double[4][];
+            for (int i = 0; i < 4; i++)
+            {
+                double[] a = pts4[i], b = pts4[(i + 1) % 4];
+                double dx = b[0] - a[0], dy = b[1] - a[1];
+                double l = Hypot2D(dx, dy);
+                if (l < minColMm || l > maxColMm) return false;
+                lens[i] = l;
+                dirs[i] = new double[] { dx / l, dy / l };
+            }
+            if (Math.Abs(lens[0] - lens[2]) > 20.0 || Math.Abs(lens[1] - lens[3]) > 20.0) return false;
+            for (int i = 0; i < 4; i++)
+            {
+                double dot = dirs[i][0] * dirs[(i + 1) % 4][0] + dirs[i][1] * dirs[(i + 1) % 4][1];
+                if (Math.Abs(dot) > 0.08) return false; // Must be 90 deg +/- 4.5 deg
+            }
+            cx = 0.25 * (pts4[0][0] + pts4[1][0] + pts4[2][0] + pts4[3][0]);
+            cy = 0.25 * (pts4[0][1] + pts4[1][1] + pts4[2][1] + pts4[3][1]);
+
+            // Align primary width edge closer to X-axis
+            double ang0 = Math.Atan2(dirs[0][1], dirs[0][0]) * 180.0 / Math.PI;
+            while (ang0 < -45.0) ang0 += 180.0;
+            while (ang0 >= 135.0) ang0 -= 180.0;
+            if (ang0 <= 45.0)
+            {
+                wMm = Math.Round(0.5 * (lens[0] + lens[2]) / 5.0) * 5.0;
+                dMm = Math.Round(0.5 * (lens[1] + lens[3]) / 5.0) * 5.0;
+                rotDeg = Math.Abs(ang0) < 1.5 ? 0.0 : Math.Round(ang0, 1);
+            }
+            else
+            {
+                wMm = Math.Round(0.5 * (lens[1] + lens[3]) / 5.0) * 5.0;
+                dMm = Math.Round(0.5 * (lens[0] + lens[2]) / 5.0) * 5.0;
+                double r2 = ang0 - 90.0;
+                rotDeg = Math.Abs(r2) < 1.5 ? 0.0 : Math.Round(r2, 1);
+            }
+            return true;
+        }
+
+        private static List<object> DetectRectangularColumns(List<CadLineSeg> allSegs, List<Tuple<string, List<double[]>>> rawPolys,
+            bool hasExplicitFilter, double minColMm, double maxColMm)
+        {
+            var foundCenters = new List<double[]>();
+            var colsOut = new List<object>();
+
+            Action<double, double, double, double, double, string> tryAddCol = (cx, cy, wMm, dMm, rotDeg, layer) =>
+            {
+                if (foundCenters.Any(c => Hypot2D(c[0] - cx, c[1] - cy) < 80.0)) return;
+                foundCenters.Add(new double[] { cx, cy });
+                colsOut.Add(new Dictionary<string, object>
+                {
+                    { "x_mm", Math.Round(cx, 1) },
+                    { "y_mm", Math.Round(cy, 1) },
+                    { "width_mm", wMm },
+                    { "depth_mm", dMm },
+                    { "rotate_deg", rotDeg },
+                    { "layer", layer }
+                });
+            };
+
+            bool anyColNamed = allSegs.Any(s => IsCadColLayer(s.Layer))
+                || (rawPolys != null && rawPolys.Any(p => IsCadColLayer(p.Item1)));
+
+            // Pass A: Direct closed 4-edge PolyLine rectangles
+            if (rawPolys != null)
+            {
+                foreach (var pl in rawPolys)
+                {
+                    string lyr = pl.Item1;
+                    if (!hasExplicitFilter && anyColNamed && !IsCadColLayer(lyr)) continue;
+                    if (!hasExplicitFilter && !anyColNamed && IsCadNoiseLayer(lyr)) continue;
+                    List<double[]> pts = pl.Item2;
+                    if (pts == null) continue;
+                    double[][] quad = null;
+                    if (pts.Count == 5 && Hypot2D(pts[0][0] - pts[4][0], pts[0][1] - pts[4][1]) < 20.0)
+                        quad = new double[][] { pts[0], pts[1], pts[2], pts[3] };
+                    else if (pts.Count == 4)
+                        quad = new double[][] { pts[0], pts[1], pts[2], pts[3] };
+                    if (quad == null) continue;
+
+                    double cx, cy, wMm, dMm, rot;
+                    if (TryExtractRectColumn(quad, lyr, minColMm, maxColMm, out cx, out cy, out wMm, out dMm, out rot))
+                        tryAddCol(cx, cy, wMm, dMm, rot, lyr);
+                }
+            }
+
+            // Pass B: 4-cycles in vertex-snapped adjacency graph of short line segments per layer
+            var candSegs = allSegs.Where(s =>
+                s.Len >= minColMm && s.Len <= maxColMm &&
+                (hasExplicitFilter || (anyColNamed ? IsCadColLayer(s.Layer) : !IsCadNoiseLayer(s.Layer))))
+                .Take(2500).ToList();
+
+            foreach (var grp in candSegs.GroupBy(s => s.Layer, StringComparer.OrdinalIgnoreCase))
+            {
+                var nodeMap = new Dictionary<string, int>();
+                var nodePts = new List<double[]>();
+                var adj = new List<HashSet<int>>();
+
+                Func<double, double, int> getNode = (x, y) =>
+                {
+                    long gx = (long)Math.Round(x / 15.0);
+                    long gy = (long)Math.Round(y / 15.0);
+                    string k = gx + ":" + gy;
+                    int idx;
+                    if (!nodeMap.TryGetValue(k, out idx))
+                    {
+                        idx = nodePts.Count;
+                        nodeMap[k] = idx;
+                        nodePts.Add(new double[] { x, y });
+                        adj.Add(new HashSet<int>());
+                    }
+                    return idx;
+                };
+
+                foreach (CadLineSeg s in grp)
+                {
+                    int u = getNode(s.X0, s.Y0);
+                    int v = getNode(s.X1, s.Y1);
+                    if (u != v) { adj[u].Add(v); adj[v].Add(u); }
+                }
+
+                // Detect canonical 4-cycles a-b-c-d-a (a smallest node id, b < d)
+                int nNodes = nodePts.Count;
+                for (int a = 0; a < nNodes && colsOut.Count < 200; a++)
+                {
+                    if (adj[a].Count < 2) continue;
+                    var nbrsA = adj[a].Where(x => x > a).OrderBy(x => x).ToList();
+                    for (int ib = 0; ib < nbrsA.Count; ib++)
+                    {
+                        int b = nbrsA[ib];
+                        for (int id = ib + 1; id < nbrsA.Count; id++)
+                        {
+                            int d = nbrsA[id];
+                            foreach (int c in adj[b])
+                            {
+                                if (c <= a || c == d) continue;
+                                if (!adj[d].Contains(c)) continue;
+                                double[][] quad = new double[][] { nodePts[a], nodePts[b], nodePts[c], nodePts[d] };
+                                double cx, cy, wMm, dMm, rot;
+                                if (TryExtractRectColumn(quad, grp.Key, minColMm, maxColMm, out cx, out cy, out wMm, out dMm, out rot))
+                                    tryAddCol(cx, cy, wMm, dMm, rot, grp.Key);
+                            }
+                        }
+                    }
+                }
+            }
+
+            return colsOut.Take(200).ToList();
+        }
+
         // =====================================================================
-        // 1. READ LINKED / IMPORTED CAD (.dwg / .dxf) GEOMETRY & LAYERS
+        // 1. READ LINKED / IMPORTED CAD (.dwg / .dxf) GEOMETRY, LAYERS & v5.0 WALL/COL RECOGNITION
         // =====================================================================
         private Dictionary<string, object> HandleReadLinkedCad(Document doc, Dictionary<string, object> payload)
         {
@@ -35,6 +432,14 @@ namespace Revit2018Bridge
             double minLenMm = GetDouble(payload, "min_length_mm", 100.0);
             int maxSegs = Math.Max(10, GetInt(payload, "max_segments", 800));
             bool summaryOnly = GetBool(payload, "summary_only", false);
+            bool autoRecognize = payload.ContainsKey("auto_recognize") ? GetBool(payload, "auto_recognize", true) : true;
+            bool detectWalls = GetBool(payload, "detect_walls", autoRecognize);
+            bool detectColumns = GetBool(payload, "detect_columns", autoRecognize);
+            double minWallThickMm = GetDouble(payload, "min_wall_thickness_mm", 90.0);
+            double maxWallThickMm = GetDouble(payload, "max_wall_thickness_mm", 400.0);
+            double minWallLenMm = GetDouble(payload, "min_wall_length_mm", 300.0);
+            double minColMm = GetDouble(payload, "min_col_size_mm", 180.0);
+            double maxColMm = GetDouble(payload, "max_col_size_mm", 1500.0);
 
             var layerFilters = new List<string>();
             if (payload.ContainsKey("layer_filter") && payload["layer_filter"] is IEnumerable && !(payload["layer_filter"] is string))
@@ -103,9 +508,11 @@ namespace Revit2018Bridge
                     return new Dictionary<string, object> { { "ok", false }, { "error", "ImportInstance not found: " + cadIdInt } };
             }
 
-            // Traverse CAD geometry & accumulate layer statistics + segments
+            // Traverse CAD geometry & accumulate layer statistics + segments + v5.0 recognition pools
             var layerStats = new Dictionary<string, double[]>(StringComparer.OrdinalIgnoreCase); // [lines, arcs, totalLenM]
             var segs = new List<object>();
+            var rawLinePool = new List<CadLineSeg>();
+            var rawPolyPool = new List<Tuple<string, List<double[]>>>();
             var rawXCoords = new List<double>();
             var rawYCoords = new List<double>();
             double minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
@@ -171,23 +578,31 @@ namespace Revit2018Bridge
                                 else if (Math.Abs(y1 - y0) < 5.0) rawYCoords.Add(0.5 * (y0 + y1));
                             }
 
-                            if (layerPass && len >= minLenMm)
+                            if (layerPass)
                             {
-                                totalMatched++;
-                                if (!summaryOnly)
+                                if (len >= 100.0)
                                 {
-                                    if (segs.Count < maxSegs)
+                                    CadLineSeg cseg = MakeCadSeg(x0, y0, x1, y1, layer);
+                                    if (cseg != null) rawLinePool.Add(cseg);
+                                }
+                                if (len >= minLenMm)
+                                {
+                                    totalMatched++;
+                                    if (!summaryOnly)
                                     {
-                                        segs.Add(new Dictionary<string, object>
+                                        if (segs.Count < maxSegs)
                                         {
-                                            { "type", "line" },
-                                            { "layer", layer },
-                                            { "p0", new double[] { Math.Round(x0, 1), Math.Round(y0, 1) } },
-                                            { "p1", new double[] { Math.Round(x1, 1), Math.Round(y1, 1) } },
-                                            { "len_mm", Math.Round(len, 1) }
-                                        });
+                                            segs.Add(new Dictionary<string, object>
+                                            {
+                                                { "type", "line" },
+                                                { "layer", layer },
+                                                { "p0", new double[] { Math.Round(x0, 1), Math.Round(y0, 1) } },
+                                                { "p1", new double[] { Math.Round(x1, 1), Math.Round(y1, 1) } },
+                                                { "len_mm", Math.Round(len, 1) }
+                                            });
+                                        }
+                                        else truncated = true;
                                     }
-                                    else truncated = true;
                                 }
                             }
                             continue;
@@ -237,6 +652,13 @@ namespace Revit2018Bridge
                         if (pl != null)
                         {
                             IList<XYZ> coords = pl.GetCoordinates();
+                            if (layerPass && coords.Count >= 4 && coords.Count <= 6)
+                            {
+                                var pPts = new List<double[]>();
+                                for (int pi = 0; pi < coords.Count; pi++)
+                                    pPts.Add(new double[] { RevitHelpers.ToMM(coords[pi].X), RevitHelpers.ToMM(coords[pi].Y) });
+                                rawPolyPool.Add(Tuple.Create(layer, pPts));
+                            }
                             for (int i = 0; i + 1 < coords.Count; i++)
                             {
                                 double x0 = RevitHelpers.ToMM(coords[i].X), y0 = RevitHelpers.ToMM(coords[i].Y);
@@ -246,23 +668,31 @@ namespace Revit2018Bridge
                                 stat[2] += len / 1000.0;
                                 minX = Math.Min(minX, Math.Min(x0, x1)); maxX = Math.Max(maxX, Math.Max(x0, x1));
                                 minY = Math.Min(minY, Math.Min(y0, y1)); maxY = Math.Max(maxY, Math.Max(y0, y1));
-                                if (layerPass && len >= minLenMm)
+                                if (layerPass)
                                 {
-                                    totalMatched++;
-                                    if (!summaryOnly)
+                                    if (len >= 100.0)
                                     {
-                                        if (segs.Count < maxSegs)
+                                        CadLineSeg cseg = MakeCadSeg(x0, y0, x1, y1, layer);
+                                        if (cseg != null) rawLinePool.Add(cseg);
+                                    }
+                                    if (len >= minLenMm)
+                                    {
+                                        totalMatched++;
+                                        if (!summaryOnly)
                                         {
-                                            segs.Add(new Dictionary<string, object>
+                                            if (segs.Count < maxSegs)
                                             {
-                                                { "type", "line" },
-                                                { "layer", layer },
-                                                { "p0", new double[] { Math.Round(x0, 1), Math.Round(y0, 1) } },
-                                                { "p1", new double[] { Math.Round(x1, 1), Math.Round(y1, 1) } },
-                                                { "len_mm", Math.Round(len, 1) }
-                                            });
+                                                segs.Add(new Dictionary<string, object>
+                                                {
+                                                    { "type", "line" },
+                                                    { "layer", layer },
+                                                    { "p0", new double[] { Math.Round(x0, 1), Math.Round(y0, 1) } },
+                                                    { "p1", new double[] { Math.Round(x1, 1), Math.Round(y1, 1) } },
+                                                    { "len_mm", Math.Round(len, 1) }
+                                                });
+                                            }
+                                            else truncated = true;
                                         }
-                                        else truncated = true;
                                     }
                                 }
                             }
@@ -282,6 +712,14 @@ namespace Revit2018Bridge
                 };
             }
 
+            bool hasExplicitLayerFilter = layerFilters.Count > 0;
+            var detectedWalls = detectWalls
+                ? DetectDoubleLineWalls(rawLinePool, hasExplicitLayerFilter, minWallThickMm, maxWallThickMm, minWallLenMm)
+                : new List<object>();
+            var detectedCols = detectColumns
+                ? DetectRectangularColumns(rawLinePool, rawPolyPool, hasExplicitLayerFilter, minColMm, maxColMm)
+                : new List<object>();
+
             return new Dictionary<string, object>
             {
                 { "ok", true },
@@ -293,6 +731,10 @@ namespace Revit2018Bridge
                 { "layers_summary", layersOut },
                 { "suggested_x_grids_mm", ClusterCoords1D(rawXCoords, 15.0) },
                 { "suggested_y_grids_mm", ClusterCoords1D(rawYCoords, 15.0) },
+                { "detected_walls_count", detectedWalls.Count },
+                { "detected_walls", detectedWalls },
+                { "detected_columns_count", detectedCols.Count },
+                { "detected_columns", detectedCols },
                 { "matched_segments", totalMatched },
                 { "returned_segments", segs.Count },
                 { "truncated", truncated },
@@ -339,8 +781,11 @@ namespace Revit2018Bridge
             string defBaseLv = GetString(payload, "base_level", "1F");
             string defTopLv = GetString(payload, "top_level", "2F");
             string defShape = GetString(payload, "shape", "rect");
+            bool defStructural = GetBool(payload, "structural", false);
             string rectRfa = GetString(payload, "rect_rfa_path", null);
             string roundRfa = GetString(payload, "round_rfa_path", null);
+            string structRectRfa = GetString(payload, "struct_rect_rfa_path", null);
+            string structRoundRfa = GetString(payload, "struct_round_rfa_path", null);
 
             var createdIds = new List<ElementId>();
             var colsOut = new List<object>();
@@ -357,8 +802,10 @@ namespace Revit2018Bridge
                     double baseOffMm = GetDouble(it, "base_offset_mm", 0.0);
                     double topOffMm = GetDouble(it, "top_offset_mm", 0.0);
                     double rotDeg = GetDouble(it, "rotate_deg", 0.0);
-                    bool isStruct = GetBool(it, "structural", false);
+                    bool isStruct = GetBool(it, "structural", defStructural);
                     string shape = GetString(it, "shape", defShape);
+                    string typeMark = GetString(it, "type_mark", null);
+                    string instMark = GetString(it, "mark", null);
                     int symIdInt = GetInt(it, "symbol_id", -1);
                     string famName = GetString(it, "family_name", null);
                     double? wMm = GetNullableDouble(it, "width_mm");
@@ -373,7 +820,9 @@ namespace Revit2018Bridge
                     FamilySymbol sym = null;
                     if (symIdInt > 0) sym = doc.GetElement(new ElementId(symIdInt)) as FamilySymbol;
 
-                    var colCats = new ElementMulticategoryFilter(new BuiltInCategory[] { BuiltInCategory.OST_Columns, BuiltInCategory.OST_StructuralColumns });
+                    var colCats = new ElementMulticategoryFilter(isStruct
+                        ? new BuiltInCategory[] { BuiltInCategory.OST_StructuralColumns }
+                        : new BuiltInCategory[] { BuiltInCategory.OST_Columns, BuiltInCategory.OST_StructuralColumns });
                     if (sym == null)
                     {
                         var loadedCols = new FilteredElementCollector(doc).WherePasses(colCats).OfClass(typeof(FamilySymbol)).Cast<FamilySymbol>().ToList();
@@ -384,10 +833,12 @@ namespace Revit2018Bridge
                             bool wantRound = string.Equals(shape, "round", StringComparison.OrdinalIgnoreCase) || diaMm.HasValue;
                             sym = loadedCols.FirstOrDefault(s => wantRound
                                 ? (s.FamilyName.Contains("圆") || s.FamilyName.IndexOf("Round", StringComparison.OrdinalIgnoreCase) >= 0)
-                                : (s.FamilyName.Contains("矩") || s.FamilyName.Contains("方") || s.FamilyName.IndexOf("Rect", StringComparison.OrdinalIgnoreCase) >= 0));
+                                : (s.FamilyName.Contains("矩") || s.FamilyName.Contains("正方") || s.FamilyName.Contains("方") || s.FamilyName.IndexOf("Rect", StringComparison.OrdinalIgnoreCase) >= 0));
                             if (sym == null)
                             {
-                                string tryRfa = wantRound ? roundRfa : rectRfa;
+                                string tryRfa = isStruct
+                                    ? (wantRound ? (structRoundRfa ?? roundRfa) : (structRectRfa ?? rectRfa))
+                                    : (wantRound ? roundRfa : rectRfa);
                                 if (!string.IsNullOrEmpty(tryRfa) && File.Exists(tryRfa))
                                 {
                                     Family fam = RevitHelpers.SafeLoadFamily(doc, tryRfa, null, false);
@@ -436,6 +887,11 @@ namespace Revit2018Bridge
                                         RevitHelpers.SetMM(sym, "h", dv);
                         }
                     }
+                    if (!string.IsNullOrEmpty(typeMark))
+                    {
+                        Parameter ptm = sym.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
+                        if (ptm != null && !ptm.IsReadOnly) try { ptm.Set(typeMark); } catch { }
+                    }
                     if (!sym.IsActive) sym.Activate();
 
                     StructuralType stType = (isStruct || (sym.Category != null && sym.Category.Id.IntegerValue == (int)BuiltInCategory.OST_StructuralColumns))
@@ -443,6 +899,12 @@ namespace Revit2018Bridge
                         : StructuralType.NonStructural;
                     XYZ pt = new XYZ(RevitHelpers.MM(xMm), RevitHelpers.MM(yMm), lvBase.Elevation);
                     FamilyInstance fi = doc.Create.NewFamilyInstance(pt, sym, lvBase, stType);
+
+                    if (!string.IsNullOrEmpty(instMark))
+                    {
+                        Parameter pm = fi.get_Parameter(BuiltInParameter.ALL_MODEL_MARK);
+                        if (pm != null && !pm.IsReadOnly) try { pm.Set(instMark); } catch { }
+                    }
 
                     if (lvTop != null)
                     {
@@ -889,14 +1351,43 @@ namespace Revit2018Bridge
             }
             else if (catKey == "columns" || catKey == "column" || catKey == "柱")
             {
-                bic = BuiltInCategory.OST_Columns;
-                defaultName = "柱明细表";
+                bool hasStructCols = new FilteredElementCollector(doc).OfCategory(BuiltInCategory.OST_StructuralColumns).WhereElementIsNotElementType().GetElementCount() > 0;
+                bic = hasStructCols ? BuiltInCategory.OST_StructuralColumns : BuiltInCategory.OST_Columns;
+                defaultName = hasStructCols ? "结构柱明细表" : "柱明细表";
                 defaultItemize = false;
                 wantParams = new BuiltInParameter[]
                 {
+                    BuiltInParameter.ALL_MODEL_TYPE_MARK,
                     BuiltInParameter.ELEM_FAMILY_AND_TYPE_PARAM,
                     BuiltInParameter.FAMILY_BASE_LEVEL_PARAM,
-                    BuiltInParameter.FAMILY_TOP_LEVEL_PARAM
+                    BuiltInParameter.FAMILY_TOP_LEVEL_PARAM,
+                    BuiltInParameter.HOST_VOLUME_COMPUTED
+                };
+            }
+            else if (catKey == "beams" || catKey == "beam" || catKey == "梁" || catKey == "structural_framing")
+            {
+                bic = BuiltInCategory.OST_StructuralFraming;
+                defaultName = "结构框架梁明细表";
+                defaultItemize = false;
+                wantParams = new BuiltInParameter[]
+                {
+                    BuiltInParameter.ALL_MODEL_TYPE_MARK,
+                    BuiltInParameter.ELEM_FAMILY_AND_TYPE_PARAM,
+                    BuiltInParameter.INSTANCE_REFERENCE_LEVEL_PARAM,
+                    BuiltInParameter.HOST_VOLUME_COMPUTED
+                };
+            }
+            else if (catKey == "foundations" || catKey == "foundation" || catKey == "基础")
+            {
+                bic = BuiltInCategory.OST_StructuralFoundation;
+                defaultName = "独立基础明细表";
+                defaultItemize = false;
+                wantParams = new BuiltInParameter[]
+                {
+                    BuiltInParameter.ALL_MODEL_TYPE_MARK,
+                    BuiltInParameter.ELEM_FAMILY_AND_TYPE_PARAM,
+                    BuiltInParameter.FAMILY_LEVEL_PARAM,
+                    BuiltInParameter.HOST_VOLUME_COMPUTED
                 };
             }
             else
@@ -948,6 +1439,12 @@ namespace Revit2018Bridge
                             ScheduleField fld = def.AddField(sf);
                             addedParamIds.Add(pid);
                             addedFieldNames.Add(fld.GetName());
+                            if (bip == BuiltInParameter.HOST_VOLUME_COMPUTED ||
+                                bip == BuiltInParameter.HOST_AREA_COMPUTED ||
+                                bip == BuiltInParameter.ROOM_AREA)
+                            {
+                                try { fld.DisplayType = ScheduleFieldDisplayType.Totals; } catch { }
+                            }
                             if (firstSortField == null) firstSortField = fld;
                         }
                         catch { }
@@ -1087,19 +1584,37 @@ namespace Revit2018Bridge
                 try { sheet.Name = sheetName; } catch { }
                 doc.Regenerate();
 
-                // Detect usable sheet drawable area in feet (default A1 = 841x594mm)
-                double minX = RevitHelpers.MM(45.0), maxX = RevitHelpers.MM(790.0);
-                double minY = RevitHelpers.MM(45.0), maxY = RevitHelpers.MM(560.0);
+                // Detect usable sheet drawable area in feet (reserving Chinese A0-A3 right-hand titleblock stamp!)
+                double minX = RevitHelpers.MM(35.0), maxX = RevitHelpers.MM(630.0);
+                double minY = RevitHelpers.MM(30.0), maxY = RevitHelpers.MM(565.0);
                 Element tbInst = new FilteredElementCollector(doc, sheet.Id).OfCategory(BuiltInCategory.OST_TitleBlocks).WhereElementIsNotElementType().FirstOrDefault();
                 if (tbInst != null)
                 {
                     BoundingBoxXYZ tbb = tbInst.get_BoundingBox(sheet);
                     if (tbb != null && (tbb.Max.X - tbb.Min.X) > 0.5)
                     {
-                        minX = tbb.Min.X + RevitHelpers.MM(40.0);
-                        maxX = tbb.Max.X - RevitHelpers.MM(25.0);
-                        minY = tbb.Min.Y + RevitHelpers.MM(55.0);
-                        maxY = tbb.Max.Y - RevitHelpers.MM(25.0);
+                        double tbW = tbb.Max.X - tbb.Min.X;
+                        double stampReserve = Math.Min(0.25 * tbW, RevitHelpers.MM(200.0));
+                        minX = tbb.Min.X + RevitHelpers.MM(32.0);
+                        maxX = tbb.Max.X - stampReserve;
+                        minY = tbb.Min.Y + RevitHelpers.MM(25.0);
+                        maxY = tbb.Max.Y - RevitHelpers.MM(22.0);
+                    }
+                }
+
+                // Auto-compute model XY bounds so uncropped FloorPlans don't include far elevation markers that shift viewport centers off-sheet
+                bool autoCropPlans = GetBool(payload, "auto_crop_plans", true);
+                double mMinX = 1e9, mMinY = 1e9, mMaxX = -1e9, mMaxY = -1e9;
+                if (autoCropPlans)
+                {
+                    foreach (Element me in new FilteredElementCollector(doc)
+                        .WherePasses(new ElementMulticategoryFilter(new BuiltInCategory[] { BuiltInCategory.OST_Walls, BuiltInCategory.OST_Floors, BuiltInCategory.OST_StructuralColumns, BuiltInCategory.OST_Columns }))
+                        .WhereElementIsNotElementType())
+                    {
+                        BoundingBoxXYZ mbb = me.get_BoundingBox(null);
+                        if (mbb == null) continue;
+                        if (mbb.Min.X < mMinX) mMinX = mbb.Min.X; if (mbb.Max.X > mMaxX) mMaxX = mbb.Max.X;
+                        if (mbb.Min.Y < mMinY) mMinY = mbb.Min.Y; if (mbb.Max.Y > mMaxY) mMaxY = mbb.Max.Y;
                     }
                 }
 
@@ -1115,6 +1630,21 @@ namespace Revit2018Bridge
                     if (v == null) { skipped.Add("View not found: " + (vn ?? vid.ToString())); continue; }
                     if (!Viewport.CanAddViewToSheet(doc, sheet.Id, v.Id)) { skipped.Add("Cannot add view (already on another sheet?): " + v.Name); continue; }
                     if (vScale > 0 && v.ViewType != ViewType.Schedule) try { v.Scale = vScale; } catch { }
+                    ViewPlan vpPlan = v as ViewPlan;
+                    if (autoCropPlans && vpPlan != null && !vpPlan.CropBoxActive && mMinX < mMaxX)
+                    {
+                        try
+                        {
+                            double pad = RevitHelpers.MM(6500.0);
+                            BoundingBoxXYZ cb = new BoundingBoxXYZ();
+                            cb.Min = new XYZ(mMinX - pad, mMinY - pad, RevitHelpers.MM(-1000.0));
+                            cb.Max = new XYZ(mMaxX + pad, mMaxY + pad, RevitHelpers.MM(1000.0));
+                            vpPlan.CropBoxActive = true;
+                            vpPlan.CropBoxVisible = false;
+                            vpPlan.CropBox = cb;
+                        }
+                        catch { }
+                    }
                     resolvedViews.Add(v);
                 }
 
@@ -1128,8 +1658,10 @@ namespace Revit2018Bridge
                     else skipped.Add("Schedule not found: " + sn);
                 }
 
-                // Grid layout for viewports (reserve right strip for schedules if schedules are included)
-                double viewMaxX = resolvedScheds.Count > 0 ? (minX + 0.72 * (maxX - minX)) : maxX;
+                // Grid layout for viewports (reserve dedicated strip left of titleblock stamp for schedules!)
+                double usableW = Math.Max(RevitHelpers.MM(200.0), maxX - minX);
+                double schedStripW = resolvedScheds.Count > 0 ? Math.Min(0.28 * usableW, RevitHelpers.MM(165.0)) : 0.0;
+                double viewMaxX = maxX - schedStripW;
                 int nV = resolvedViews.Count;
                 if (nV > 0)
                 {

@@ -443,6 +443,59 @@ namespace Revit2018Bridge
                     }
                 }
 
+                // Auto-stretch ALL Grids vertically across full building Z range so upper tower stories (6F..RF) show full grids!
+                var allDocLevels = new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>().ToList();
+                if (allDocLevels.Count > 0)
+                {
+                    double minElevFt = allDocLevels.Min(l => l.Elevation) - RevitHelpers.MM(3000.0);
+                    double maxElevFt = allDocLevels.Max(l => l.Elevation) + RevitHelpers.MM(5000.0);
+                    if (maxElevFt > minElevFt + RevitHelpers.MM(500.0))
+                    {
+                        foreach (Grid g in new FilteredElementCollector(doc).OfClass(typeof(Grid)).Cast<Grid>())
+                        {
+                            try { g.SetVerticalExtents(minElevFt, maxElevFt); } catch { }
+                        }
+                    }
+                }
+
+                // Auto-stretch Level datum curves in existing Elevations/Sections outside large grid spans
+                if (reqXGrids.Count > 0 || reqYGrids.Count > 0)
+                {
+                    var elevViews = new FilteredElementCollector(doc).OfClass(typeof(View)).Cast<View>()
+                        .Where(v => !v.IsTemplate && (v.ViewType == ViewType.Elevation || v.ViewType == ViewType.Section)).ToList();
+                    foreach (View ev in elevViews)
+                    {
+                        bool isXSpan = Math.Abs(ev.RightDirection.X) > Math.Abs(ev.RightDirection.Y);
+                        double c0 = RevitHelpers.MM((isXSpan ? minX : minY) - extMm - 1500.0);
+                        double c1 = RevitHelpers.MM((isXSpan ? maxX : maxY) + extMm + 1500.0);
+                        foreach (Level lv in allDocLevels)
+                        {
+                            try
+                            {
+                                var crvs = lv.GetCurvesInView(DatumExtentType.ViewSpecific, ev);
+                                if (crvs == null || crvs.Count == 0) continue;
+                                Line oldLn = crvs[0] as Line;
+                                if (oldLn == null) continue;
+                                XYZ ep0 = oldLn.GetEndPoint(0), ep1 = oldLn.GetEndPoint(1);
+                                XYZ dir = (ep1 - ep0).Normalize();
+                                XYZ np0, np1;
+                                if (Math.Abs(dir.X) > Math.Abs(dir.Y))
+                                {
+                                    np0 = dir.X > 0 ? new XYZ(c0, ep0.Y, lv.Elevation) : new XYZ(c1, ep0.Y, lv.Elevation);
+                                    np1 = dir.X > 0 ? new XYZ(c1, ep0.Y, lv.Elevation) : new XYZ(c0, ep0.Y, lv.Elevation);
+                                }
+                                else
+                                {
+                                    np0 = dir.Y > 0 ? new XYZ(ep0.X, c0, lv.Elevation) : new XYZ(ep0.X, c1, lv.Elevation);
+                                    np1 = dir.Y > 0 ? new XYZ(ep0.X, c1, lv.Elevation) : new XYZ(ep0.X, c0, lv.Elevation);
+                                }
+                                lv.SetCurveInView(DatumExtentType.ViewSpecific, ev, Line.CreateBound(np0, np1));
+                            }
+                            catch { }
+                        }
+                    }
+                }
+
                 TagBatch(doc, createdIds, batchId);
                 doc.Regenerate();
                 tx.Commit();
@@ -474,9 +527,9 @@ namespace Revit2018Bridge
             string defLocLine = GetString(payload, "location_line", "WallCenterline");
 
             var allWallTypes = new FilteredElementCollector(doc).OfClass(typeof(WallType)).Cast<WallType>()
-                .Where(wt => wt.Kind == WallKind.Basic).ToList();
-            WallType fallbackWt = allWallTypes.FirstOrDefault();
-            if (fallbackWt == null) return new Dictionary<string, object> { { "ok", false }, { "error", "No Basic WallType found." } };
+                .Where(wt => wt.Kind == WallKind.Basic || wt.Kind == WallKind.Curtain).ToList();
+            WallType fallbackWt = allWallTypes.FirstOrDefault(wt => wt.Kind == WallKind.Basic) ?? allWallTypes.FirstOrDefault();
+            if (fallbackWt == null) return new Dictionary<string, object> { { "ok", false }, { "error", "No Basic or Curtain WallType found." } };
 
             var createdIds = new List<ElementId>();
             var createdInfo = new List<object>();
@@ -1808,13 +1861,17 @@ namespace Revit2018Bridge
                 {
                     if (vp.Name.Contains("场地") || vp.Name.IndexOf("Site", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         vp.Name.Contains("屋顶") || vp.Name.IndexOf("Roof", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        string.Equals(vp.Name, "RF", StringComparison.OrdinalIgnoreCase) ||
                         vp.Name.StartsWith("标高 ") || vp.Name.StartsWith("Level ")) continue;
                     int visWalls = new FilteredElementCollector(doc, vp.Id).OfClass(typeof(Wall)).GetElementCount();
                     if (visWalls < 4) continue;
+                    int visOpenings = new FilteredElementCollector(doc, vp.Id)
+                        .WherePasses(new ElementMulticategoryFilter(new BuiltInCategory[] { BuiltInCategory.OST_Doors, BuiltInCategory.OST_Windows }))
+                        .WhereElementIsNotElementType().GetElementCount();
                     int visTags = new FilteredElementCollector(doc, vp.Id).OfClass(typeof(IndependentTag)).GetElementCount();
                     int visDims = new FilteredElementCollector(doc, vp.Id).OfClass(typeof(Dimension)).GetElementCount();
-                    if (visTags == 0)
-                        unannotatedPlans.Add(string.Format("FloorPlan '{0}' has 0 door/window tags — call revit_auto_annotate_plan(view_name='{0}')", vp.Name));
+                    if (visOpenings > 0 && visTags == 0)
+                        unannotatedPlans.Add(string.Format("FloorPlan '{0}' has {1} doors/windows but 0 tags — call revit_auto_annotate_plan(view_name='{0}')", vp.Name, visOpenings));
                     if (gridCount >= 2 && visDims == 0)
                         unannotatedPlans.Add(string.Format("FloorPlan '{0}' has 0 grid dimensions — call revit_auto_annotate_plan(view_name='{0}')", vp.Name));
                 }

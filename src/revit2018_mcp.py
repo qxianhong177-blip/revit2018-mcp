@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Zero-dependency stdio MCP Server v4.0 wrapping Revit2018Bridge (http://127.0.0.1:48884)."""
+"""Zero-dependency stdio MCP Server v5.0 wrapping Revit2018Bridge (http://127.0.0.1:48884)."""
 import json
 import os
 import sys
@@ -42,29 +42,34 @@ def _load_bridge_token():
 
 BASE_URL = (os.environ.get("REVIT_BRIDGE_URL") or "http://127.0.0.1:48884").rstrip("/")
 LIBRARY_ROOT = _detect_library_root()
-SERVER_INFO = {"name": "revit2018-bridge", "version": "4.0.0"}
+SERVER_INFO = {"name": "revit2018-bridge", "version": "5.0.0"}
 
 MCP_INSTRUCTIONS = (
-    "Revit 2018 Bridge v4.0 Mandatory Engineering Rules (40 Native Tools):\n"
-    "1. NEVER fake trees, columns, railings, entrance steps, doors, windows, or stairs with DirectShape or OST_GenericModel gray blocks/octagons. "
-    "ALWAYS use native tools: revit_place_trees (real OST_Planting 3D trees), revit_create_columns (real OST_Columns), revit_create_railing, "
-    "revit_create_steps (solid grounded steps), revit_resolve_arch_family, revit_search_library, or user-provided .rfa files via revit_load_family.\n"
-    "2. CAD (.dwg/.dxf) AUTO-CONVERSION: If the user provides or links a CAD drawing, ALWAYS call revit_read_linked_cad(summary_only=true) first "
-    "to inspect exact layer names and suggested_x_grids_mm/suggested_y_grids_mm, then query specific layers (e.g. layer_filter=['AXIS','WALL','COL']) "
-    "to model from exact 0.1mm coordinates instead of guessing.\n"
-    "3. PREFER NATIVE JSON BUILDING BLOCKS over revit_exec: revit_create_levels_grids (pass cleanup_default_levels=true on new projects), "
-    "revit_create_walls, revit_create_columns, revit_create_floor (supports replace_floor_id and openings_mm), revit_create_roof, "
-    "revit_place_openings (auto_orient_exterior=true auto-flips protruding bay windows like C5 outward!), revit_create_stair, revit_create_railing, "
-    "revit_create_steps, revit_place_trees, revit_align_element, revit_create_section, revit_create_rooms, revit_create_schedule, revit_create_sheet.\n"
+    "Revit 2018 Bridge v5.0 Mandatory Engineering Rules (48 Native Tools — Architecture + Civil Frame + 16G101 3D Rebar + Smart CAD):\n"
+    "1. NEVER fake trees, columns, beams, foundations, rebar, railings, entrance steps, doors, windows, or stairs with DirectShape or OST_GenericModel gray blocks. "
+    "ALWAYS use native tools: revit_create_columns, revit_create_beams, revit_create_foundations, revit_create_rebar (real 3D OST_Rebar!), revit_place_trees, "
+    "revit_create_railing, revit_create_steps, revit_resolve_arch_family, revit_search_library, or user-provided .rfa files via revit_load_family.\n"
+    "2. SMART CAD (.dwg/.dxf) AUTO-CONVERSION (v5.0): If the user provides or links a CAD drawing, ALWAYS call revit_read_linked_cad(summary_only=true, auto_recognize=true) first! "
+    "The C# kernel automatically extracts suggested_x_grids_mm/suggested_y_grids_mm, merges parallel double wall lines into ready-to-build detected_walls (centerline p0/p1 + measured thickness_mm), "
+    "and detects closed rectangular column boxes into detected_columns (x_mm, y_mm, width_mm, depth_mm) — pass them straight to revit_create_walls and revit_create_columns!\n"
+    "3. CIVIL MULTI-STORY FRAME & 16G101 PINGFA 3D REBAR WORKFLOW (v4.5–v5.0): "
+    "   (a) Create all levels & grids once with revit_create_levels_grids(cleanup_default_levels=true); "
+    "   (b) Model 1F + standard floor 2F using revit_create_columns(structural=true), revit_create_foundations(auto_under_columns=true), "
+    "       revit_create_beams, revit_create_floor(structural=true, openings_mm=[...]), revit_create_walls, and revit_place_openings; "
+    "   (c) Replicate the finished standard floor to upper stories in one call via revit_copy_level_elements(source_level='2F', target_levels=['3F','4F','5F','6F']); "
+    "   (d) Reinforce concrete beams, columns, foundations, or slabs with real 3D OST_Rebar via revit_create_rebar — accepts Chinese 16G101/22G101 Pingfa strings directly "
+    "       (e.g. pingfa='KL1 250x600 C8@100/200(2) 2C20; 4C22 G4C12' or pingfa='KZ1 500x500 12C20 C10@100/200') and auto-enables 3D solid visibility! "
+    "       (Note: columns MUST be structural=true OST_StructuralColumns to host rebar.); "
+    "   (e) Call revit_spatial_summary() anytime to check compact per-floor topology & counts without flooding context!\n"
     "4. ALIGNING CUSTOM LOADABLE .RFA FAMILIES (porches 门廊, canopies 雨棚, custom stairs): Custom .rfa origins are often off-center! "
     "Call revit_inspect_rfa first to check alignment_hint/overall_solid_bbox_mm, then align with revit_place_furniture(snap={...}) or revit_align_element(snap={...}) for 0.0mm wall & ground flushness.\n"
     "5. FLOOR SLABS & BAY WINDOWS: Cut stairwell openings via revit_create_floor(openings_mm=[...]) or revit_cut_floor_opening. "
-    "Always pass type_mark ('M1'/'C1'/'C5') on doors/windows and keep auto_orient_exterior=true.\n"
+    "Always pass type_mark ('M1'/'C1'/'C5'/'KZ1'/'KL1') and keep auto_orient_exterior=true on windows.\n"
     "6. MANDATORY FINISH GATE — before declaring done, ALWAYS run in order:\n"
     "   (a) revit_fix_elevations()\n"
-    "   (b) revit_auto_annotate_plan(view_name=...) on every main FloorPlan (e.g. 1F, 2F)\n"
-    "   (c) Optional deliverables if requested: revit_create_section, revit_create_rooms, revit_create_schedule (doors/windows/rooms), revit_create_sheet\n"
-    "   (d) revit_audit_model() (13 checks) — fix EVERY reported issue until passed=true\n"
+    "   (b) revit_auto_annotate_plan(view_name=...) on main FloorPlans\n"
+    "   (c) Optional deliverables: revit_create_section, revit_create_rooms, revit_create_schedule, revit_create_sheet, revit_export_bom_csv (includes exact modeled 3D rebar kg by diameter!)\n"
+    "   (d) revit_clash_check() + revit_audit_model() — fix EVERY reported issue until passed=true\n"
     "   (e) revit_export_view(...) for {三维} + FloorPlans + Elevations/Sections and visually inspect the exported PNGs."
 )
 
@@ -165,23 +170,48 @@ ARCH_ROLE_PRESETS = {
     "sliding_glass_door": (["双扇推拉门6 - 带亮窗", "双扇推拉门", "推拉门"], "建筑\\门"),
     "wood_panel_door":    (["单嵌板木门 1", "单嵌板木门", "木门"], "建筑\\门"),
     "double_wood_door":   (["双面嵌板木门 2", "双面嵌板木门", "双扇木门"], "建筑\\门"),
-    "arch_column_rect":   (["矩形柱", "柱 - 矩形", "建筑柱", "装饰柱"], "建筑\\柱"),
-    "arch_column_round":  (["圆柱", "圆形柱", "多立克", "罗马柱"], "建筑\\柱"),
-    "tree":               (["乔木", "落叶", "常绿", "RPC 树", "树"], "建筑\\植物"),
-    "shrub":              (["灌木", "绿篱", "花草"], "建筑\\植物"),
+    "arch_column_rect":    (["矩形柱", "柱 - 矩形", "建筑柱", "装饰柱"], "建筑\\列"),
+    "arch_column_round":   (["圆柱", "圆形柱", "多立克", "罗马柱"], "建筑\\列"),
+    "struct_column_rect":  (["混凝土 - 矩形 - 柱", "混凝土 - 正方形 - 柱", "M_Concrete-Rectangular-Column", "Concrete-Rectangular-Column"], "结构\\柱\\混凝土"),
+    "struct_column_round": (["混凝土 - 圆形 - 柱", "M_Concrete-Round-Column", "Concrete-Round-Column"], "结构\\柱\\混凝土"),
+    "struct_beam_rect":    (["混凝土 - 矩形梁", "砼梁", "M_Concrete-Rectangular Beam", "Concrete-Rectangular Beam"], "结构\\框架\\混凝土"),
+    "struct_beam_steel":   (["H 焊接型钢", "热轧H型钢", "M_W-Wide Flange", "W-Wide Flange"], "结构\\框架\\钢"),
+    "struct_footing_rect": (["基脚 - 矩形", "M_Footing-Rectangular", "Footing-Rectangular"], "结构\\基础"),
+    "struct_footing_sloped": (["独立基础 - 坡形截面", "坡形"], "结构\\基础"),
+    "struct_footing_stepped": (["独立基础 - 三阶", "杯口基础 - 二阶", "杯口基础 - 单阶"], "结构\\基础"),
+    "struct_pile_cap":     (["桩帽 - 矩形", "桩基承台 - 4 根桩", "桩基承台"], "结构\\基础"),
+    "tree":                (["乔木", "落叶", "常绿", "RPC 树", "树"], "建筑\\植物"),
+    "shrub":               (["灌木", "绿篱", "花草"], "建筑\\植物"),
 }
 
 TOOLS = [
     # --- 1. Connectivity, Discovery & Safe Multi-File Inspection ---
     {
         "name": "revit_health",
-        "description": "Check Revit 2018 Bridge v3.0 connectivity, auth status, version, active document path, active view, and detected family library root.",
+        "description": "Check Revit 2018 Bridge v5.0 connectivity, auth status, version, active document path, active view, and detected family library root.",
         "inputSchema": {"type": "object", "properties": {}}
     },
     {
         "name": "revit_summary",
-        "description": "Instant read-only X-ray of the active Revit 2018 document: levels (mm), grids (mm), printable views, and element counts by category.",
+        "description": "Instant read-only X-ray of the active Revit 2018 document: levels (mm), grids (mm), printable views, and element counts by category (including beams, structural columns, foundations, rooms).",
         "inputSchema": {"type": "object", "properties": {}}
+    },
+    {
+        "name": "revit_spatial_summary",
+        "description": "v4.5 Anti-amnesia ultra-compact topological summary for multi-story buildings: reports sorted levels with story heights, per-floor counts (columns, beams, walls, slabs, slab areas, openings, stairs, rooms, foundations), X/Y grid coordinates & spans, and missing-member flags in a concise text digest (<1k tokens).",
+        "inputSchema": {"type": "object", "properties": {}}
+    },
+    {
+        "name": "revit_new_document",
+        "description": "Silently create, save, and activate a brand-new .rvt project file from an installed Revit 2018 .rte template (auto-detects DefaultCHSCHS.rte) — works even when Revit 2018 is on the Start Page with no active document!",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Target absolute Windows .rvt file path (defaults to Desktop\\RevitProject_<timestamp>.rvt)."},
+                "template_path": {"type": "string", "description": "Optional explicit .rte template path (auto-detects China DefaultCHSCHS.rte if omitted)."},
+                "overwrite": {"type": "boolean", "default": True}
+            }
+        }
     },
     {
         "name": "revit_open_document",
@@ -207,7 +237,7 @@ TOOLS = [
     },
     {
         "name": "revit_read_linked_cad",
-        "description": "Link a local .dwg/.dxf CAD drawing (optional dwg_path) and/or extract exact 0.1mm vector coordinates, layer statistics, bounds, and suggested X/Y grid lines from an already-linked CAD (ImportInstance) in Revit 2018 — enables precision CAD-to-BIM modeling without guessing from screenshots!",
+        "description": "v5.0 Smart CAD-to-BIM Recognizer: Link a local .dwg/.dxf drawing (optional dwg_path) and extract layers, suggested X/Y grid lines, AND natively merge parallel double wall lines into ready-to-build wall centerlines + measured thickness (detected_walls) and detect closed rectangular column boxes (detected_columns) — feed straight into revit_create_walls & revit_create_columns!",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -219,9 +249,17 @@ TOOLS = [
                     "items": {"type": "string"},
                     "description": "Optional CAD layer substring filters (e.g. ['WALL', 'AXIS', 'DOTE', '墙', '柱'])."
                 },
+                "auto_recognize": {"type": "boolean", "default": True, "description": "Enable v5.0 native C# parallel double-wall centerline merging (detected_walls) and rectangular column box recognition (detected_columns)."},
+                "detect_walls": {"type": "boolean", "default": True},
+                "detect_columns": {"type": "boolean", "default": True},
+                "min_wall_thickness_mm": {"type": "number", "default": 90},
+                "max_wall_thickness_mm": {"type": "number", "default": 400},
+                "min_wall_length_mm": {"type": "number", "default": 300},
+                "min_col_size_mm": {"type": "number", "default": 180},
+                "max_col_size_mm": {"type": "number", "default": 1500},
                 "min_length_mm": {"type": "number", "default": 100},
                 "max_segments": {"type": "integer", "default": 800},
-                "summary_only": {"type": "boolean", "default": False, "description": "Set true on first call to inspect all layer names, counts, and suggested grids cleanly before querying wall/axis layers."}
+                "summary_only": {"type": "boolean", "default": False, "description": "Set true to skip raw scatter segments while still returning layers_summary, suggested grids, detected_walls, and detected_columns (ultra-compact for DSH!)."}
             }
         }
     },
@@ -236,7 +274,12 @@ TOOLS = [
                     "type": "array",
                     "items": {
                         "type": "string",
-                        "enum": ["Walls", "Floors", "Doors", "Windows", "Stairs", "Railings", "Roofs", "GenericModels", "FloorOpenings", "Furniture", "PlumbingFixtures", "LightingFixtures"]
+                        "enum": [
+                            "Walls", "Floors", "Doors", "Windows", "Stairs", "Railings", "Roofs",
+                            "Columns", "StructuralColumns", "Beams", "StructuralFraming",
+                            "Foundations", "StructuralFoundations", "Rebar", "Rooms",
+                            "GenericModels", "FloorOpenings", "Furniture", "PlumbingFixtures", "LightingFixtures"
+                        ]
                     }
                 }
             }
@@ -273,7 +316,7 @@ TOOLS = [
     },
     {
         "name": "revit_create_walls",
-        "description": "Batch-create straight or curved Walls from pure JSON coordinates in mm (supports CoreCenterline / WallCenterline / FinishFaceExterior, base/top level constraints, and automatic batch_id rollback tagging).",
+        "description": "Batch-create straight or curved Basic Walls OR Glass Curtain Walls (e.g. wall_type='店面' / '幕墙' / '外部玻璃') from pure JSON coordinates in mm (supports CoreCenterline / WallCenterline / FinishFaceExterior, base/top level constraints, and automatic batch_id rollback tagging).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -395,21 +438,142 @@ TOOLS = [
     },
     {
         "name": "revit_create_columns",
-        "description": "Batch-create native Revit architectural or structural Columns (OST_Columns / OST_StructuralColumns) from pure JSON coordinates in mm. Auto-loads official China 矩形柱.rfa / 圆形柱.rfa and resizes into clean parametric types — NEVER fake columns with DirectShape!",
+        "description": "Batch-create native Revit architectural or structural Columns (OST_Columns / OST_StructuralColumns) from pure JSON coordinates in mm. When structural=true, auto-loads official China '混凝土 - 矩形 - 柱.rfa' / '混凝土 - 圆形 - 柱.rfa' and resizes into clean parametric types (e.g. KZ1 500x500) — NEVER fake columns with DirectShape!",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "columns": {
                     "type": "array",
-                    "description": "[{'x_mm': 0, 'y_mm': 0, 'base_level': '1F', 'top_level': '2F', 'base_offset_mm': 0, 'top_offset_mm': 0, 'shape': 'rect'|'round', 'width_mm': 400, 'depth_mm': 400, 'diameter_mm': optional, 'rotate_deg': 0, 'structural': false}]",
+                    "description": "[{'x_mm': 0, 'y_mm': 0, 'base_level': '1F', 'top_level': '2F', 'base_offset_mm': 0, 'top_offset_mm': 0, 'shape': 'rect'|'round', 'width_mm': 500, 'depth_mm': 500, 'diameter_mm': optional, 'rotate_deg': 0, 'structural': true, 'type_mark': 'KZ1', 'mark': 'KZ1-1'}]",
                     "items": {"type": "object"}
                 },
                 "base_level": {"type": "string", "default": "1F"},
                 "top_level": {"type": "string", "default": "2F"},
                 "shape": {"type": "string", "enum": ["rect", "round"], "default": "rect"},
+                "structural": {"type": "boolean", "default": False, "description": "Set true for RC frame structural columns (OST_StructuralColumns)."},
                 "batch_id": {"type": "string"}
             },
             "required": ["columns"]
+        }
+    },
+    {
+        "name": "revit_create_beams",
+        "description": "v4.5 Civil Frame Core: Batch-create native structural Beams (OST_StructuralFraming, concrete rectangular girders/secondary beams or steel H-beams) from pure JSON endpoints p0/p1 in mm. Auto-loads China '混凝土 - 矩形梁.rfa', duplicates b×h section types (e.g. KL1_250x600), and aligns beam top to level + z_offset_mm.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "beams": {
+                    "type": "array",
+                    "description": "[{'p0': [0, 0], 'p1': [6000, 0], 'level': '2F', 'width_mm': 250, 'height_mm': 600, 'z_offset_mm': 0, 'type_mark': 'KL1', 'mark': 'KL1-1', 'material': 'concrete'|'steel'}]",
+                    "items": {"type": "object"}
+                },
+                "level": {"type": "string", "default": "2F", "description": "Reference level for beam top (e.g. '2F' for beams supporting the 2F floor slab)."},
+                "width_mm": {"type": "number", "default": 250},
+                "height_mm": {"type": "number", "default": 500},
+                "z_offset_mm": {"type": "number", "default": 0, "description": "Vertical offset of beam top relative to reference level in mm."},
+                "material": {"type": "string", "enum": ["concrete", "steel"], "default": "concrete"},
+                "disallow_join": {"type": "boolean", "default": False},
+                "batch_id": {"type": "string"}
+            },
+            "required": ["beams"]
+        }
+    },
+    {
+        "name": "revit_create_foundations",
+        "description": "v4.5 Civil Frame Core: Batch-create native isolated structural Foundations / Pile Caps (OST_StructuralFoundation) — either automatically centered under every lowest-level column (auto_under_columns=true, zero coordinate repetition!) OR at explicit foundations=[{x_mm, y_mm, ...}]. Auto-loads China '基脚 - 矩形.rfa' / '独立基础' / '桩帽'.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "auto_under_columns": {"type": "boolean", "default": True, "description": "Automatically place isolated footings under all lowest-level columns that do not yet have a footing."},
+                "foundations": {
+                    "type": "array",
+                    "description": "Optional explicit list: [{'x_mm': 0, 'y_mm': 0, 'level': '1F', 'length_mm': 1800, 'width_mm': 1800, 'thickness_mm': 500, 'z_offset_mm': 0, 'type_mark': 'JC1'}]",
+                    "items": {"type": "object"}
+                },
+                "level": {"type": "string", "description": "Optional base level name (auto-detects lowest column base level if omitted)."},
+                "kind": {"type": "string", "enum": ["rect", "sloped", "stepped", "pile_cap"], "default": "rect"},
+                "length_mm": {"type": "number", "default": 1800},
+                "width_mm": {"type": "number", "default": 1800},
+                "thickness_mm": {"type": "number", "default": 500},
+                "z_offset_mm": {"type": "number", "default": 0, "description": "Top-of-footing Z offset from level in mm (auto-snaps to column base Z when auto_under_columns=true and omitted)."},
+                "type_mark": {"type": "string", "default": "JC1"},
+                "batch_id": {"type": "string"}
+            }
+        }
+    },
+    {
+        "name": "revit_copy_level_elements",
+        "description": "v4.5 Multi-Story Accelerator: Replicate a finished standard floor (e.g. source_level='2F' columns, beams, walls, slabs with stairwell openings, doors, windows, railings, stairs) onto multiple upper stories (target_levels=['3F','4F','5F','6F']) in one call, cleanly rebinding base/top level constraints with zero offset drift!",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source_level": {"type": "string", "description": "Finished standard floor level name to copy from (e.g. '2F')."},
+                "target_levels": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Target upper/lower level names to copy onto (e.g. ['3F', '4F', '5F', '6F'])."
+                },
+                "categories": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional subset of categories to copy (defaults to ['Columns','Beams','Walls','Floors','Doors','Windows','Railings','Stairs'])."
+                },
+                "adjust_top_constraints": {"type": "boolean", "default": True, "description": "Automatically rebind copied walls/columns/stairs top level to the level immediately above each target_level."},
+                "include_ceiling_beams": {"type": "boolean", "default": False, "description": "Set true if source_level's ceiling beams are referenced to the next level above (e.g. 3F) and should also be replicated upward."},
+                "batch_id": {"type": "string"}
+            },
+            "required": ["source_level", "target_levels"]
+        }
+    },
+    {
+        "name": "revit_create_rebar",
+        "description": "v5.0 Flagship — 16G101 / 22G101 Chinese Pingfa to True 3D Revit Rebar (OST_Rebar): Automatically generates true 3D longitudinal bars, waist bars (G/N), 3-zone seismic dense/normal closed stirrups with 135° hooks, and orthogonal footing/slab rebar mats inside concrete Beams, Structural Columns, Foundations, or Structural Floors! Accepts raw Chinese Pingfa strings directly (e.g. pingfa='KL1 250x600 C8@100/200(2) 2C20; 4C22 G4C12' or pingfa='KZ1 500x500 12C20 C10@100/200') AND/OR explicit JSON parameters. Auto-enables 3D solid & unobscured visibility in {三维} and returns exact steel weight in kg!",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host_id": {"type": "integer", "description": "Single concrete host ElementId (beam, structural column, foundation, or structural floor)."},
+                "host_ids": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": "Batch list of concrete host ElementIds to reinforce together."
+                },
+                "target_category": {
+                    "type": "string",
+                    "enum": ["beams", "columns", "foundations", "floors"],
+                    "description": "Alternative to host_ids: batch-reinforce all matching concrete hosts of this category (optionally filtered by level / type_mark)."
+                },
+                "level": {"type": "string", "description": "Optional level filter when using target_category (e.g. '1F', '2F')."},
+                "type_mark": {"type": "string", "description": "Optional Type Mark / Type Name substring filter when using target_category (e.g. 'KZ1', 'KL1')."},
+                "pingfa": {
+                    "type": "string",
+                    "description": "Chinese 16G101/22G101 Pingfa notation string, e.g. 'KZ1 500x500 12C20 C10@100/200', 'KL1 250x600 C8@100/200(2) 2C20; 4C22 G4C12', or 'DJJ01 B:C12@150/C12@150'. Explicit JSON parameters below override parsed values."
+                },
+                "cover_mm": {"type": "number", "description": "Concrete cover thickness in mm (GB50010 defaults: Beam 25, Column 30, Foundation 40, Slab 15)."},
+                "top_count": {"type": "integer", "description": "Beam upper longitudinal bar count."},
+                "top_dia_mm": {"type": "number", "description": "Beam upper longitudinal bar diameter in mm."},
+                "bottom_count": {"type": "integer", "description": "Beam lower longitudinal bar count."},
+                "bottom_dia_mm": {"type": "number", "description": "Beam lower longitudinal bar diameter in mm."},
+                "waist_count": {"type": "integer", "description": "Beam side waist bar total count (both faces combined, e.g. 4 for G4C12)."},
+                "waist_dia_mm": {"type": "number", "description": "Beam side waist bar diameter in mm."},
+                "total_count": {"type": "integer", "description": "Column total perimeter longitudinal bars (e.g. 8, 12, 16)."},
+                "main_dia_mm": {"type": "number", "description": "Column longitudinal bar diameter in mm."},
+                "stirrup_dia_mm": {"type": "number", "description": "Closed stirrup diameter in mm (default 8)."},
+                "stirrup_dense_spacing_mm": {"type": "number", "description": "Seismic dense-zone stirrup spacing in mm (default 100)."},
+                "stirrup_normal_spacing_mm": {"type": "number", "description": "Mid-span / mid-height normal stirrup spacing in mm (default 200)."},
+                "dense_zone_ratio": {"type": "number", "description": "Optional explicit end dense-zone length ratio (0..0.4); omit for automatic 16G101 seismic formula."},
+                "stirrup_hooks": {"type": "boolean", "default": True, "description": "Attach 135-degree 10d seismic stirrup hooks."},
+                "x_dia_mm": {"type": "number", "description": "Foundation/Slab bottom X-direction bar diameter in mm."},
+                "x_spacing_mm": {"type": "number", "description": "Foundation/Slab X-direction bar spacing in mm."},
+                "y_dia_mm": {"type": "number", "description": "Foundation/Slab bottom Y-direction bar diameter in mm."},
+                "y_spacing_mm": {"type": "number", "description": "Foundation/Slab Y-direction bar spacing in mm."},
+                "top_mesh": {"type": "boolean", "description": "Include top orthogonal X/Y mesh (default true for slabs, false for isolated footings)."},
+                "top_mesh_dia_mm": {"type": "number"},
+                "top_mesh_spacing_mm": {"type": "number"},
+                "anchorage_inset_mm": {"type": "number", "default": 40},
+                "show_solid_in_3d": {"type": "boolean", "default": True, "description": "Auto-set SetSolidInView & SetUnobscuredInView on 3D views so steel bars shine clearly inside concrete."},
+                "replace_existing": {"type": "boolean", "default": False, "description": "Delete existing OST_Rebar inside target hosts before generating new rebar."},
+                "batch_id": {"type": "string"}
+            }
         }
     },
     {
@@ -469,15 +633,30 @@ TOOLS = [
     },
     {
         "name": "revit_create_schedule",
-        "description": "Create a native national-standard Revit Schedule (门明细表 / 窗明细表 / 房间面积明细表 / 墙体工程量明细表 / 柱明细表) grouped by Type Mark with counts and grand totals, and return the tabulated rows as JSON.",
+        "description": "Create a native national-standard Revit Schedule (门明细表 / 窗明细表 / 房间面积明细表 / 墙体工程量明细表 / 柱明细表 / 结构框架梁明细表 / 独立基础明细表) grouped by Type Mark with counts and grand totals, and return the tabulated rows as JSON.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "category": {"type": "string", "enum": ["doors", "windows", "rooms", "walls", "columns"], "default": "doors"},
-                "name": {"type": "string", "description": "Optional custom schedule title (defaults to '门明细表', '窗明细表', '房间面积明细表', etc.)."},
+                "category": {"type": "string", "enum": ["doors", "windows", "rooms", "walls", "columns", "beams", "foundations"], "default": "doors"},
+                "name": {"type": "string", "description": "Optional custom schedule title (defaults to '门明细表', '窗明细表', '结构框架梁明细表', etc.)."},
                 "itemize_every_instance": {"type": "boolean", "description": "False (default for doors/windows) groups identical Type Marks with Count; True (default for rooms) lists every room."}
             },
             "required": ["category"]
+        }
+    },
+    {
+        "name": "revit_export_bom_csv",
+        "description": "v5.0 Civil Quantity Takeoff & Exact Steel BOM: Computes per-floor and grand-total cast-in-place Concrete Volume (m3), B-Rep Formwork Contact Area (m2), Masonry Wall Volume (m3), Empirical Rebar Estimate, AND Exact 3D Modeled OST_Rebar Weight (kg/t grouped by bar grade & diameter!), plus Door/Window counts — writing an Excel-ready UTF-8-BOM .csv file (zero Chinese garbling in Windows Excel!).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "out_path": {"type": "string", "description": "Optional output .csv file path (defaults to '<rvt_dir>\\<doc_title>_BIM工程量汇总表.csv')."},
+                "rebar_ratio_foundation": {"type": "number", "default": 70, "description": "Empirical rebar kg/m3 for foundations."},
+                "rebar_ratio_column": {"type": "number", "default": 115, "description": "Empirical rebar kg/m3 for RC columns."},
+                "rebar_ratio_beam": {"type": "number", "default": 105, "description": "Empirical rebar kg/m3 for RC beams."},
+                "rebar_ratio_slab": {"type": "number", "default": 75, "description": "Empirical rebar kg/m3 for RC floor slabs."},
+                "rebar_ratio_concrete_wall": {"type": "number", "default": 90, "description": "Empirical rebar kg/m3 for RC shear/retaining walls."}
+            }
         }
     },
     {
@@ -498,7 +677,8 @@ TOOLS = [
                     "items": {"type": "string"},
                     "description": "Optional list of schedule names to place along the right side of the sheet (e.g. ['门明细表', '窗明细表'])."
                 },
-                "default_scale": {"type": "integer", "default": 100}
+                "default_scale": {"type": "integer", "default": 100},
+                "auto_crop_plans": {"type": "boolean", "default": True, "description": "Auto-enable tidy CropBox on uncropped FloorPlans so distant elevation markers never push viewports off-sheet."}
             }
         }
     },
@@ -569,7 +749,7 @@ TOOLS = [
     },
     {
         "name": "revit_resolve_arch_family",
-        "description": "Resolve and natively load rich official Revit 2018 China architectural families by semantic role ('garage_shutter', 'casement_mul', 'combo_win_3x3', 'combo_win_3x2', 'combo_win_2x1', 'awning_high_win', 'bay_window', 'entrance_door', 'glass_double_door', 'sliding_glass_door', 'wood_panel_door', 'double_wood_door', 'arch_column_rect', 'arch_column_round', 'tree', 'shrub'), optionally duplicating a resized type and setting type_mark ('M1'/'C5').",
+        "description": "Resolve and natively load official Revit 2018 China architectural & structural families by semantic role ('garage_shutter', 'casement_mul', 'combo_win_3x3', 'combo_win_3x2', 'combo_win_2x1', 'awning_high_win', 'bay_window', 'entrance_door', 'glass_double_door', 'sliding_glass_door', 'wood_panel_door', 'double_wood_door', 'arch_column_rect', 'arch_column_round', 'struct_column_rect', 'struct_column_round', 'struct_beam_rect', 'struct_beam_steel', 'struct_footing_rect', 'struct_footing_sloped', 'struct_footing_stepped', 'struct_pile_cap', 'tree', 'shrub'), optionally duplicating a resized type and setting type_mark.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -752,7 +932,19 @@ TOOLS = [
         }
     },
 
-    # --- 6. Automated QA Audit, Annotation, View Switching, Export & Save ---
+    # --- 6. Automated QA Audit, 3D Clash Radar, Annotation, View Switching, Export & Save ---
+    {
+        "name": "revit_clash_check",
+        "description": "v4.5 Pure-Text 3D Spatial Clash & Support Radar (built for DeepSeek/DSH & LLMs): detects (1) beams crushing door/window openings, (2) floating/unsupported beam endpoints not resting on columns/walls/girders, (3) columns blocking doors/windows, (4) floating upper-story columns, (5) beams cutting stair headroom, and (6) duplicate overlapping structural members — returning actionable 1-line Chinese fix instructions in readable_report!",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tolerance_mm": {"type": "number", "default": 20, "description": "Minimum 3D intrusion depth in mm to flag a hard clash (ignores flush 0mm face touches)."},
+                "support_tolerance_mm": {"type": "number", "default": 220, "description": "Search radius in mm around beam endpoints to detect supporting columns, walls, or primary girders."},
+                "min_stair_headroom_mm": {"type": "number", "default": 2000}
+            }
+        }
+    },
     {
         "name": "revit_audit_model",
         "description": "Native v3.2 one-call architectural QA auditor (13 checks): catches stairwell-vs-upper-floor clashes (uncut stair openings!), inverted protruding bay windows (C5 sticking inward!), uncovered top-story walls (missing/partial roofs), DirectShape/GenericModel placeholder abuse, floating outdoor steps/slabs, missing door/window Type Marks, unannotated FloorPlans, floating furniture, unroofed indoor fixtures, columns piercing upper slabs, flat ramps, interior elevation cameras, and windows exceeding host wall height.",
@@ -918,6 +1110,8 @@ def resolve_arch_family(args):
 
 DIRECT_ROUTES = {
     "revit_summary": ("/summary", 65),
+    "revit_spatial_summary": ("/spatial_summary", 65),
+    "revit_new_document": ("/new_doc", 120),
     "revit_open_document": ("/open_doc", 120),
     "revit_inspect_rvt_readonly": ("/inspect_rvt_readonly", 120),
     "revit_read_linked_cad": ("/read_linked_cad", 120),
@@ -930,8 +1124,11 @@ DIRECT_ROUTES = {
     "revit_create_stair": ("/create_stair", 90),
     "revit_create_steps": ("/create_steps", 65),
     "revit_create_railing": ("/create_railing", 65),
+    "revit_copy_level_elements": ("/copy_level_elements", 120),
+    "revit_create_rebar": ("/create_rebar", 120),
     "revit_create_section": ("/create_section", 65),
     "revit_create_schedule": ("/create_schedule", 65),
+    "revit_export_bom_csv": ("/export_bom_csv", 90),
     "revit_list_batches": ("/list_batches", 65),
     "revit_rollback_batch": ("/rollback_batch", 65),
     "revit_checkpoint": ("/checkpoint", 90),
@@ -943,6 +1140,7 @@ DIRECT_ROUTES = {
     "revit_cut_floor_opening": ("/cut_floor_opening", 65),
     "revit_create_topography_and_pad": ("/create_topography_and_pad", 65),
     "revit_create_sloped_ramp": ("/create_sloped_ramp", 90),
+    "revit_clash_check": ("/clash_check", 90),
     "revit_audit_model": ("/audit_model", 65),
     "revit_fix_elevations": ("/fix_elevations", 65),
     "revit_auto_annotate_plan": ("/auto_annotate_plan", 65),
@@ -975,7 +1173,40 @@ def dispatch_tool(name, args):
             r2 = resolve_arch_family({"role": "arch_column_round", "load": False})
             if r2.get("ok") and r2.get("resolved"):
                 payload["round_rfa_path"] = r2["resolved"]["path"]
+        if not payload.get("struct_rect_rfa_path"):
+            rs1 = resolve_arch_family({"role": "struct_column_rect", "load": False})
+            if rs1.get("ok") and rs1.get("resolved"):
+                payload["struct_rect_rfa_path"] = rs1["resolved"]["path"]
+        if not payload.get("struct_round_rfa_path"):
+            rs2 = resolve_arch_family({"role": "struct_column_round", "load": False})
+            if rs2.get("ok") and rs2.get("resolved"):
+                payload["struct_round_rfa_path"] = rs2["resolved"]["path"]
         return call_bridge("/create_columns", payload, timeout=90)
+    if name == "revit_create_beams":
+        payload = dict(args)
+        if not payload.get("beam_rfa_path"):
+            rb = resolve_arch_family({"role": "struct_beam_rect", "load": False})
+            if rb.get("ok") and rb.get("resolved"):
+                payload["beam_rfa_path"] = rb["resolved"]["path"]
+        if not payload.get("steel_rfa_path"):
+            rs = resolve_arch_family({"role": "struct_beam_steel", "load": False})
+            if rs.get("ok") and rs.get("resolved"):
+                payload["steel_rfa_path"] = rs["resolved"]["path"]
+        return call_bridge("/create_beams", payload, timeout=90)
+    if name == "revit_create_foundations":
+        payload = dict(args)
+        if not payload.get("footing_rfa_path"):
+            kind = (payload.get("kind") or "rect").strip().lower()
+            role_map = {
+                "pile_cap": "struct_pile_cap",
+                "sloped": "struct_footing_sloped",
+                "stepped": "struct_footing_stepped",
+                "rect": "struct_footing_rect",
+            }
+            rf = resolve_arch_family({"role": role_map.get(kind, "struct_footing_rect"), "load": False})
+            if rf.get("ok") and rf.get("resolved"):
+                payload["footing_rfa_path"] = rf["resolved"]["path"]
+        return call_bridge("/create_foundations", payload, timeout=90)
     if name == "revit_create_rooms":
         payload = dict(args)
         if not payload.get("room_tag_rfa"):

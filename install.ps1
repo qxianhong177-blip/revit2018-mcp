@@ -125,10 +125,12 @@ $repoRoot  = $PSScriptRoot
 $csCore    = Join-Path $repoRoot "src\Revit2018Bridge.cs"
 $csModel   = Join-Path $repoRoot "src\Revit2018Bridge.Modeling.cs"
 $csPro     = Join-Path $repoRoot "src\Revit2018Bridge.Pro.cs"
+$csStruct  = Join-Path $repoRoot "src\Revit2018Bridge.Structure.cs"
+$csRebar   = Join-Path $repoRoot "src\Revit2018Bridge.Rebar.cs"
 $mcpPy     = Join-Path $repoRoot "src\revit2018_mcp.py"
 $cfgPy     = Join-Path $repoRoot "src\configure_clients.py"
 
-if (-not (Test-Path $csCore) -or -not (Test-Path $csModel) -or -not (Test-Path $csPro)) {
+if (-not (Test-Path $csCore) -or -not (Test-Path $csModel) -or -not (Test-Path $csPro) -or -not (Test-Path $csStruct) -or -not (Test-Path $csRebar)) {
     Write-Err "Cannot find src\Revit2018Bridge*.cs. Please run install.ps1 from the repository root."
     exit 1
 }
@@ -164,9 +166,9 @@ $tokenFile = Join-Path $InstallDir "bridge.token"
 $addinDir  = Join-Path $env:APPDATA "Autodesk\Revit\Addins\2018"
 $addinXml  = Join-Path $addinDir "Revit2018Bridge.addin"
 
-Write-Step "2/6 Compiling Revit2018Bridge v4.0 DLL (40 native tools: CAD, Modeling, QA, Rooms, Schedules, Sheets)..."
+Write-Step "2/6 Compiling Revit2018Bridge v5.0 DLL (48 native tools: 16G101 3D Rebar, Smart CAD Wall/Col Recognition, Civil Frame, Curtain Walls, Clash Radar, BOM CSV)..."
 if ($DryRun) {
-    Write-Warn "[DryRun] Would compile $csCore + $csModel + $csPro -> $outDll"
+    Write-Warn "[DryRun] Would compile $csCore + $csModel + $csPro + $csStruct + $csRebar -> $outDll"
 } else {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     & $csc /nologo /target:library /platform:x64 /optimize+ `
@@ -175,7 +177,7 @@ if ($DryRun) {
         "/r:$revitApiUi" `
         "/r:$sysWebExt" `
         /r:System.dll /r:System.Core.dll /r:Microsoft.CSharp.dll `
-        "$csCore" "$csModel" "$csPro"
+        "$csCore" "$csModel" "$csPro" "$csStruct" "$csRebar"
     if ($LASTEXITCODE -ne 0) {
         Write-Err "Compilation failed (exit code $LASTEXITCODE). If Revit 2018 is currently open, close Revit first so the DLL is not locked."
         exit $LASTEXITCODE

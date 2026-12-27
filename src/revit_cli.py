@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""CLI client v3.0 for Revit2018Bridge (http://127.0.0.1:48884)."""
+"""CLI client v5.0 for Revit2018Bridge (http://127.0.0.1:48884)."""
 import argparse
 import json
 import os
@@ -61,12 +61,27 @@ def main():
     except Exception:
         pass
 
-    p = argparse.ArgumentParser(description="Revit2018Bridge CLI v2.0")
+    p = argparse.ArgumentParser(description="Revit2018Bridge CLI v5.0")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("ping")
     sub.add_parser("health")
     sub.add_parser("summary")
+    sub.add_parser("spatial")
+    sub.add_parser("clash")
+
+    pbom = sub.add_parser("bom")
+    pbom.add_argument("--out", dest="out_path", default=None)
+
+    prb2 = sub.add_parser("rebar")
+    prb2.add_argument("--pingfa", default=None)
+    prb2.add_argument("--host-id", type=int, default=-1)
+    prb2.add_argument("--category", default=None)
+    prb2.add_argument("--level", default=None)
+
+    pnew = sub.add_parser("new_doc")
+    pnew.add_argument("--path", default=None)
+    pnew.add_argument("--template", default=None)
 
     po = sub.add_parser("open_doc")
     po.add_argument("--path", required=True)
@@ -116,6 +131,27 @@ def main():
         res = call_bridge("/health")
     elif args.cmd == "summary":
         res = call_bridge("/summary")
+    elif args.cmd == "spatial":
+        res = call_bridge("/spatial_summary", {})
+    elif args.cmd == "clash":
+        res = call_bridge("/clash_check", {}, timeout=90)
+    elif args.cmd == "bom":
+        payload = {}
+        if args.out_path:
+            payload["out_path"] = args.out_path
+        res = call_bridge("/export_bom_csv", payload, timeout=90)
+    elif args.cmd == "rebar":
+        payload = {}
+        if args.pingfa: payload["pingfa"] = args.pingfa
+        if args.host_id > 0: payload["host_id"] = args.host_id
+        if args.category: payload["target_category"] = args.category
+        if args.level: payload["level"] = args.level
+        res = call_bridge("/create_rebar", payload, timeout=120)
+    elif args.cmd == "new_doc":
+        payload = {}
+        if args.path: payload["path"] = args.path
+        if args.template: payload["template_path"] = args.template
+        res = call_bridge("/new_doc", payload, timeout=120)
     elif args.cmd == "open_doc":
         res = call_bridge("/open_doc", {"path": args.path}, timeout=120)
     elif args.cmd == "query":

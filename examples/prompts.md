@@ -1,4 +1,4 @@
-# 大学生高频实战 Prompt 模板库（v4.0）
+# 大学生高频实战 Prompt 模板库（v5.0）
 
 把下面对应场景的提示词直接复制到已接入 `revit2018-bridge` 的 AI 客户端（**DeepSeek Harness `dsh` / Cursor / Claude Desktop / Cline / Antigravity**）中，把 `【...】` 替换成你自己的文件名或路径即可直接跑！
 
@@ -32,18 +32,21 @@
 
 ---
 
-## 模板 2：链接 `.dwg` CAD 图纸全自动精准翻模（v4.0 王炸玩法）
+## 模板 2：链接 `.dwg` CAD 图纸傻瓜全自动精准翻模（v5.0 智能合并双墙线 + 识别矩形柱）
 
-> 适用场景：老师发了 `.dwg` CAD 建筑平面图，不想手动描图、也不想让 AI 盲猜像素坐标。
+> 适用场景：老师发了 `.dwg` CAD 建筑/结构平面图，无需手算双墙中心线或柱坐标，直接一键识别翻模。
 
 ```text
-我有一份 CAD 建筑平面图：【C:\Users\你的用户名\Desktop\一层平面图.dwg】。
-请用 revit2018-bridge 帮我把这份 CAD 自动翻模成 Revit 2018 三维建筑模型：
+我有一份 CAD 平面图：【C:\Users\你的用户名\Desktop\一层平面图.dwg】。
+请用 revit2018-bridge (v5.0) 帮我把这份 CAD 全自动翻模成 Revit 2018 三维模型：
 
-1. 先调用 revit_read_linked_cad(dwg_path="【填你的dwg路径】", level="1F", summary_only=true)，列出所有 CAD 图层名、图纸边界和自动识别出的轴网坐标 suggested_x_grids_mm / suggested_y_grids_mm；
-2. 根据识别出的轴网图层（如 AXIS/DOTE）和墙体/柱图层（如 WALL/COLUMN），再分别带 layer_filter 调用 revit_read_linked_cad 读取精确到 0.1mm 的线段坐标；
-3. 先建标高与轴网（revit_create_levels_grids），再按精确坐标批量生成外墙/内墙（revit_create_walls）、建筑柱（revit_create_columns）、楼板（revit_create_floor）和门窗（revit_place_openings）；
-4. 建完后跑 revit_auto_annotate_plan、revit_fix_elevations 和 revit_audit_model 确认 0 报错，并导出 1F 平面图和 {三维} 截图给我验收。
+1. 直接调用 revit_read_linked_cad(dwg_path="【填你的dwg路径】", level="1F", summary_only=true, auto_recognize=true)，直接读取：
+   - 自动识别出的轴网坐标 suggested_x_grids_mm / suggested_y_grids_mm；
+   - C# 自动合并双墙线输出的墙中心线清单 detected_walls（含精确 p0/p1 与实测墙厚 thickness_mm）；
+   - C# 自动识别闭合矩形柱框输出的柱清单 detected_columns（含精确 x_mm/y_mm/width_mm/depth_mm）；
+2. 如果图纸图层名非常规，可再带 layer_filter 针对墙图层或柱图层复核一次；
+3. 按识别清单依次调用 revit_create_levels_grids、revit_create_columns(structural=true)、revit_create_walls 和 revit_create_floor 完成一键翻模；
+4. 建完后跑 revit_clash_check、revit_audit_model 和 revit_auto_annotate_plan 确认 0 报错，并导出 1F 平面图和 {三维} 截图给我验收。
 ```
 
 ---
@@ -77,4 +80,46 @@
 3. 工程量明细表：调用 revit_create_schedule 分别生成【门明细表】（category="doors"）、【窗明细表】（category="windows"）和【房间面积明细表】（category="rooms"）；
 4. 一键布图：调用 revit_create_sheet(sheet_number="A-101", sheet_name="建筑平立剖面及门窗表", paper_size="A1", views=["1F", "2F", "南", "1-1剖面图"], schedules=["门明细表", "窗明细表"]) 自动套国标 A1 图框排版；
 5. 最后导出新建图纸 A-101 的高清 PNG 给我核对排版效果并保存。
+```
+
+---
+
+## 模板 5：土木工程毕业设计 / 混凝土课设（多层框架教学楼 + 碰撞雷达 + 工程量 Excel 直出，v4.5 专属）
+
+> 适用场景：土木工程本科毕业设计、混凝土结构课程设计（5～8 层钢筋混凝土框架教学楼/办公楼/宿舍楼），完美契合 DeepSeek (`dsh`) 算跨度强、批量 JSON 快的优势！
+
+```text
+请使用 revit2018-bridge (v4.5) 在当前 Revit 2018 空项目中，建立一栋【5 层钢筋混凝土框架结构教学楼】（轴网跨度与层高按我给的参数，或默认按横向 3×7200mm + 走廊 2400mm、纵向 6×6000mm、首层 3900mm、标准层 3600mm）：
+
+请严格按 v4.5 土木框架标准工作流执行，避免逐层手写重复坐标：
+1. 标高与柱网：一次调用 revit_create_levels_grids(cleanup_default_levels=true) 建好基础顶标高、1F～5F 及屋面标高与 X/Y 轴网；
+2. 首层与独立基础：
+   - 调用 revit_create_columns(structural=true) 在轴网交点批量布置框架柱（如 KZ1 500×500）；
+   - 调用 revit_create_foundations(auto_under_columns=true, kind="rect", length_mm=2000, width_mm=2000, thickness_mm=600) 一键在所有底层柱脚生成独立基础；
+3. 标准层（2F）精细建模：
+   - 建好 2F 的框架柱（revit_create_columns）、框架主梁 KL 与次梁 L（revit_create_beams）、带楼梯洞口的现浇楼板（revit_create_floor, structural=true, openings_mm=[...]）、砌体填充墙（revit_create_walls）、门窗（revit_place_openings）及直跑双跑楼梯（revit_create_stair）；
+   - 先对 2F 跑一次 revit_clash_check()，确保 0 处“梁压门窗”、“悬空梁端”或“柱挡门窗”后再往上复制！
+4. 标准层一键复制：调用 revit_copy_level_elements(source_level="2F", target_levels=["3F", "4F", "5F"])，3 秒整栋拔起，再补齐屋面女儿墙与屋面板；
+5. 空间雷达体检与工程量导出：
+   - 调用 revit_spatial_summary() 核对各层柱、梁、板、墙数量完整无缺漏；
+   - 依次调用 revit_clash_check() 和 revit_audit_model()，把所有碰撞与质检问题修到 0；
+   - 调用 revit_export_bom_csv() 一键导出分楼层《BIM 工程量汇总表.csv》（含现浇混凝土 m³、模板面积 m²、估算钢筋重 t、砌体方量），把汇总表数据和文件保存路径发给我，并导出 {三维}、标准层平面和剖面图验收！
+```
+
+---
+
+## 模板 6：16G101 / 22G101 平法标注 → 10 秒全自动配真三维钢筋 + 精确钢筋算量（v5.0 王炸玩法）
+
+> 适用场景：全国 BIM 二级结构考试、混凝土结构课程设计、土木工程毕设框架梁柱基础配筋与钢重统计。
+
+```text
+请使用 revit2018-bridge (v5.0) 为当前 Revit 2018 框架结构模型按以下 16G101 平法标注自动配满真三维钢筋，并开启 {三维} 实体透视：
+
+1. 先调用 revit_spatial_summary() 确认当前楼层与结构柱、框架梁、独立基础数量；
+2. 批量配筋（直接调用 revit_create_rebar，保持 show_solid_in_3d=true）：
+   - 全部 1F 框架柱：target_category="columns", level="1F", pingfa="KZ1 500x500 12C20 C10@100/200"；
+   - 全部 2F 框架主梁：target_category="beams", level="2F", pingfa="KL1 250x600 C8@100/200(2) 2C20; 4C22 G4C12"；
+   - 全部底层独立基础：target_category="foundations", pingfa="DJJ01 B:C12@150/C12@150"；
+   - 2F 现浇楼板（双层双向）：target_category="floors", level="2F", x_dia_mm=8, x_spacing_mm=150, y_dia_mm=8, y_spacing_mm=150, top_mesh=true, top_mesh_spacing_mm=200；
+3. 调用 revit_export_bom_csv() 导出最新《BIM 工程量汇总表.csv》，把附表里的“按直径汇总实配三维钢筋精确总重量（kg / t）”汇报给我，并导出 {三维} 高清图验收配筋效果！
 ```

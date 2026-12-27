@@ -424,7 +424,7 @@ namespace Revit2018Bridge
             "Revit2018Bridge"
         };
 
-        public string GetName() { return "Revit2018Bridge v4.0 ExternalEventHandler"; }
+        public string GetName() { return "Revit2018Bridge v5.0 ExternalEventHandler"; }
 
         public void Execute(UIApplication uiapp)
         {
@@ -465,6 +465,7 @@ namespace Revit2018Bridge
             {
                 case "/health": return HandleHealth(uiapp, uidoc, doc);
                 case "/summary": return HandleSummary(uidoc, doc);
+                case "/new_doc": return HandleNewDoc(uiapp, payload);
                 case "/open_doc": return HandleOpenDoc(uiapp, payload);
                 case "/query_elements": return HandleQueryElements(doc, payload);
                 case "/inspect_rfa": return HandleInspectRfa(uiapp, payload);
@@ -499,6 +500,15 @@ namespace Revit2018Bridge
                 case "/create_rooms": return HandleCreateRooms(doc, payload);
                 case "/create_schedule": return HandleCreateSchedule(doc, payload);
                 case "/create_sheet": return HandleCreateSheet(doc, payload);
+                // v4.5 Civil Structural Frame, 3D Clash Radar, Anti-Amnesia Spatial Summary & BOM CSV
+                case "/create_beams": return HandleCreateBeams(doc, payload);
+                case "/create_foundations": return HandleCreateFoundations(doc, payload);
+                case "/copy_level_elements": return HandleCopyLevelElements(doc, payload);
+                case "/clash_check": return HandleClashCheck(doc, payload);
+                case "/spatial_summary": return HandleSpatialSummary(doc, payload);
+                case "/export_bom_csv": return HandleExportBomCsv(doc, payload);
+                // v5.0 16G101/22G101 Pingfa 3D Rebar Engine
+                case "/create_rebar": return HandleCreateRebar(doc, payload);
                 // v3.0 Promoted Native C# Routes (eliminating dynamic /exec compilation leaks)
                 case "/audit_model": return HandleAuditModel(doc, payload);
                 case "/fix_elevations": return HandleFixElevations(doc, payload);
@@ -519,7 +529,7 @@ namespace Revit2018Bridge
             {
                 { "ok", true },
                 { "bridge", "Revit2018Bridge" },
-                { "version", "4.0.0" },
+                { "version", "5.0.0" },
                 { "auth_enabled", true },
                 { "exec_cache_entries", _execCache.Count },
                 { "revit_version", uiapp.Application.VersionName },
@@ -540,6 +550,66 @@ namespace Revit2018Bridge
                 }
             }
             return res;
+        }
+
+        private Dictionary<string, object> HandleNewDoc(UIApplication uiapp, Dictionary<string, object> payload)
+        {
+            string outPath = GetString(payload, "path", null);
+            string tplPath = GetString(payload, "template_path", null);
+            bool overwrite = GetBool(payload, "overwrite", true);
+
+            if (string.IsNullOrEmpty(tplPath) || !File.Exists(tplPath))
+            {
+                string[] candidates = new string[]
+                {
+                    @"C:\ProgramData\Autodesk\RVT 2018\Templates\China\DefaultCHSCHS.rte",
+                    @"C:\ProgramData\Autodesk\RVT 2018\Templates\China\Construction-DefaultCHSCHS.rte",
+                    @"C:\ProgramData\Autodesk\RVT 2018\Templates\Generic\Default_M_CHS.rte",
+                    @"C:\ProgramData\Autodesk\RVT 2018\Templates\Generic\Default_M_ENU.rte"
+                };
+                tplPath = candidates.FirstOrDefault(p => File.Exists(p));
+                if (string.IsNullOrEmpty(tplPath))
+                {
+                    string tplRoot = @"C:\ProgramData\Autodesk\RVT 2018\Templates";
+                    if (Directory.Exists(tplRoot))
+                    {
+                        var found = Directory.GetFiles(tplRoot, "*.rte", SearchOption.AllDirectories);
+                        tplPath = found.FirstOrDefault();
+                    }
+                }
+            }
+            if (string.IsNullOrEmpty(tplPath) || !File.Exists(tplPath))
+                return new Dictionary<string, object> { { "ok", false }, { "error", "No Revit 2018 .rte template found. Pass template_path explicitly." } };
+
+            if (string.IsNullOrEmpty(outPath))
+            {
+                string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                outPath = Path.Combine(string.IsNullOrEmpty(desktop) ? Path.GetTempPath() : desktop,
+                    "RevitProject_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".rvt");
+            }
+            string outDir = Path.GetDirectoryName(outPath);
+            if (!string.IsNullOrEmpty(outDir)) Directory.CreateDirectory(outDir);
+
+            Document created = uiapp.Application.NewProjectDocument(tplPath);
+            try
+            {
+                SaveAsOptions sao = new SaveAsOptions { OverwriteExistingFile = overwrite };
+                created.SaveAs(outPath, sao);
+            }
+            finally
+            {
+                created.Close(false);
+            }
+
+            UIDocument uid = uiapp.OpenAndActivateDocument(outPath);
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "doc_title", uid.Document.Title },
+                { "doc_path", uid.Document.PathName },
+                { "template_used", tplPath },
+                { "active_view", uid.ActiveView != null ? uid.ActiveView.Name : null }
+            };
         }
 
         private Dictionary<string, object> HandleOpenDoc(UIApplication uiapp, Dictionary<string, object> payload)
@@ -606,6 +676,11 @@ namespace Revit2018Bridge
                 { "railings", CountCat(doc, BuiltInCategory.OST_StairsRailing) },
                 { "roofs", CountCat(doc, BuiltInCategory.OST_Roofs) },
                 { "columns", CountCat(doc, BuiltInCategory.OST_Columns) + CountCat(doc, BuiltInCategory.OST_StructuralColumns) },
+                { "structural_columns", CountCat(doc, BuiltInCategory.OST_StructuralColumns) },
+                { "beams", CountCat(doc, BuiltInCategory.OST_StructuralFraming) },
+                { "foundations", CountCat(doc, BuiltInCategory.OST_StructuralFoundation) },
+                { "rebar", CountCat(doc, BuiltInCategory.OST_Rebar) },
+                { "rooms", CountCat(doc, BuiltInCategory.OST_Rooms) },
                 { "generic_models", CountCat(doc, BuiltInCategory.OST_GenericModel) },
                 { "floor_openings", CountCat(doc, BuiltInCategory.OST_FloorOpening) },
                 { "furniture", CountCat(doc, BuiltInCategory.OST_Furniture) },
@@ -645,6 +720,14 @@ namespace Revit2018Bridge
                 { "Stairs", BuiltInCategory.OST_Stairs },
                 { "Railings", BuiltInCategory.OST_StairsRailing },
                 { "Roofs", BuiltInCategory.OST_Roofs },
+                { "Columns", BuiltInCategory.OST_Columns },
+                { "StructuralColumns", BuiltInCategory.OST_StructuralColumns },
+                { "Beams", BuiltInCategory.OST_StructuralFraming },
+                { "StructuralFraming", BuiltInCategory.OST_StructuralFraming },
+                { "Foundations", BuiltInCategory.OST_StructuralFoundation },
+                { "StructuralFoundations", BuiltInCategory.OST_StructuralFoundation },
+                { "Rebar", BuiltInCategory.OST_Rebar },
+                { "Rooms", BuiltInCategory.OST_Rooms },
                 { "GenericModels", BuiltInCategory.OST_GenericModel },
                 { "FloorOpenings", BuiltInCategory.OST_FloorOpening },
                 { "Furniture", BuiltInCategory.OST_Furniture },
@@ -661,6 +744,9 @@ namespace Revit2018Bridge
             if (reqCats.Count == 0)
                 reqCats.AddRange(new[] { "Walls", "Floors", "Doors", "Windows", "Railings", "Furniture", "PlumbingFixtures" });
 
+            var sortedLevels = new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>()
+                .OrderBy(l => l.Elevation).ToList();
+
             var data = new Dictionary<string, object>();
             foreach (var cname in reqCats)
             {
@@ -669,20 +755,12 @@ namespace Revit2018Bridge
                 var list = new List<object>();
                 foreach (Element e in new FilteredElementCollector(doc).OfCategory(bic).WhereElementIsNotElementType())
                 {
-                    // Level filter
+                    // Level filter (uses ResolveElementLevel so deep beams h>400mm & stairs match Reference/Base level accurately!)
                     if (targetLevelId > 0)
                     {
-                        int eid = e.LevelId != null ? e.LevelId.IntegerValue : -1;
-                        if (eid != targetLevelId)
-                        {
-                            var bp = e.get_Parameter(BuiltInParameter.WALL_BASE_CONSTRAINT);
-                            if (bp == null || bp.AsElementId().IntegerValue != targetLevelId)
-                            {
-                                var bbChk = e.get_BoundingBox(null);
-                                if (bbChk == null || Math.Abs(bbChk.Min.Z - targetLevel.Elevation) > RevitHelpers.MM(400.0))
-                                    continue;
-                            }
-                        }
+                        Level elv = ResolveElementLevel(doc, e, sortedLevels);
+                        if (elv == null || elv.Id.IntegerValue != targetLevelId)
+                            continue;
                     }
 
                     var item = new Dictionary<string, object>
@@ -735,6 +813,15 @@ namespace Revit2018Bridge
                         var lp = fi.Location as LocationPoint;
                         if (lp != null)
                             item["pt_mm"] = new double[] { RevitHelpers.ToMM(lp.Point.X), RevitHelpers.ToMM(lp.Point.Y), RevitHelpers.ToMM(lp.Point.Z) };
+                        var flc = fi.Location as LocationCurve;
+                        if (flc != null && flc.Curve != null)
+                        {
+                            var fp0 = flc.Curve.GetEndPoint(0);
+                            var fp1 = flc.Curve.GetEndPoint(1);
+                            item["p0_mm"] = new double[] { RevitHelpers.ToMM(fp0.X), RevitHelpers.ToMM(fp0.Y), RevitHelpers.ToMM(fp0.Z) };
+                            item["p1_mm"] = new double[] { RevitHelpers.ToMM(fp1.X), RevitHelpers.ToMM(fp1.Y), RevitHelpers.ToMM(fp1.Z) };
+                            item["length_mm"] = RevitHelpers.ToMM(flc.Curve.Length);
+                        }
                         var ps = fi.get_Parameter(BuiltInParameter.INSTANCE_SILL_HEIGHT_PARAM);
                         if (ps != null) item["sill_mm"] = RevitHelpers.ToMM(ps.AsDouble());
                     }
@@ -1194,7 +1281,20 @@ namespace Revit2018Bridge
                         vn = GetString(d, "view_name", null);
                         vt = GetString(d, "view_type", null);
                         vid = GetInt(d, "view_id", -1);
-                        op = GetString(d, "out_path", Path.Combine(outDir, SanitizeFileName((vn ?? "view") + (vt != null ? "_" + vt : "")) + ".png"));
+                        op = GetString(d, "out_path", null);
+                        if (string.IsNullOrEmpty(op))
+                        {
+                            View resolved = RevitHelpers.FindView(doc, vn, vt, vid);
+                            string stem;
+                            ViewSheet vs = resolved as ViewSheet;
+                            if (vs != null)
+                                stem = SanitizeFileName(vs.SheetNumber + "_" + vs.Name);
+                            else if (resolved != null)
+                                stem = SanitizeFileName(resolved.Name + "_" + resolved.ViewType.ToString());
+                            else
+                                stem = SanitizeFileName((vn ?? ("view_" + vid)) + (vt != null ? "_" + vt : ""));
+                            op = Path.Combine(outDir, stem + ".png");
+                        }
                     }
                     results.Add(ExportOneView(uidoc, doc, vn, vt, vid, op, widthPx));
                 }
@@ -1533,7 +1633,7 @@ namespace Revit2018Bridge
                 _serverThread = new Thread(ListenLoop) { IsBackground = true, Name = "Revit2018Bridge_HTTP" };
                 _serverThread.Start();
 
-                WriteLog("Started Revit2018Bridge v3.0.0 (token-auth enabled) on http://127.0.0.1:" + Port + "/");
+                WriteLog("Started Revit2018Bridge v5.0.0 (token-auth enabled) on http://127.0.0.1:" + Port + "/");
                 return Result.Succeeded;
             }
             catch (Exception ex)
@@ -1547,7 +1647,7 @@ namespace Revit2018Bridge
         {
             _running = false;
             try { if (_listener != null) _listener.Stop(); } catch { }
-            WriteLog("Stopped Revit2018Bridge v3.0.0.");
+            WriteLog("Stopped Revit2018Bridge v5.0.0.");
             return Result.Succeeded;
         }
 
@@ -1595,7 +1695,7 @@ namespace Revit2018Bridge
                         {
                             WriteHttpResponse(stream, 200, serializer.Serialize(new Dictionary<string, object>
                             {
-                                { "ok", true }, { "bridge", "Revit2018Bridge" }, { "version", "4.0.0" }, { "port", Port }, { "auth_required", true }
+                                { "ok", true }, { "bridge", "Revit2018Bridge" }, { "version", "5.0.0" }, { "port", Port }, { "auth_required", true }
                             }));
                             return;
                         }

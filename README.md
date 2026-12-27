@@ -1,7 +1,7 @@
 # Revit 2018 Bridge MCP (`revit2018-bridge`)
 
-> **专为国内高校建筑 / 土木 / BIM 专业大学生打造的开源 Revit 2018 MCP 服务**  
-> Zero-dependency C# Add-in + Python stdio MCP Server (`v4.0.0`, **40 Native Tools**) for **Autodesk Revit 2018** (.NET Framework 4.6)
+> **专为国内高校土木 / 建筑 / 工程造价 / BIM 专业大学生打造的开源 Revit 2018 MCP 服务**  
+> Zero-dependency C# Add-in + Python stdio MCP Server (`v5.0.0`, **48 Native Tools**) for **Autodesk Revit 2018** (.NET Framework 4.6)
 
 [![Revit](https://img.shields.io/badge/Autodesk%20Revit-2018%20(x64)-0696D7?style=flat-square)](#)
 [![MCP](https://img.shields.io/badge/Protocol-MCP%20stdio-10B981?style=flat-square)](#)
@@ -16,7 +16,18 @@
 
 ---
 
-## 实测效果展示（第二十四期 BIM 二级建筑真题全楼实测）
+## 实测效果展示
+
+### 1. v5.0 旗舰实测：12 层双塔四翼商业中心 + 16G101 平法真三维配筋 + 国标 A1 施工图
+全楼 **696 根框架柱、1,036 根框架梁、60 个独立基础、306 道玻璃幕墙/核心筒墙、22 座楼梯、402 根实体三维钢筋** 均由本 MCP 驱动 Revit 2018 全自动生成（标准层一键复刻、`revit_clash_check` **0 碰撞通过**、一键导出现浇混凝土 `8,070.87 m³` + 实配钢筋 `2,139.69 kg` Excel 算量表）：
+
+| 12 层双塔四翼商业中心三维全景（基座 + 幕墙 + 钢雨棚） | v5.0 16G101 平法真三维钢筋透视（柱/梁/腰筋/加密箍筋/基础双网） |
+| :---: | :---: |
+| ![Commercial Center 3D](docs/showcase/05_commercial_3d_hero.png) | ![16G101 3D Rebar X-Ray](docs/showcase/06_rebar_3d_xray.png) |
+| **国标 A1 综合施工图（`A-101` 平立剖面 + 门/房间表自动排版）** | **2-2 建筑横剖面图（12 层连续楼梯核心筒 + 独立基础）** |
+| ![Sheet A-101](docs/showcase/07_commercial_sheet_a101.png) | ![Section 2-2](docs/showcase/08_commercial_sec_2_2.png) |
+
+### 2. 建筑与 BIM 考证实测（第二十四期 BIM 二级建筑真题全楼实测）
 
 以下四张视图均由本 MCP 驱动 Revit 2018 全自动建模（含自定义弧顶落地窗 `C7` 族、三类参数化装饰柱族、90° 弧形 7.2% 下沉车库坡道、弧形道路与立体绿化、自动立面校准与模型质检）并静默导出：
 
@@ -35,7 +46,13 @@
   - MCP 端 `revit2018_mcp.py` 仅使用 Python 3 标准库，**不需要 `pip install`**；
   - 本地回环纯 TCP 通信（`127.0.0.1:48884`），**不需要管理员权限或 `netsh urlacl`**，机房普通账号也能跑。
 - **杜绝模态弹窗卡死**：内置 `IFailuresPreprocessor` 自动吞并警告、安全回滚致命错误；载入带 `.txt` 类型目录的族（如 `办公桌 1.rfa`）时自动调用 `LoadFamilySymbol`，不再弹出卡死对话框。
-- **CAD `.dwg`/`.dxf` 精准自动翻模（v4.0 王炸新增）**：新增 **`revit_read_linked_cad`**，可自动链接老师下发的 `.dwg` 图纸并原生提取全部 CAD 图层统计、轴网坐标聚类与精确到 `0.1 mm` 的矢量墙/柱线段，告别 AI 盲猜 PDF 截图尺寸！
+- **16G101 / 22G101 中国平法标注 → 自动配真三维钢筋（v5.0 王炸新增）**：新增 **`revit_create_rebar`**，直接把平法标注丢给 AI（如 `KZ1 500x500 12C20 C10@100/200`、`KL1 250x600 C8@100/200(2) 2C20; 4C22 G4C12`、`DJJ01 B:C12@150/C12@150`），即可在框架梁、结构柱、独立基础及现浇楼板内原生生成**真三维 `OST_Rebar` 实体钢筋**（含上下纵筋、腰筋 `G/N`、三段式抗震加密/非加密封闭箍筋 + 135° 弯钩、基础/楼板双向正交钢筋网），并自动开启 `{三维}` 视图无遮挡实体显示与精确钢筋重量计算；
+- **CAD `.dwg`/`.dxf` 智能双墙合并 & 矩形柱识别（v5.0 重磅升级）**：升级 **`revit_read_linked_cad`**，在 C# 底层直接将平行且间距 `90～400mm` 的双墙线**自动合并成墙中心线 + 实测墙厚（`detected_walls`）**，并把闭合矩形柱框**自动识别成柱中心 `(x,y)` + 截面 `b×h`（`detected_columns`）**，让 DeepSeek / 轻量模型不再面对几百根散线算晕，直接无脑喂给建墙/建柱工具！
+- **土木课设/毕设“框架结构全家桶”（v4.5 新增）**：补齐土木工程毕业设计 90% 高频刚需的**钢筋混凝土框架结构**核心积木——新增 **`revit_create_beams`**（按轴网端点批量建混凝土矩形主次梁/钢梁）、**`revit_create_foundations`**（在全部底层柱脚一键居中生成矩形/坡形/三阶独立基础或桩基承台，零重复算坐标）与 **`revit_copy_level_elements`**（**标准层 3 秒一键复制**：把建好的 `2F` 柱、梁、板、洞口、墙、门窗整层复制到 `3F～6F` 并自动重绑顶底标高，零偏移漂移）；
+- **专治 DeepSeek (`dsh`) / 轻量模型“眼睛不好 + 多层健忘”的空间雷达（v4.5 新增）**：
+  - **`revit_clash_check`（纯文本三维硬碰撞与支座雷达）**：精准抓出**梁压门窗**、**悬空梁端（未搭在柱/主梁/墙上）**、**框架柱挡门窗**、**上层悬空柱**、**梁穿楼梯净空**及**重复重叠构件**，直接输出一行一条中文修复指令，把视觉难题翻译成 DeepSeek 最擅长的文本纠错；
+  - **`revit_spatial_summary`（防失忆极简拓扑摘要）**：`< 1k Token` 一眼汇总全楼轴网跨度、各层标高/层高、柱梁板墙门窗统计与缺漏标记，盖 6～8 层教学楼不再“画到 4 层忘 1 层”；
+- **土木毕设/工程造价一键导出 Excel 算量表（v4.5 → v5.0 实配精准算量）**：**`revit_export_bom_csv`** 自动区分**现浇混凝土**与**砌体填充墙**，按楼层提取内核真实体积（`m³`）、B-Rep 实体面模板接触面积（`m²`）、经验估算钢筋量，并在 v5.0 自动附带**按钢筋型号与直径分组的三维实配钢筋精确重量表（`kg / t`）**，直接生成带 `UTF-8 BOM` 头的 `.csv` 文件（Windows Excel 双击打开零乱码！）；
 - **打通大作业/BIM 考试“最后 1 公里”（v4.0 新增）**：新增 **`revit_create_rooms`**（自动识别围合房间 + 载入中国有面积房间标记）、**`revit_create_schedule`**（一键生成国标门明细表/窗明细表/房间面积表/墙柱工程量表并回传表格数据）与 **`revit_create_sheet`**（自动载入 A0–A3 国标图框并将平/立/剖面图与门窗表自动网格排版布图）；
 - **全套原生建筑构件零代码 JSON 积木（v3.0–v4.0）**：覆盖标高轴网、墙体、**建筑/结构柱（`revit_create_columns`）**、楼板（支持 `replace_floor_id` 重修与 `openings_mm` 开洞）、坡屋顶、门窗（自动外翻反装飘窗）、直跑/螺旋楼梯、**阳台/楼梯栏杆（`revit_create_railing`）**、**标准剖面图（`revit_create_section`）**、实体落地踏步、立体绿化树——95%+ 常规建筑构件零 C# 门槛！
 - **弱模型防呆护栏 + 真实几何自动纠偏（v3.1–v3.2）**：
@@ -43,9 +60,9 @@
   - **MCP 自动上岗守则 + 13 项全模型体检**：连接即自动注入工程铁律，禁止用灰色 `DirectShape`/常规模型冒充树、柱、踏步；`revit_audit_model` 一键抓包**楼梯穿楼板未开洞**、**飘窗内凹反装**、**屋顶漏盖**、**悬空踏步**、**常规模型滥用**、**门窗缺编号**及**平面图零标注**；
 - **小白一键自动写入 AI 客户端配置（v4.0 新增）**：双击 `install.bat` 编译完插件后，自动探测本机的 **DeepSeek Harness (`dsh`) / Cursor / Claude Desktop**，按一下回车即可自动备份原配置并无痛写入 MCP 配置（不再手改 JSON/YAML！）；
 - **一键撤回与快照备份**：每次建模自动写入 `MCP:<batch_id>` 批次标签，画错直接 `revit_rollback_batch` 一键清空重来；大改前可 `revit_checkpoint` 一键留存时间戳备份；
-- **全原生编译 + 内存防泄漏 + 本地门锁**：全部 40 个内置工具均为 C# 原生路由（零动态编译内存泄漏），`/exec` 启用 SHA-256 编译缓存；本地端口内置 **`X-Bridge-Token` 鉴权 + 拒绝浏览器跨域 `Origin` 请求**。
-- **深度适配中国本土建筑建模与 BIM 考试**：
-  - 内置 16 类高频中国族库语义解析（卷帘门、带贴面平开窗/上悬窗、三层三列组合窗、飘窗、入户防盗门、带亮窗嵌板玻璃门/推拉门、建筑矩形柱/圆柱、乔木/灌木等）；
+- **全原生编译 + 内存防泄漏 + 本地门锁**：全部 48 个内置工具均为 C# 原生路由（零动态编译内存泄漏），`/exec` 启用 SHA-256 编译缓存；本地端口内置 **`X-Bridge-Token` 鉴权 + 拒绝浏览器跨域 `Origin` 请求**。
+- **深度适配中国本土建筑/土木建模与 BIM 考试**：
+  - 内置 24 类高频中国建筑与结构族库语义解析（混凝土矩形梁、H 型钢梁、矩形/坡形/三阶独立基础、桩承台、混凝土框架矩形柱/圆柱、卷帘门、带贴面平开窗/上悬窗、三层三列组合窗、飘窗、入户防盗门、带亮窗嵌板玻璃门/推拉门、建筑装饰柱、乔木/灌木等）；
   - 支持核心居轴 + 外保温偏心复合墙、原生 `TopographySurface` + `BuildingPad` 基坑开挖、防呆斜坡道生成器、平面多道轴网标注与门窗自动标记；
   - 内置 `revit_audit_model` 13 项一键体检器，自动揪出楼梯穿楼板未开洞、飘窗内凹反装、屋顶漏盖、悬空踏步、常规模型冒充树木、门窗缺编号、平面图零标注、悬空家具、露天浴缸/床、柱穿阳台、平躺假坡道与内部立面相机等常见失误。
 
@@ -59,7 +76,7 @@
 - Python 3.8+（建议官方安装包，避开 Windows Store 空壳）
 
 ### 第 1 步：下载安装压缩包或克隆仓库
-- **小白直接下载（推荐）**：前往右侧 [Releases 最新发行版](https://github.com/qxianhong177-blip/revit2018-mcp/releases/latest)，下载 **`revit2018-mcp-v4.0.0.zip`** 并解压到本地任意文件夹。
+- **小白直接下载（推荐）**：前往右侧 [Releases 最新发行版](https://github.com/qxianhong177-blip/revit2018-mcp/releases/latest)，下载 **`revit2018-mcp-v5.0.0.zip`** 并解压到本地任意文件夹。
 - **使用 Git / AI Agent 自动拉取**：
   ```powershell
   git clone https://github.com/qxianhong177-blip/revit2018-mcp.git
@@ -136,19 +153,27 @@
 
 ---
 
-## 全部 40 个原生 MCP 工具一览
+## 全部 48 个原生 MCP 工具一览
 
 | 分类 | 工具名 | 核心能力 |
 |---|---|---|
-| **连通、巡检与 CAD 翻模** | `revit_health` | 检查桥接连通性、鉴权状态、Revit 版本、当前文档与族库路径 |
+| **连通、巡检与智能 CAD 翻模** | `revit_health` | 检查桥接连通性、鉴权状态、Revit 版本、当前文档与族库路径 |
 | | `revit_summary` | 只读 X-Ray 透视当前文档的标高(mm)、轴网(mm)、可打印视图与构件统计 |
-| | `revit_query_elements` | 按楼层/类别查询构件 ID、三维包围盒(mm)、墙端点、板面积与门窗朝向 |
+| | `revit_spatial_summary` | **v4.5 新增**：`<1k Token` 防失忆多层拓扑摘要（轴网跨度、各层柱梁板墙统计与缺漏提示） |
+| | `revit_query_elements` | 按楼层/类别查询构件 ID、三维包围盒(mm)、墙/梁端点、板面积、钢筋与门窗朝向 |
+| | `revit_new_document` | **v5.0 新增**：空 Revit 起始页下静默新建 `.rvt` 项目并自动套用中国 `.rte` 样板激活 |
 | | `revit_open_document` | 静默打开并激活本地 `.rvt` 项目文件 |
 | | `revit_inspect_rvt_readonly` | **防崩后台只读巡检**：不切 UI 标签页、自动关闭，安全对比多个 `.rvt` |
-| | `revit_read_linked_cad` | **v4.0 新增**：自动链接 `.dwg`/`.dxf` 并提取全部图层、轴网坐标与 0.1 mm 精确矢量线段 |
-| **零代码 JSON 建筑建模积木** | `revit_create_levels_grids` | 纯 JSON 批量创建/更新标高与 X/Y 轴网（支持自动清理多余默认 `标高 1/2`） |
-| | `revit_create_walls` | 纯 JSON 批量建直墙/弧墙（支持 CoreCenterline 偏心定位与顶底约束） |
-| | `revit_create_columns` | **v4.0 新增**：纯 JSON 批量放真建筑/结构柱（自动载入并缩放官方矩形柱/圆柱族） |
+| | `revit_read_linked_cad` | **v5.0 升级**：链接 `.dwg`/`.dxf`、提取轴网，并**自动合并墙双线为中心线（含墙厚）+ 识别闭合矩形柱框** |
+| **土木框架结构与 16G101 平法配筋 (v4.5–v5.0)** | `revit_create_rebar` | **v5.0 王炸新增**：16G101/22G101 平法标注直出**真三维 `OST_Rebar` 实体钢筋**（梁/柱/基础/楼板、加密区箍筋 135° 弯钩、腰筋、`{三维}` 实体透视） |
+| | `revit_create_beams` | **v4.5 新增**：纯 JSON 批量建混凝土矩形主次梁/钢梁（自动载入官方梁族并对齐梁顶标高） |
+| | `revit_create_foundations` | **v4.5 新增**：在全部底层柱脚一键居中生成矩形/坡形/三阶独立基础或桩基承台 |
+| | `revit_copy_level_elements` | **v4.5 新增**：标准层 3 秒一键复制到多层（如 `2F -> 3F~6F`），自动重绑顶底标高与洞口 |
+| | `revit_clash_check` | **v4.5 新增**：纯文本三维碰撞与支座雷达（抓梁压门窗、悬空梁、柱挡门窗、上层悬空柱、重复构件） |
+| | `revit_export_bom_csv` | **v5.0 升级**：按楼层统计现浇混凝土、模板面积、砌体方量与**三维实配钢筋按直径精确重量**，直出 Excel 不乱码 `.csv` |
+| **零代码 JSON 建筑建模积木** | `revit_create_levels_grids` | 纯 JSON 批量创建/更新标高与 X/Y 轴网（自动拉伸全楼高层轴网与立面标高线、清理多余 `标高 1/2`） |
+| | `revit_create_walls` | 纯 JSON 批量建直墙/弧墙或**商业玻璃幕墙（`店面`/`幕墙`）**（支持 CoreCenterline 与顶底约束） |
+| | `revit_create_columns` | **v4.5 增强**：纯 JSON 批量放真建筑柱或混凝土框架结构柱（`structural=true` 自动载入混凝土柱族） |
 | | `revit_create_floor` | 纯 JSON 创建或替换（`replace_floor_id`）楼板，支持同步切出楼梯洞口（`openings_mm`） |
 | | `revit_create_roof` | 纯 JSON 创建平/坡屋顶（支持全局坡度或逐边坡度） |
 | | `revit_place_openings` | 纯 JSON 批量放门窗（自动吸附宿主墙、**自动外翻反装飘窗**、支持 `type_mark` 自动编号） |
@@ -158,13 +183,13 @@
 | | `revit_place_trees` | 批量布置真实 `OST_Planting` 立体绿化乔木（告别灰色常规模型） |
 | **房间、明细表、剖面与布图 (v4.0)** | `revit_create_section` | **v4.0 新增**：两点一键切出标准建筑剖面图（如 `1-1剖面图`），自动算好方向与全楼高度 |
 | | `revit_create_rooms` | **v4.0 新增**：批量放房间（支持自动探测全部围合空间）并自动贴中国有面积房间标记 |
-| | `revit_create_schedule` | **v4.0 新增**：一键生成门/窗/房间面积/墙体/柱国标明细表并返回结构化表格数据 |
+| | `revit_create_schedule` | **v4.5 增强**：一键生成门/窗/房间面积/墙体/柱/框架梁/独立基础国标明细表并返回表格数据 |
 | | `revit_create_sheet` | **v4.0 新增**：自动套用 A0–A3 国标图框并网格排版平面、立面、剖面、三维与门窗表 |
 | **一键撤回与备份 (v3.0)** | `revit_list_batches` | 列出模型内所有 MCP 建模批次（`MCP:<batch_id>`）与构件分类统计 |
 | | `revit_rollback_batch` | 一键删除指定批次或最新一批（`batch_id="latest"`）构件，防画错重叠 |
 | | `revit_checkpoint` | 自动保存并复制带时间戳的 `.rvt` 安全快照至 `checkpoints/` 目录 |
 | **族库与精细构件** | `revit_search_library` | 离线检索本地 Revit 2018 三维 `.rfa` 族库并标记 `.txt` 类型目录 |
-| | `revit_resolve_arch_family` | 语义映射 16 类中国建筑族并原生一键载入改尺寸与写入 `type_mark` |
+| | `revit_resolve_arch_family` | 语义映射 24 类中国建筑与结构族并原生一键载入改尺寸与写入 `type_mark` |
 | | `revit_inspect_rfa` | 只读拆解 `.rfa` 族放置类型、内部实体包围盒与可写参数 |
 | | `revit_load_family` | 安全载入 `.rfa` 族（自动绕过 `.txt` 类型目录弹窗） |
 | | `revit_create_asymmetric_wall_type` | 原生创建**核心居轴 + 外保温装饰层**偏心复合墙 |
@@ -181,8 +206,8 @@
 | | `revit_switch_view` | 切换 Revit 活动视图（精确区分 `FloorPlan` 与 `EngineeringPlan`） |
 | | `revit_save` | 静默保存或另存为当前 `.rvt` 文档 |
 
-> - 大学生开箱即用提示词模板见 [examples/prompts.md](examples/prompts.md)（含看 PDF 建模、读 CAD 自动翻模、13 项体检修复、一键出房间表/门窗表/排版图纸 4 套黄金模板）！
-> - AI 工程建模避坑规范见 [docs/PLAYBOOK.md](docs/PLAYBOOK.md)（v4.0 已通过 MCP `instructions` 自动下发核心铁律）。
+> - 大学生开箱即用提示词模板见 [examples/prompts.md](examples/prompts.md)（含看 PDF 建模、**CAD 双墙/矩形柱傻瓜自动翻模**、13 项体检修复、一键出图、土木多层框架教学楼毕设、**16G101 平法 10 秒配真三维钢筋** 6 套黄金模板）！
+> - AI 工程建模避坑规范见 [docs/PLAYBOOK.md](docs/PLAYBOOK.md)（v5.0 已通过 MCP `instructions` 自动下发核心铁律）。
 
 ---
 

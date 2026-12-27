@@ -1,8 +1,20 @@
-# Revit 2018 Bridge v4.0 — Engineering Playbook & Verified Gotchas
+# Revit 2018 Bridge v5.0 — Engineering Playbook & Verified Gotchas
 
-This bridge connects any MCP client (Antigravity, Cursor, Claude Desktop, Cline, Cherry Studio, DeepSeek Harness `dsh`) directly to Autodesk Revit 2018 over token-authenticated local loopback HTTP (`http://127.0.0.1:48884`) + stdio MCP (`revit2018_mcp.py`, **40 native tools** with automatic `instructions` injection).
+This bridge connects any MCP client (Antigravity, Cursor, Claude Desktop, Cline, Cherry Studio, DeepSeek Harness `dsh`) directly to Autodesk Revit 2018 over token-authenticated local loopback HTTP (`http://127.0.0.1:48884`) + stdio MCP (`revit2018_mcp.py`, **48 native tools** with automatic `instructions` injection).
 
-## 0. v4.0 Golden Rules (Full-Lifecycle BIM + CAD Auto-Conversion)
+## 0. v5.0 Golden Rules (16G101 3D Rebar + Smart CAD Recognition + Civil Frame Structure)
+- **16G101 / 22G101 Pingfa to True 3D Rebar (`revit_create_rebar`)**:
+  - Concrete hosts MUST be valid `RebarHostData` structural elements: use `revit_create_columns(structural=true)` (`OST_StructuralColumns`), `revit_create_beams` (`OST_StructuralFraming`), `revit_create_foundations` (`OST_StructuralFoundation`), or `revit_create_floor(structural=true)` (`OST_Floors`) — architectural columns (`OST_Columns`) cannot host rebar in Revit!
+  - Pass Chinese Pingfa directly (`pingfa="KL1 250x600 C8@100/200(2) 2C20; 4C22 G4C12"` or `pingfa="KZ1 500x500 12C20 C10@100/200"`) or structured JSON overrides. `show_solid_in_3d=true` automatically makes 3D steel bars visible and unobscured inside concrete in `{三维}`!
+  - Run `revit_export_bom_csv()` afterward to get exact modeled steel tonnage grouped by bar grade & diameter (`modeled_rebar_by_diameter`) right inside the Excel CSV!
+- **Smart CAD Recognition (`revit_read_linked_cad` v5.0)**:
+  - Call `revit_read_linked_cad(dwg_path=..., summary_only=true, auto_recognize=true)` to get `suggested_x_grids_mm`/`suggested_y_grids_mm`, merged double-line wall centerlines (`detected_walls` with `p0`, `p1`, `thickness_mm`), and closed rectangular column boxes (`detected_columns` with `x_mm`, `y_mm`, `width_mm`, `depth_mm`) in one ultra-compact payload!
+- **Civil Multi-Story RC Frame Workflow (`v4.5`)**:
+  1. Create all levels & X/Y grids upfront via `revit_create_levels_grids(cleanup_default_levels=true)`.
+  2. Build `1F` + standard floor `2F` cleanly with **`revit_create_columns(structural=true)`**, **`revit_create_foundations(auto_under_columns=true)`**, **`revit_create_beams`**, and **`revit_create_floor(structural=true, openings_mm=[...])`**.
+  3. Replicate `2F` onto upper stories (`3F`..`6F`) in one call via **`revit_copy_level_elements(source_level="2F", target_levels=["3F","4F","5F","6F"])`** — prevents coordinate drift & LLM amnesia while cleanly rebinding base/top levels!
+  4. Use **`revit_spatial_summary()`** anytime to inspect compact per-story counts, spans, and missing-member flags (`< 1k tokens`).
+  5. Run **`revit_clash_check()`** alongside **`revit_audit_model()`** to catch beams crushing doors/windows, unsupported floating beam ends, columns blocking openings, floating upper columns, beam-stair collisions, and duplicate overlaps; export Excel-ready UTF-8-BOM takeoff via **`revit_export_bom_csv()`**.
 - **CAD (.dwg/.dxf) First**: If a CAD drawing is available, call **`revit_read_linked_cad(dwg_path=..., summary_only=true)`** first to get layer names and `suggested_x_grids_mm`/`suggested_y_grids_mm`, then query wall/axis/column layers to model with 0.1mm precision!
 - **NEVER Fake Trees/Columns/Railings/Steps with `DirectShape` / `OST_GenericModel`**: Always use **`revit_place_trees`**, **`revit_create_columns`**, **`revit_create_railing`**, **`revit_create_steps`**, **`revit_resolve_arch_family`** (16 China presets), or user-provided `.rfa` files via `revit_load_family`.
 - **Exact 3D Alignment for Custom Loadable `.rfa` Families**: External porch/gate/canopy/stair `.rfa` files often have off-center origins. Always inspect with `revit_inspect_rfa` (read `alignment_hint` & `overall_solid_bbox_mm`), then align with **`revit_place_furniture(snap={...})`** or **`revit_align_element(element_id=..., snap={...})`** for 0.0mm wall & ground alignment!
