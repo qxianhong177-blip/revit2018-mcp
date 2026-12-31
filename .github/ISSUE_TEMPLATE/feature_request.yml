@@ -1,0 +1,32 @@
+name: "💡 新功能 / 新工具建议"
+description: "希望支持更多 Revit 年份、机电管综、新构件积木、新 AI 客户端或导出格式"
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: "建议类型"
+      options:
+        - "建筑/结构新建模工具"
+        - "支持其他 Revit 版本（如 2020/2022/2024）"
+        - "弱模型（DeepSeek/DSH 等）防错优化"
+        - "安装与 AI 客户端自动配置"
+        - "出图、算量与竞赛交付能力"
+        - "其他"
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: "你在课程设计/考试/工作中遇到的痛点是什么？"
+      placeholder: "例如：做机电管综课设时需要自动布桥架和水管..."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: "你期望工具怎么工作？"
+      placeholder: "描述输入参数、期望在 Revit 里生成的效果或参考案例"
+    validations:
+      required: false

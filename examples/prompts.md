@@ -1,6 +1,21 @@
-# 大学生高频实战 Prompt 模板库（v5.0）
+# 大学生高频实战 Prompt 模板库（v5.1）
 
-把下面对应场景的提示词直接复制到已接入 `revit2018-bridge` 的 AI 客户端（**DeepSeek Harness `dsh` / Cursor / Claude Desktop / Cline / Antigravity**）中，把 `【...】` 替换成你自己的文件名或路径即可直接跑！
+把下面对应场景的提示词直接复制到已接入 `revit2018-bridge` 的 AI 客户端（**DeepSeek Harness `dsh` / Cursor / Claude Desktop / Cline / Trae / Cherry Studio / Antigravity**）中，把 `【...】` 替换成你自己的文件名或路径即可直接跑！
+
+---
+
+## 模板 0：60 秒首秀测试（刚装完 1 分钟跑出第一个带门窗的混凝土框架单间）
+
+> 适用场景：刚装完 MCP 第一次上手，验证 Revit 2018 连接、新建项目、结构柱/梁/板、墙体、门窗与出图全链路正常（适合任何模型，含 DeepSeek / 轻量模型）。
+
+```text
+请使用 revit2018-bridge 完成一次 60 秒快速测试：
+1. 调用 revit_health() 确认连接正常；如果当前没有打开项目，调用 revit_new_document() 新建一个空项目；
+2. 用 revit_create_levels_grids(cleanup_default_levels=true) 创建 1F(0mm) 与 RF(3600mm) 两道标高，以及 1/2 (X=0, 6000mm) 与 A/B (Y=0, 6000mm) 轴网；
+3. 用 revit_create_columns(structural=true) 在 4 个轴网交点建 400×400 框架柱，用 revit_create_beams 在 RF 建 4 道 250×500 围梁，用 revit_create_floor(structural=true) 建 1F 与 RF 楼板；
+4. 用 revit_create_walls 围合四面外墙，再通过 revit_resolve_arch_family(load=true) 载入一樘门和两扇窗并用 revit_place_openings 装在南墙和东墙上；
+5. 最后调用 revit_clash_check() 确认 0 碰撞，并用 revit_export_view 导出 {三维} 视图给我验收！
+```
 
 ---
 

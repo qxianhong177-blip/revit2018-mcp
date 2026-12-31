@@ -1,0 +1,33 @@
+name: "🎓 课程设计 / BIM 考题翻车求助"
+description: "用 AI 画某道 BIM 等级考试真题、CAD 翻模或土木毕设框架楼时画歪了，寻求提示词或 MCP 优化建议"
+title: "[Help] "
+labels: ["question"]
+body:
+  - type: input
+    id: scenario
+    attributes:
+      label: "应用场景"
+      placeholder: "例如：全国 BIM 二级建筑考试真题 / 土木混凝土课程设计 6 层教学楼 / CAD 平面翻模"
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: "使用的 AI 客户端与大模型"
+      placeholder: "例如：DeepSeek Harness (dsh) / Cursor + Claude"
+    validations:
+      required: true
+  - type: textarea
+    id: prompt_used
+    attributes:
+      label: "你发给 AI 的提示词"
+      placeholder: "贴一下你的提示词（或者写明用了 examples/prompts.md 里的哪个模板）"
+    validations:
+      required: true
+  - type: textarea
+    id: issue_detail
+    attributes:
+      label: "模型哪里翻车了？（可拖入 Revit 截图）"
+      description: "如果有 revit_audit_model() 或 revit_clash_check() 的输出也可以一起贴上来"
+    validations:
+      required: true

@@ -424,7 +424,83 @@ namespace Revit2018Bridge
             "Revit2018Bridge"
         };
 
-        public string GetName() { return "Revit2018Bridge v5.0 ExternalEventHandler"; }
+        public string GetName() { return "Revit2018Bridge v" + BridgeApp.BridgeVersion + " ExternalEventHandler"; }
+
+        private static void EnrichErrorResult(Document doc, string route, Dictionary<string, object> res)
+        {
+            if (res == null) return;
+            object okObj;
+            if (res.TryGetValue("ok", out okObj) && okObj is bool && (bool)okObj) return;
+            string err = "";
+            object errObj;
+            if (res.TryGetValue("error", out errObj) && errObj != null) err = errObj.ToString();
+            string errLow = err.ToLowerInvariant();
+
+            if (!res.ContainsKey("hint"))
+            {
+                if (errLow.Contains("no active document"))
+                {
+                    res["hint"] = "Revit 2018 当前没有打开项目文档（可能停留在起始页）。请先调用 revit_new_document() 新建项目，或调用 revit_open_document(path=...) 打开已有 .rvt 文件。";
+                }
+                else if (errLow.Contains("unknown route"))
+                {
+                    res["hint"] = "Revit 2018 已加载的插件 DLL 版本落后于当前 MCP 脚本。请关闭 Revit 2018，重新运行 install.bat 编译更新后再重启 Revit。";
+                }
+                else if (errLow.Contains("level") && (errLow.Contains("not found") || errLow.Contains("no matching")))
+                {
+                    res["hint"] = "指定的标高名称在当前模型中不存在。请从 available_levels 中选择精确名称，或先调用 revit_create_levels_grids 创建所需标高。";
+                }
+                else if (errLow.Contains("view") && errLow.Contains("not found"))
+                {
+                    res["hint"] = "指定的视图名称在当前模型中不存在。请从 available_views 中选择精确视图名（注意区分 FloorPlan 与 EngineeringPlan）。";
+                }
+                else if (errLow.Contains("symbol") && errLow.Contains("not found"))
+                {
+                    res["hint"] = "未找到对应的族类型 ID。请先调用 revit_resolve_arch_family(role=..., load=true) 或 revit_load_family(path=...) 载入族，并使用返回的 symbol_id。";
+                }
+                else if (errLow.Contains("rebar") || errLow.Contains("no host elements matched"))
+                {
+                    res["hint"] = "仅结构构件可配筋：框架柱需用 revit_create_columns(structural=true)，楼板需用 revit_create_floor(structural=true)，梁用 revit_create_beams，基础用 revit_create_foundations。";
+                }
+                else if (errLow.Contains("batch not found"))
+                {
+                    res["hint"] = "请调用 revit_list_batches() 查看当前文档中已有的批次 ID，或传入 batch_id='latest'。";
+                }
+                else if (errLow.Contains("not been saved"))
+                {
+                    res["hint"] = "新建项目尚未保存到磁盘，请先调用 revit_save(path=...) 保存一次后再创建快照。";
+                }
+            }
+
+            if (doc != null)
+            {
+                if (errLow.Contains("level") && !res.ContainsKey("available_levels"))
+                {
+                    try
+                    {
+                        var lvs = new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>()
+                            .OrderBy(l => l.Elevation)
+                            .Select(l => string.Format("{0} ({1:0}mm)", l.Name, RevitHelpers.ToMM(l.Elevation)))
+                            .ToList();
+                        res["available_levels"] = lvs;
+                    }
+                    catch { }
+                }
+                if (errLow.Contains("view") && !res.ContainsKey("available_views"))
+                {
+                    try
+                    {
+                        var vs = new FilteredElementCollector(doc).OfClass(typeof(View)).Cast<View>()
+                            .Where(v => !v.IsTemplate && v.CanBePrinted)
+                            .Take(30)
+                            .Select(v => string.Format("{0} [{1}]", v.Name, v.ViewType))
+                            .ToList();
+                        res["available_views"] = vs;
+                    }
+                    catch { }
+                }
+            }
+        }
 
         public void Execute(UIApplication uiapp)
         {
@@ -432,10 +508,12 @@ namespace Revit2018Bridge
             while (Queue.TryDequeue(out job))
             {
                 var sw = Stopwatch.StartNew();
+                Document doc = (uiapp != null && uiapp.ActiveUIDocument != null) ? uiapp.ActiveUIDocument.Document : null;
                 try
                 {
                     job.Result = Dispatch(uiapp, job.Route, job.Payload ?? new Dictionary<string, object>());
                     if (job.Result == null) job.Result = new Dictionary<string, object>();
+                    EnrichErrorResult(doc, job.Route, job.Result);
                     job.Result["duration_ms"] = Math.Round(sw.Elapsed.TotalMilliseconds, 1);
                 }
                 catch (Exception ex)
@@ -448,6 +526,7 @@ namespace Revit2018Bridge
                         { "traceback", ex.ToString() },
                         { "duration_ms", Math.Round(sw.Elapsed.TotalMilliseconds, 1) }
                     };
+                    EnrichErrorResult(doc, job.Route, job.Result);
                 }
                 finally
                 {
@@ -529,7 +608,7 @@ namespace Revit2018Bridge
             {
                 { "ok", true },
                 { "bridge", "Revit2018Bridge" },
-                { "version", "5.0.1" },
+                { "version", BridgeApp.BridgeVersion },
                 { "auth_enabled", true },
                 { "exec_cache_entries", _execCache.Count },
                 { "revit_version", uiapp.Application.VersionName },
@@ -1586,6 +1665,7 @@ namespace Revit2018Bridge
         private BridgeEventHandler _handler;
         private ExternalEvent _externalEvent;
         private string _authToken;
+        public const string BridgeVersion = "5.1.0";
         private const int Port = 48884;
 
         private static string LoadOrCreateAuthToken()
@@ -1633,7 +1713,7 @@ namespace Revit2018Bridge
                 _serverThread = new Thread(ListenLoop) { IsBackground = true, Name = "Revit2018Bridge_HTTP" };
                 _serverThread.Start();
 
-                WriteLog("Started Revit2018Bridge v5.0.0 (token-auth enabled) on http://127.0.0.1:" + Port + "/");
+                WriteLog("Started Revit2018Bridge v" + BridgeVersion + " (token-auth enabled) on http://127.0.0.1:" + Port + "/");
                 return Result.Succeeded;
             }
             catch (Exception ex)
@@ -1647,7 +1727,7 @@ namespace Revit2018Bridge
         {
             _running = false;
             try { if (_listener != null) _listener.Stop(); } catch { }
-            WriteLog("Stopped Revit2018Bridge v5.0.0.");
+            WriteLog("Stopped Revit2018Bridge v" + BridgeVersion + ".");
             return Result.Succeeded;
         }
 
@@ -1695,7 +1775,7 @@ namespace Revit2018Bridge
                         {
                             WriteHttpResponse(stream, 200, serializer.Serialize(new Dictionary<string, object>
                             {
-                                { "ok", true }, { "bridge", "Revit2018Bridge" }, { "version", "5.0.0" }, { "port", Port }, { "auth_required", true }
+                                { "ok", true }, { "bridge", "Revit2018Bridge" }, { "version", BridgeVersion }, { "port", Port }, { "auth_required", true }
                             }));
                             return;
                         }

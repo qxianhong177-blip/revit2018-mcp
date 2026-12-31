@@ -597,6 +597,7 @@ namespace Revit2018Bridge
             string batchId = MakeBatchId(payload, "copy_lv");
             bool adjustTop = GetBool(payload, "adjust_top_constraints", true);
             bool includeUpperBeams = GetBool(payload, "include_ceiling_beams", false);
+            bool dryRun = GetBool(payload, "dry_run", false);
 
             var reqCats = GetStringList(payload, "categories");
             if (reqCats.Count == 0)
@@ -735,6 +736,64 @@ namespace Revit2018Bridge
                 {
                     { "ok", false },
                     { "error", "No matching elements found on source_level '" + srcLv.Name + "'." }
+                };
+            }
+
+            // Validate target levels before starting any transaction (also powers dry_run preview)
+            var resolvedTargets = new List<Level>();
+            foreach (string tgtName in tgtLvNames)
+            {
+                Level tgtLv = RevitHelpers.GetLevel(doc, tgtName);
+                if (tgtLv == null)
+                    return new Dictionary<string, object> { { "ok", false }, { "error", "target_level not found: " + tgtName } };
+                if (tgtLv.Id.IntegerValue != srcLv.Id.IntegerValue)
+                    resolvedTargets.Add(tgtLv);
+            }
+            if (resolvedTargets.Count == 0)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "error", "All target_levels match source_level '" + srcLv.Name + "'; nothing to copy." }
+                };
+            }
+
+            if (dryRun)
+            {
+                var catCounts = new Dictionary<string, int>();
+                foreach (ElementId cid in copyGroupIds)
+                {
+                    Element se = doc.GetElement(cid);
+                    if (se == null) continue;
+                    string cn = (se.Category != null && !string.IsNullOrEmpty(se.Category.Name)) ? se.Category.Name : se.GetType().Name;
+                    catCounts[cn] = catCounts.ContainsKey(cn) ? (catCounts[cn] + 1) : 1;
+                }
+                if (srcBeams.Count > 0) catCounts["StructuralFraming(Beams)"] = srcBeams.Count;
+                var targetPlan = new List<object>();
+                foreach (Level tgtLv in resolvedTargets)
+                {
+                    int tgtIdx = sortedLevels.FindIndex(l => l.Id.IntegerValue == tgtLv.Id.IntegerValue);
+                    Level tgtNextLv = (tgtIdx >= 0 && tgtIdx + 1 < sortedLevels.Count) ? sortedLevels[tgtIdx + 1] : null;
+                    targetPlan.Add(new Dictionary<string, object>
+                    {
+                        { "target_level", tgtLv.Name },
+                        { "target_elevation_mm", RevitHelpers.ToMM(tgtLv.Elevation) },
+                        { "dz_mm", RevitHelpers.ToMM(tgtLv.Elevation - srcLv.Elevation) },
+                        { "top_rebind_level", (adjustTop && tgtNextLv != null) ? tgtNextLv.Name : null },
+                        { "would_copy_count", copyGroupIds.Count + srcBeams.Count }
+                    });
+                }
+                return new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "dry_run", true },
+                    { "source_level", srcLv.Name },
+                    { "source_elevation_mm", RevitHelpers.ToMM(srcLv.Elevation) },
+                    { "source_elements_per_level", copyGroupIds.Count + srcBeams.Count },
+                    { "source_by_category", catCounts },
+                    { "total_would_create", (copyGroupIds.Count + srcBeams.Count) * resolvedTargets.Count },
+                    { "target_plan", targetPlan },
+                    { "hint", "预览模式未复制任何构件。确认目标标高和数量无误后请传 dry_run=false 执行复制。" }
                 };
             }
 

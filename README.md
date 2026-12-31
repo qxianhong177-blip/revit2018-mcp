@@ -1,11 +1,12 @@
 # Revit 2018 Bridge MCP (`revit2018-bridge`)
 
 > **专为国内高校土木 / 建筑 / 工程造价 / BIM 专业大学生打造的开源 Revit 2018 MCP 服务**  
-> Zero-dependency C# Add-in + Python stdio MCP Server (`v5.0.1`, **48 Native Tools**) for **Autodesk Revit 2018** (.NET Framework 4.6)
+> Zero-dependency C# Add-in + Python stdio MCP Server (`v5.1.0`, **48 Native Tools**) for **Autodesk Revit 2018** (.NET Framework 4.6)
 
 [![Revit](https://img.shields.io/badge/Autodesk%20Revit-2018%20(x64)-0696D7?style=flat-square)](#)
 [![MCP](https://img.shields.io/badge/Protocol-MCP%20stdio-10B981?style=flat-square)](#)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Stdlib%20%2B%20csc.exe)-F59E0B?style=flat-square)](#)
+[![CI](https://img.shields.io/github/actions/workflow/status/qxianhong177-blip/revit2018-mcp/ci.yml?style=flat-square&label=CI)](https://github.com/qxianhong177-blip/revit2018-mcp/actions)
 [![Downloads](https://img.shields.io/github/downloads/qxianhong177-blip/revit2018-mcp/total?style=flat-square&label=Downloads&color=22C55E)](https://github.com/qxianhong177-blip/revit2018-mcp/releases/latest)
 [![Stars](https://img.shields.io/github/stars/qxianhong177-blip/revit2018-mcp?style=flat-square&color=EAB308)](https://github.com/qxianhong177-blip/revit2018-mcp/stargazers)
 [![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
@@ -67,7 +68,12 @@
 - **弱模型防呆护栏 + 真实几何自动纠偏（v3.1–v3.2）**：
   - **可载入族 0.0 mm 三维实体贴墙/贴地对齐**：`revit_align_element` 与 `revit_place_furniture` 按真实 3D 实体包围盒对齐 X/Y/Z，无视外部 `.rfa` 门廊/雨棚偏心原点；`revit_inspect_rfa` 自动给出原点偏移与外凸方向提示；
   - **MCP 自动上岗守则 + 13 项全模型体检**：连接即自动注入工程铁律，禁止用灰色 `DirectShape`/常规模型冒充树、柱、踏步；`revit_audit_model` 一键抓包**楼梯穿楼板未开洞**、**飘窗内凹反装**、**屋顶漏盖**、**悬空踏步**、**常规模型滥用**、**门窗缺编号**及**平面图零标注**；
-- **小白一键自动写入 AI 客户端配置（v4.0 新增）**：双击 `install.bat` 编译完插件后，自动探测本机的 **DeepSeek Harness (`dsh`) / Cursor / Claude Desktop**，按一下回车即可自动备份原配置并无痛写入 MCP 配置（不再手改 JSON/YAML！）；
+- **一键环境诊断 + 自动化测试 + 弱模型强护栏（v5.1.0 新增）**：
+  - **双击 `doctor.bat` 一键体检**（或 `python src/revit_cli.py doctor`）：自动核查 Revit 2018 目录、Python 是否为 Windows Store 空壳、`.addin`/DLL 状态、**Python MCP 与 Revit 已加载 DLL 版本是否一致**、端口 `48884`、Token 鉴权、`bridge.log` 报错与本地 AI 客户端配置（输出自动脱敏令牌，可直接复制贴进 Issue）；
+  - **弱模型参数前置校验 + 具体修复建议**：Python 端在请求 Revit 前完成零开销参数校验，自动抓出字段拼写错误（如把 `p0/p1` 写成 `start/end`、`x_mm` 写成 `x`）并直接告诉模型改成哪个键；C# 端遇到标高/视图/文档不存在时自动附带 `available_levels`、`available_views` 和中文 `hint`；
+  - **高危/大批量操作 `dry_run` 预览 + 可选精简工具集**：`revit_rollback_batch`、`revit_copy_level_elements`、`revit_create_rebar` 支持 `dry_run=true` 先预览影响范围再执行；支持 `--profile arch|civil|all`（按需精简工具数，减轻小上下文模型负担）；
+  - **零依赖自动化测试 + GitHub Actions CI + Release SHA-256 校验和**：全部 48 工具路由与 C# 路由自动对齐校验，杜绝“改一个工具坏另一个”。
+- **小白一键自动写入 6 大 AI 客户端配置（v4.0 → v5.1 升级）**：双击 `install.bat` 编译前会自动检测 `Revit.exe` 是否占锁，编译完自动探测本机的 **DeepSeek Harness (`dsh`) / Cursor / Claude Desktop / Cline (VS Code) / Trae / Cherry Studio**，按一下回车即可自动备份原配置并无痛写入 MCP 配置（含 Token 同步，不再手改 JSON/YAML！）；
 - **一键撤回与快照备份**：每次建模自动写入 `MCP:<batch_id>` 批次标签，画错直接 `revit_rollback_batch` 一键清空重来；大改前可 `revit_checkpoint` 一键留存时间戳备份；
 - **全原生编译 + 内存防泄漏 + 本地门锁**：全部 48 个内置工具均为 C# 原生路由（零动态编译内存泄漏），`/exec` 启用 SHA-256 编译缓存；本地端口内置 **`X-Bridge-Token` 鉴权 + 拒绝浏览器跨域 `Origin` 请求**。
 - **深度适配中国本土建筑/土木建模与 BIM 考试**：
@@ -85,7 +91,11 @@
 - Python 3.8+（建议官方安装包，避开 Windows Store 空壳）
 
 ### 第 1 步：下载安装压缩包或克隆仓库
-- **小白直接下载（推荐）**：前往右侧 [Releases 最新发行版](https://github.com/qxianhong177-blip/revit2018-mcp/releases/latest)，下载 **`revit2018-mcp-v5.0.1.zip`** 并解压到本地任意文件夹。
+- **小白直接下载（推荐）**：前往右侧 [Releases 最新发行版](https://github.com/qxianhong177-blip/revit2018-mcp/releases/latest)，下载 **`revit2018-mcp-v5.1.0.zip`** 并完整解压到本地任意文件夹（不要在压缩包预览界面里直接双击）。
+  - 可选校验压缩包完整性（与 Release 页 `SHA256SUMS.txt` 对比）：
+    ```powershell
+    Get-FileHash .\revit2018-mcp-v5.1.0.zip -Algorithm SHA256
+    ```
 - **使用 Git / AI Agent 自动拉取**：
   ```powershell
   git clone https://github.com/qxianhong177-blip/revit2018-mcp.git
@@ -93,9 +103,9 @@
   ```
 
 ### 第 2 步：一键安装（双击即可）
-请先**关闭正在运行的 Revit 2018**（防止 DLL 文件被占用），然后：
+请先**关闭正在运行的 Revit 2018**（防止 DLL 文件被占用；若忘了关闭，`install.ps1` 会自动检测并提醒你先保存退出），然后：
 
-- **最简单（推荐小白）**：直接鼠标双击根目录下的 **`install.bat`**，等待 3 秒自动编译注册完成，最后脚本会自动识别你电脑上已安装的 **DeepSeek Harness / Cursor / Claude Desktop**，按一下回车 **`Y`** 即可自动备份并写好配置！
+- **最简单（推荐小白）**：直接鼠标双击根目录下的 **`install.bat`**，等待 3 秒自动编译注册完成，最后脚本会自动识别你电脑上已安装的 **DeepSeek Harness / Cursor / Claude Desktop / Cline / Trae / Cherry Studio**，按一下回车 **`Y`** 即可自动备份并写好配置！
 - **命令行方式**（如需手动指定非常规 Revit 安装目录、全自动静默配置或先演练）：
   ```powershell
   # 默认自动探测安装（交互确认是否自动写客户端配置）
@@ -155,7 +165,23 @@
         startupTimeoutMs: 15000
 ```
 
-> **多语言 / 自定义族库路径**：默认自动按 `China → Chinese → US Metric → Generic → Libraries` 探测 `C:\ProgramData\Autodesk\RVT 2018\Libraries`。如果你的族库在其它盘符，在 `env` 中补充 `"REVIT_LIBRARY_ROOT": "D:\\RVT2018\\Libraries\\China"` 即可。
+> **多语言 / 自定义族库路径**：默认自动按 `China → Chinese → US Metric → Generic → Libraries` 探测 `C:\ProgramData\Autodesk\RVT 2018\Libraries`。如果你的族库在其它盘符，在 `env` 中补充 `"REVIT_LIBRARY_ROOT": "D:\\RVT2018\\Libraries\\China"` 即可。  
+> **轻量模型省 Token 模式（可选）**：如果客户端上下文较紧，可在 `args` 里追加 `"--profile", "arch"`（仅建筑/BIM 考证工具）或 `"--profile", "civil"`（仅土木框架/配筋工具），默认 `"all"` 暴露全部 48 个工具。
+
+### 第 4 步（推荐）：1 秒体检 + 60 秒跑出你的第一个模型！
+1. 启动 Revit 2018 后，双击根目录 **`doctor.bat`**（或在终端运行 `python src\revit_cli.py doctor`），确认全绿 `PASS`（自动核对版本、端口、令牌与客户端配置）。
+2. 打开你接入的 AI 客户端（DeepSeek Harness / Cursor / Claude 等），直接复制下面这段**60 秒首秀测试提示词**发给 AI：
+
+```text
+请使用 revit2018-bridge 完成一次 60 秒快速测试：
+1. 调用 revit_health() 确认连接正常；如果当前没有打开项目，调用 revit_new_document() 新建一个空项目；
+2. 用 revit_create_levels_grids(cleanup_default_levels=true) 创建 1F(0mm) 与 RF(3600mm) 两道标高，以及 1/2 (X=0, 6000mm) 与 A/B (Y=0, 6000mm) 轴网；
+3. 用 revit_create_columns(structural=true) 在 4 个轴网交点建 400×400 框架柱，用 revit_create_beams 在 RF 建 4 道 250×500 围梁，用 revit_create_floor(structural=true) 建 1F 与 RF 楼板；
+4. 用 revit_create_walls 围合四面外墙，再载入一樘门和两扇窗用 revit_place_openings 装在南墙和东墙上；
+5. 最后调用 revit_clash_check() 确认 0 碰撞，并用 revit_export_view 导出 {三维} 视图给我验收！
+```
+
+> 更多大作业/考证/毕设级模板见 [examples/prompts.md](examples/prompts.md)（共 7 套：含 60 秒首秀、看 PDF 建别墅、**CAD 双墙/矩形柱傻瓜翻模**、13 项体检修复、出图布图、5 层框架教学楼与 **16G101 平法真三维配筋**）。
 
 ### 一键卸载
 关闭 Revit 2018 后，直接双击 **`uninstall.bat`**（或在 PowerShell 中运行 `powershell -ExecutionPolicy Bypass -File .\uninstall.ps1`）。
@@ -215,21 +241,39 @@
 | | `revit_switch_view` | 切换 Revit 活动视图（精确区分 `FloorPlan` 与 `EngineeringPlan`） |
 | | `revit_save` | 静默保存或另存为当前 `.rvt` 文档 |
 
-> - 大学生开箱即用提示词模板见 [examples/prompts.md](examples/prompts.md)（含看 PDF 建模、**CAD 双墙/矩形柱傻瓜自动翻模**、13 项体检修复、一键出图、土木多层框架教学楼毕设、**16G101 平法 10 秒配真三维钢筋** 6 套黄金模板）！
-> - AI 工程建模避坑规范见 [docs/PLAYBOOK.md](docs/PLAYBOOK.md)（v5.0 已通过 MCP `instructions` 自动下发核心铁律）。
+> - 大学生开箱即用提示词模板见 [examples/prompts.md](examples/prompts.md)（含 60 秒首秀、看 PDF 建模、**CAD 双墙/矩形柱傻瓜自动翻模**、13 项体检修复、一键出图、土木多层框架教学楼毕设、**16G101 平法 10 秒配真三维钢筋** 7 套黄金模板）！
+> - AI 工程建模避坑规范见 [docs/PLAYBOOK.md](docs/PLAYBOOK.md)（v5.1 已通过 MCP `instructions` 自动下发核心铁律）。
 
 ---
 
 ## 常见问题排查（FAQ）
 
+> **最快排查方式**：先双击根目录 **`doctor.bat`**（或执行 `python src\revit_cli.py doctor`），工具会一次性检测 Revit 2018、Python、DLL 版本一致性、端口 `48884`、Token 鉴权、日志报错与 AI 客户端配置；若仍需提 Issue，可直接粘贴其输出（令牌已自动脱敏）。
+
 1. **`Bridge unreachable at http://127.0.0.1:48884`**
    - 确认 Revit 2018 已经启动，且首次启动时在安全提示框点了 **“总是加载”**；
    - 查看 `%LOCALAPPDATA%\Revit2018Bridge\bridge.log` 确认监听日志；
    - 如果公司/学校电脑开了全局代理，本 MCP 已内置 `ProxyHandler({})` 绕过本地回环代理，无需关闭代理。
-2. **编译 `install.ps1` 报错“无法写入 DLL”**
+2. **`Unknown route` 或 `version_mismatch: true`**
+   - 说明你更新了 Python 脚本，但 Revit 2018 里加载的还是旧版本 DLL。请先关闭 Revit 2018，重新双击 **`install.bat`** 编译最新 DLL，再重启 Revit 2018。
+3. **编译 `install.ps1` 报错“无法写入 DLL”**
    - Revit 2018 运行时会锁定已加载的 DLL，请先完全关闭 Revit 2018 再重新运行 `.\install.ps1`。
-3. **搜索不到中国族库（`library_exists: false`）**
+4. **搜索不到中国族库（`library_exists: false`）**
    - 检查本机是否安装了 Revit 2018 Content 族库，或在 MCP 配置的 `"env"` 中手动设置 `"REVIT_LIBRARY_ROOT"` 指向你的 `.rfa` 根目录。
+5. **Revit 2018 一启动就在许可阶段闪退（`0xc0000005` / `adlmint_libFNP.dll`）**
+   - 这通常是 Windows 勾选了 **“Beta 版：使用 Unicode UTF-8 提供全球语言支持”** 且计算机名含中文，触发了 Revit 2018 老版授权模块缓冲区 Bug（与本插件无关）。按 `Win+R` 运行 `intl.cpl` → **管理** → **更改系统区域设置** → 取消勾选 UTF-8 Beta（或把电脑名改为纯英文）并重启电脑即可解决；`doctor.bat` 也会自动检测并预警此项。
+
+---
+
+## 开发者自测与打包
+
+```powershell
+# 运行零依赖 Python 自动化测试（校验 48 工具/路由一致性、参数校验、客户端配置与诊断模块）
+python -m unittest discover -s tests -p "test_*.py" -v
+
+# 打包带 SHA256SUMS.txt 校验和的 Release 压缩包（输出到 dist/）
+powershell -ExecutionPolicy Bypass -File .\scripts\build_release.ps1
+```
 
 ---
 

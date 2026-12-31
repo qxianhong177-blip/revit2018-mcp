@@ -1,0 +1,50 @@
+name: "🐛 报错反馈 / Bug 报告"
+description: "安装失败、连不上 Revit 2018、工具报错或生成的构件位置/几何不对"
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前建议先双击根目录的 **`doctor.bat`**（或在终端运行 `python src/revit_cli.py doctor`），把诊断结果贴在下面（令牌已自动脱敏），能帮我们 10 倍提速定位问题。
+  - type: input
+    id: client
+    attributes:
+      label: "你使用的 AI 客户端与模型"
+      description: "例如：DeepSeek Harness (dsh) + deepseek-chat / Cursor / Claude Desktop / Cline / Antigravity"
+      placeholder: "DeepSeek Harness (dsh) / Cursor ..."
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: "Revit 2018 Bridge MCP 版本"
+      placeholder: "v5.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: "doctor.bat 一键诊断输出"
+      description: "直接粘贴 doctor.bat 输出内容（如果无法运行，请说明现象）"
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: "问题描述与复现步骤"
+      description: "你发了什么提示词、调用了哪个工具、实际发生了什么、预期是什么？"
+      placeholder: |
+        1. 我调用了 / 让 AI 执行了：
+        2. 报错信息或异常现象：
+        3. 预期结果：
+    validations:
+      required: true
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: "截图 / 报错 JSON（可选）"
+      description: "可直接把 Revit 视图截图或报错 JSON 拖到输入框中"
+    validations:
+      required: false

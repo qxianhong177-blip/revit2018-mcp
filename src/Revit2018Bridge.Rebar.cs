@@ -810,6 +810,7 @@ namespace Revit2018Bridge
             string batchId = MakeBatchId(payload, "rebar");
             string pingfa = GetString(payload, "pingfa", null);
             bool replaceExisting = GetBool(payload, "replace_existing", false);
+            bool dryRun = GetBool(payload, "dry_run", false);
             string targetCat = (GetString(payload, "target_category", null) ?? "").Trim().ToLowerInvariant();
             string filterLevel = GetString(payload, "level", null);
             string filterTypeMark = GetString(payload, "type_mark", null);
@@ -834,6 +835,8 @@ namespace Revit2018Bridge
             var sortedLevels = new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>()
                 .OrderBy(l => l.Elevation).ToList();
             Level lvFilter = !string.IsNullOrEmpty(filterLevel) ? RevitHelpers.GetLevel(doc, filterLevel) : null;
+            if (!string.IsNullOrEmpty(filterLevel) && lvFilter == null)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "Level not found: " + filterLevel } };
 
             if (hostIds.Count > 0)
             {
@@ -876,6 +879,71 @@ namespace Revit2018Bridge
 
             if (hosts.Count == 0)
                 return new Dictionary<string, object> { { "ok", false }, { "error", "No host elements matched. Pass host_id, host_ids=[...], or target_category='beams'|'columns'|'foundations'|'floors'." } };
+
+            if (dryRun)
+            {
+                var validHostPreview = new List<object>();
+                var invalidHostPreview = new List<string>();
+                int existingRebarCount = 0;
+                foreach (Element host in hosts)
+                {
+                    bool isFloor = host is Floor;
+                    bool valid = RebarHostData.IsValidHost(host) || isFloor;
+                    string catNm = host.Category != null ? host.Category.Name : host.GetType().Name;
+                    if (!valid)
+                    {
+                        invalidHostPreview.Add(string.Format("#{0} ({1}) 非有效混凝土钢筋宿主", host.Id.IntegerValue, catNm));
+                        continue;
+                    }
+                    if (RebarHostData.IsValidHost(host))
+                    {
+                        try
+                        {
+                            RebarHostData rhd = RebarHostData.GetRebarHostData(host);
+                            if (rhd != null) existingRebarCount += rhd.GetRebarsInHost().Count;
+                        }
+                        catch { }
+                    }
+                    if (validHostPreview.Count < 25)
+                    {
+                        validHostPreview.Add(new Dictionary<string, object>
+                        {
+                            { "id", host.Id.IntegerValue },
+                            { "category", catNm },
+                            { "name", host.Name }
+                        });
+                    }
+                }
+                var parsedSpec = new Dictionary<string, object>
+                {
+                    { "raw_pingfa", spec.RawPingfa },
+                    { "cover_mm", spec.CoverMm },
+                    { "top_count", spec.TopCount }, { "top_dia_mm", spec.TopDiaMm },
+                    { "bottom_count", spec.BottomCount }, { "bottom_dia_mm", spec.BottomDiaMm },
+                    { "waist_count", spec.WaistCount }, { "waist_dia_mm", spec.WaistDiaMm },
+                    { "total_count", spec.TotalCount }, { "main_dia_mm", spec.MainDiaMm },
+                    { "stirrup_dia_mm", spec.StirrupDiaMm },
+                    { "stirrup_dense_spacing_mm", spec.StirrupDenseMm },
+                    { "stirrup_normal_spacing_mm", spec.StirrupNormalMm },
+                    { "stirrup_hooks", spec.UseStirrupHooks },
+                    { "x_dia_mm", spec.XDiaMm }, { "x_spacing_mm", spec.XSpacingMm },
+                    { "y_dia_mm", spec.YDiaMm }, { "y_spacing_mm", spec.YSpacingMm },
+                    { "top_mesh", spec.TopMesh }
+                };
+                return new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "dry_run", true },
+                    { "matched_hosts_count", hosts.Count },
+                    { "valid_hosts_count", hosts.Count - invalidHostPreview.Count },
+                    { "invalid_hosts", invalidHostPreview },
+                    { "existing_rebar_sets_in_hosts", existingRebarCount },
+                    { "replace_existing", replaceExisting },
+                    { "parsed_spec", parsedSpec },
+                    { "hosts_preview", validHostPreview },
+                    { "hint", "预览模式未生成任何钢筋。核对 parsed_spec 与 valid_hosts_count 无误后请传 dry_run=false 正式配筋。" }
+                };
+            }
 
             var views3d = new FilteredElementCollector(doc).OfClass(typeof(View3D)).Cast<View3D>().Where(v => !v.IsTemplate).ToList();
             bool hasDedicatedRebar3d = views3d.Any(v => IsDedicatedRebarView(v.Name));

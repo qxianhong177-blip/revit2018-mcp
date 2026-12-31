@@ -1,11 +1,15 @@
 # -*- coding: utf-8 -*-
-"""CLI client v5.0 for Revit2018Bridge (http://127.0.0.1:48884)."""
+"""CLI client v5.1.0 for Revit2018Bridge (http://127.0.0.1:48884)."""
 import argparse
 import json
 import os
 import sys
 import urllib.error
 import urllib.request
+
+SRC_DIR = os.path.dirname(os.path.abspath(__file__))
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
 
 BASE_URL = (os.environ.get("REVIT_BRIDGE_URL") or "http://127.0.0.1:48884").rstrip("/")
 
@@ -61,8 +65,11 @@ def main():
     except Exception:
         pass
 
-    p = argparse.ArgumentParser(description="Revit2018Bridge CLI v5.0")
+    p = argparse.ArgumentParser(description="Revit2018Bridge CLI v5.1.0")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    pdoc = sub.add_parser("doctor", help="Run full one-click environment, DLL, token & client diagnostics")
+    pdoc.add_argument("--json", action="store_true", help="Output JSON diagnostics")
 
     sub.add_parser("ping")
     sub.add_parser("health")
@@ -78,6 +85,7 @@ def main():
     prb2.add_argument("--host-id", type=int, default=-1)
     prb2.add_argument("--category", default=None)
     prb2.add_argument("--level", default=None)
+    prb2.add_argument("--dry-run", action="store_true")
 
     pnew = sub.add_parser("new_doc")
     pnew.add_argument("--path", default=None)
@@ -121,10 +129,19 @@ def main():
     sub.add_parser("batches")
     prb = sub.add_parser("rollback")
     prb.add_argument("--batch", default="latest")
+    prb.add_argument("--dry-run", action="store_true")
     pcp = sub.add_parser("checkpoint")
     pcp.add_argument("--label", default="checkpoint")
 
     args = p.parse_args()
+    if args.cmd == "doctor":
+        import revit_doctor
+        rep = revit_doctor.run_diagnostics(base_url=BASE_URL)
+        if args.json:
+            print(json.dumps(rep, ensure_ascii=False, indent=2))
+        else:
+            print(revit_doctor.format_report_text(rep))
+        sys.exit(0 if rep.get("ok") else 1)
     if args.cmd == "ping":
         res = call_bridge("/ping")
     elif args.cmd == "health":
@@ -146,6 +163,7 @@ def main():
         if args.host_id > 0: payload["host_id"] = args.host_id
         if args.category: payload["target_category"] = args.category
         if args.level: payload["level"] = args.level
+        if args.dry_run: payload["dry_run"] = True
         res = call_bridge("/create_rebar", payload, timeout=120)
     elif args.cmd == "new_doc":
         payload = {}
@@ -193,7 +211,9 @@ def main():
     elif args.cmd == "batches":
         res = call_bridge("/list_batches")
     elif args.cmd == "rollback":
-        res = call_bridge("/rollback_batch", {"batch_id": args.batch})
+        payload = {"batch_id": args.batch}
+        if args.dry_run: payload["dry_run"] = True
+        res = call_bridge("/rollback_batch", payload)
     elif args.cmd == "checkpoint":
         res = call_bridge("/checkpoint", {"label": args.label}, timeout=90)
     else:

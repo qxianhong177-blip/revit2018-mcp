@@ -22,6 +22,7 @@ venv/
 tmp/
 temp/
 exports/
+dist/
 
 # OS & Editors
 .DS_Store

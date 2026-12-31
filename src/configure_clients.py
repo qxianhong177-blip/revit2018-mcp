@@ -1,5 +1,14 @@
 # -*- coding: utf-8 -*-
-"""Zero-dependency auto-configurator for Revit 2018 Bridge MCP clients (DSH / Cursor / Claude Desktop)."""
+"""Zero-dependency auto-configurator & inspector for Revit 2018 Bridge MCP clients.
+
+Supports:
+  - DeepSeek Harness (dsh)
+  - Cursor
+  - Claude Desktop
+  - Cline (VS Code extension)
+  - Trae / Trae CN
+  - Cherry Studio (if mcp.json present)
+"""
 import argparse
 import datetime
 import json
@@ -53,33 +62,41 @@ def upsert_json_client(cfg_path, py_exe, mcp_py, token, dry_run=False):
     return f"[OK] Configured {cfg_path} (backup saved if file existed)"
 
 
-def upsert_dsh_yaml(cfg_path, py_exe, mcp_py, dry_run=False):
+def _format_dsh_entry(indent, py_esc, mcp_esc, token=""):
+    lines = [
+        f"{indent}revit2018-bridge:",
+        f"{indent}  enabled: true",
+        f"{indent}  transport: stdio",
+        f'{indent}  command: "{py_esc}"',
+        f"{indent}  args:",
+        f'{indent}    - "{mcp_esc}"',
+        f"{indent}  env:",
+        f'{indent}    REVIT_BRIDGE_URL: "http://127.0.0.1:48884"',
+    ]
+    if token:
+        lines.append(f'{indent}    REVIT_BRIDGE_TOKEN: "{token}"')
+    lines.extend([
+        f"{indent}  toolCallTimeoutMs: 120000",
+        f"{indent}  startupTimeoutMs: 15000",
+    ])
+    return "\n".join(lines)
+
+
+def upsert_dsh_yaml(cfg_path, py_exe, mcp_py, token="", dry_run=False):
     if dry_run:
         return f"[DryRun] Would configure revit2018-bridge in {cfg_path}"
     os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
     py_esc = py_exe.replace("\\", "\\\\")
     mcp_esc = mcp_py.replace("\\", "\\\\")
-    server_block = (
-        "      revit2018-bridge:\n"
-        "        enabled: true\n"
-        "        transport: stdio\n"
-        f'        command: "{py_esc}"\n'
-        "        args:\n"
-        f'          - "{mcp_esc}"\n'
-        "        env:\n"
-        '          REVIT_BRIDGE_URL: "http://127.0.0.1:48884"\n'
-        "        toolCallTimeoutMs: 120000\n"
-        "        startupTimeoutMs: 15000\n"
-    )
 
     if not os.path.isfile(cfg_path):
         full = (
-            "plugins:\n"
-            "  - id: mcp-manager\n"
-            '    name: "@deepseek-ai/dsh-mcp-manager"\n'
-            "    config:\n"
-            "      servers:\n"
-            + server_block
+            "- id: mcp-manager\n"
+            '  name: "@deepseek-ai/dsh-mcp-manager"\n'
+            "  config:\n"
+            "    servers:\n"
+            + _format_dsh_entry("      ", py_esc, mcp_esc, token)
+            + "\n"
         )
         with open(cfg_path, "w", encoding="utf-8", newline="\n") as f:
             f.write(full)
@@ -89,88 +106,64 @@ def upsert_dsh_yaml(cfg_path, py_exe, mcp_py, dry_run=False):
     with open(cfg_path, "r", encoding="utf-8-sig") as f:
         text = f.read()
 
-    # Case 1: revit2018-bridge already configured -> update command & args cleanly
-    if re.search(r"^\s+revit2018-bridge\s*:", text, flags=re.MULTILINE):
-        m = re.search(r"^([ \t]+)revit2018-bridge\s*:\s*$", text, flags=re.MULTILINE)
-        if m:
-            indent = m.group(1)
-            start = m.start()
-            rest = text[m.end():]
-            # Find end of this server block (next line with <= len(indent) spaces and non-blank)
-            end_rel = len(rest)
-            for lm in re.finditer(r"\n([ \t]*)\S", rest):
-                if len(lm.group(1)) <= len(indent):
-                    end_rel = lm.start()
-                    break
-            reindented = (
-                f"{indent}revit2018-bridge:\n"
-                f"{indent}  enabled: true\n"
-                f"{indent}  transport: stdio\n"
-                f'{indent}  command: "{py_esc}"\n'
-                f"{indent}  args:\n"
-                f'{indent}    - "{mcp_esc}"\n'
-                f"{indent}  env:\n"
-                f'{indent}    REVIT_BRIDGE_URL: "http://127.0.0.1:48884"\n'
-                f"{indent}  toolCallTimeoutMs: 120000\n"
-                f"{indent}  startupTimeoutMs: 15000"
-            )
-            new_text = text[:start] + reindented + rest[end_rel:]
-            with open(cfg_path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(new_text)
-            return f"[OK] Updated existing revit2018-bridge entry in {cfg_path}"
+    # Case 1: revit2018-bridge already configured -> update cleanly in-place
+    m = re.search(r"^([ \t]+)revit2018-bridge\s*:[ \t]*$", text, flags=re.MULTILINE)
+    if m:
+        indent = m.group(1)
+        start = m.start()
+        rest = text[m.end():]
+        end_rel = len(rest)
+        for lm in re.finditer(r"\n([ \t]*)\S", rest):
+            if len(lm.group(1)) <= len(indent):
+                end_rel = lm.start()
+                break
+        reindented = _format_dsh_entry(indent, py_esc, mcp_esc, token)
+        new_text = text[:start] + reindented + rest[end_rel:]
+        with open(cfg_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(new_text)
+        return f"[OK] Updated existing revit2018-bridge entry in {cfg_path}"
 
     # Case 2: mcp-manager has a servers: section
-    sm = re.search(r"^([ \t]+)servers\s*:\s*$", text, flags=re.MULTILINE)
+    sm = re.search(r"^([ \t]+)servers\s*:[ \t]*$", text, flags=re.MULTILINE)
     if sm:
         indent = sm.group(1) + "  "
-        ins = (
-            f"\n{indent}revit2018-bridge:\n"
-            f"{indent}  enabled: true\n"
-            f"{indent}  transport: stdio\n"
-            f'{indent}  command: "{py_esc}"\n'
-            f"{indent}  args:\n"
-            f'{indent}    - "{mcp_esc}"\n'
-            f"{indent}  env:\n"
-            f'{indent}    REVIT_BRIDGE_URL: "http://127.0.0.1:48884"\n'
-            f"{indent}  toolCallTimeoutMs: 120000\n"
-            f"{indent}  startupTimeoutMs: 15000"
-        )
+        ins = "\n" + _format_dsh_entry(indent, py_esc, mcp_esc, token)
         new_text = text[:sm.end()] + ins + text[sm.end():]
         with open(cfg_path, "w", encoding="utf-8", newline="\n") as f:
             f.write(new_text)
         return f"[OK] Added revit2018-bridge to existing mcp-manager servers in {cfg_path}"
 
-    # Case 3: append mcp-manager plugin block under plugins: (or at EOF)
-    pm = re.search(r"^plugins\s*:\s*$", text, flags=re.MULTILINE)
-    plugin_block = (
-        "\n  - id: mcp-manager\n"
-        '    name: "@deepseek-ai/dsh-mcp-manager"\n'
-        "    config:\n"
-        "      servers:\n"
-        "        revit2018-bridge:\n"
-        "          enabled: true\n"
-        "          transport: stdio\n"
-        f'          command: "{py_esc}"\n'
-        "          args:\n"
-        f'            - "{mcp_esc}"\n'
-        "          env:\n"
-        '            REVIT_BRIDGE_URL: "http://127.0.0.1:48884"\n'
-        "          toolCallTimeoutMs: 120000\n"
-        "          startupTimeoutMs: 15000\n"
-    )
+    # Case 3: append mcp-manager plugin block under plugins: (if present) or top-level YAML array (DSH default)
+    pm = re.search(r"^plugins\s*:[ \t]*$", text, flags=re.MULTILINE)
     if pm:
+        plugin_block = (
+            "\n  - id: mcp-manager\n"
+            '    name: "@deepseek-ai/dsh-mcp-manager"\n'
+            "    config:\n"
+            "      servers:\n"
+            + _format_dsh_entry("        ", py_esc, mcp_esc, token)
+            + "\n"
+        )
         new_text = text[:pm.end()] + plugin_block + text[pm.end():]
     else:
         sep = "" if text.endswith("\n") else "\n"
-        new_text = text + sep + "plugins:" + plugin_block
+        top_block = (
+            "- id: mcp-manager\n"
+            '  name: "@deepseek-ai/dsh-mcp-manager"\n'
+            "  config:\n"
+            "    servers:\n"
+            + _format_dsh_entry("      ", py_esc, mcp_esc, token)
+            + "\n"
+        )
+        new_text = text + sep + top_block
     with open(cfg_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(new_text)
     return f"[OK] Appended mcp-manager + revit2018-bridge to {cfg_path}"
 
 
-def detect_clients():
-    home = os.path.expanduser("~")
-    appdata = os.environ.get("APPDATA") or ""
+def detect_clients(home=None, appdata=None):
+    home = home if home is not None else os.path.expanduser("~")
+    appdata = appdata if appdata is not None else (os.environ.get("APPDATA") or "")
     found = []
 
     dsh_dir = os.path.join(home, ".dsh")
@@ -186,7 +179,93 @@ def detect_clients():
         if os.path.isdir(claude_dir):
             found.append(("Claude Desktop", "json", os.path.join(claude_dir, "claude_desktop_config.json")))
 
+        cline_dir = os.path.join(appdata, "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "settings")
+        if os.path.isdir(cline_dir):
+            found.append(("Cline (VS Code)", "json", os.path.join(cline_dir, "cline_mcp_settings.json")))
+
+        for trae_name in ("Trae", "Trae CN"):
+            trae_dir = os.path.join(appdata, trae_name, "User")
+            if os.path.isdir(trae_dir):
+                found.append((trae_name, "json", os.path.join(trae_dir, "mcp.json")))
+
+        cherry_dir = os.path.join(appdata, "CherryStudio")
+        cherry_cfg = os.path.join(cherry_dir, "mcp.json")
+        if os.path.isfile(cherry_cfg):
+            found.append(("Cherry Studio", "json", cherry_cfg))
+
     return found
+
+
+def inspect_client_configs(expected_mcp_py=None, home=None, appdata=None):
+    """Read-only inspection of detected AI client MCP configs (used by revit_doctor.py)."""
+    exp_norm = os.path.normcase(os.path.abspath(expected_mcp_py)) if expected_mcp_py else None
+    results = []
+    for name, kind, path in detect_clients(home=home, appdata=appdata):
+        entry = {"name": name, "kind": kind, "path": path, "exists": os.path.isfile(path), "configured": False, "issues": []}
+        if not os.path.isfile(path):
+            results.append(entry)
+            continue
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                raw = f.read()
+        except Exception as e:
+            entry["issues"].append(f"无法读取配置文件: {e}")
+            results.append(entry)
+            continue
+
+        if kind == "json":
+            try:
+                data = json.loads(raw) if raw.strip() else {}
+                srv = (data.get("mcpServers") or {}).get("revit2018-bridge")
+                if isinstance(srv, dict):
+                    entry["configured"] = True
+                    cmd = str(srv.get("command") or "")
+                    args = srv.get("args") or []
+                    mcp_arg = str(args[0]) if isinstance(args, list) and args else ""
+                    if cmd and "windowsapps" in cmd.lower():
+                        entry["issues"].append("command 指向 Windows Store Python 空壳")
+                    elif cmd and os.path.sep in cmd and not os.path.isfile(cmd):
+                        entry["issues"].append(f"Python 不存在: {cmd}")
+                    if mcp_arg:
+                        if not os.path.isfile(mcp_arg):
+                            entry["issues"].append(f"MCP 脚本不存在: {mcp_arg}")
+                        elif exp_norm and os.path.normcase(os.path.abspath(mcp_arg)) != exp_norm:
+                            entry["issues"].append(f"指向其他目录的旧脚本: {mcp_arg}")
+                    else:
+                        entry["issues"].append("缺少 revit2018_mcp.py 启动参数")
+            except Exception as e:
+                entry["issues"].append(f"JSON 格式无效: {e}")
+        else:
+            if re.search(r"^\s+revit2018-bridge\s*:", raw, flags=re.MULTILINE):
+                entry["configured"] = True
+                m_block = re.search(r"^([ \t]+)revit2018-bridge\s*:\s*$([\s\S]*)", raw, flags=re.MULTILINE)
+                if m_block:
+                    indent = m_block.group(1)
+                    rest = m_block.group(2)
+                    end_rel = len(rest)
+                    for lm in re.finditer(r"\n([ \t]*)\S", rest):
+                        if len(lm.group(1)) <= len(indent):
+                            end_rel = lm.start()
+                            break
+                    block = rest[:end_rel]
+                    # Unfold YAML double-quoted backslash-newline continuations (e.g. js-yaml 80-col wrapping)
+                    block = re.sub(r"\\[ \t]*\r?\n[ \t]*", "", block)
+                    cm = re.search(r'command\s*:\s*["\']?([^"\'\r\n]+)["\']?', block)
+                    am = re.search(r'-\s*["\']?([^"\'\r\n]*revit2018_mcp\.py)["\']?', block)
+                    if cm:
+                        cmd = cm.group(1).replace("\\\\", "\\").strip()
+                        if "windowsapps" in cmd.lower():
+                            entry["issues"].append("command 指向 Windows Store Python 空壳")
+                        elif os.path.sep in cmd and not os.path.isfile(cmd):
+                            entry["issues"].append(f"Python 不存在: {cmd}")
+                    if am:
+                        mcp_arg = am.group(1).replace("\\\\", "\\").strip()
+                        if not os.path.isfile(mcp_arg):
+                            entry["issues"].append(f"MCP 脚本不存在: {mcp_arg}")
+                        elif exp_norm and os.path.normcase(os.path.abspath(mcp_arg)) != exp_norm:
+                            entry["issues"].append(f"指向其他目录的旧脚本: {mcp_arg}")
+        results.append(entry)
+    return results
 
 
 def main():
@@ -216,7 +295,7 @@ def main():
         if kind == "json":
             msg = upsert_json_client(path, args.python, args.mcp, args.token, dry_run=args.dry_run)
         else:
-            msg = upsert_dsh_yaml(path, args.python, args.mcp, dry_run=args.dry_run)
+            msg = upsert_dsh_yaml(path, args.python, args.mcp, token=args.token, dry_run=args.dry_run)
         print(f"{name}: {msg}")
     return 0
 

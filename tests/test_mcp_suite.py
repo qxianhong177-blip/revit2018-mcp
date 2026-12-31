@@ -1,0 +1,512 @@
+# -*- coding: utf-8 -*-
+"""Zero-dependency automated test suite for Revit 2018 Bridge MCP v5.1.0."""
+import http.server
+import json
+import os
+import re
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC_DIR = os.path.join(REPO_ROOT, "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+import configure_clients as cfg_mod
+import revit2018_mcp as mcp_mod
+import revit_doctor as doc_mod
+
+
+class _MockBridgeServer:
+    """Ephemeral local HTTP server simulating Revit2018Bridge for offline tests."""
+
+    def __init__(self, expected_token="testtoken0123456789abcdef0123456", bridge_version=None):
+        self.expected_token = expected_token
+        self.bridge_version = bridge_version or mcp_mod.SERVER_INFO["version"]
+        self.requests = []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _handle(self, method):
+                length = int(self.headers.get("Content-Length") or 0)
+                body_raw = self.rfile.read(length).decode("utf-8") if length > 0 else ""
+                payload = json.loads(body_raw) if body_raw.strip() else None
+                route = self.path.split("?")[0].rstrip("/") or "/health"
+                tok = self.headers.get("X-Bridge-Token") or ""
+                outer.requests.append({"method": method, "route": route, "token": tok, "payload": payload})
+
+                if route == "/ping":
+                    self._send(200, {
+                        "ok": True,
+                        "bridge": "Revit2018Bridge",
+                        "version": outer.bridge_version,
+                        "port": outer.port,
+                        "auth_required": True,
+                    })
+                    return
+
+                if outer.expected_token and tok != outer.expected_token:
+                    self._send(401, {"ok": False, "error": "Unauthorized: invalid token"})
+                    return
+
+                if route == "/health":
+                    self._send(200, {
+                        "ok": True,
+                        "bridge": "Revit2018Bridge",
+                        "version": outer.bridge_version,
+                        "auth_enabled": True,
+                        "revit_version": "Autodesk Revit 2018",
+                        "revit_build": "20180329_1100(x64)",
+                        "has_document": True,
+                        "doc_title": "MockProject",
+                    })
+                    return
+
+                self._send(200, {"ok": True, "route": route, "echo": payload})
+
+            def do_GET(self):
+                self._handle("GET")
+
+            def do_POST(self):
+                self._handle("POST")
+
+        self.httpd = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        self.port = self.httpd.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class TestParityAndVersions(unittest.TestCase):
+    def test_tool_count_and_schema_completeness(self):
+        self.assertEqual(len(mcp_mod.TOOLS), 48)
+        names = [t["name"] for t in mcp_mod.TOOLS]
+        self.assertEqual(len(names), len(set(names)), "Duplicate tool names found")
+
+        loose_object_arrays = []
+        for t in mcp_mod.TOOLS:
+            schema = t["inputSchema"]
+            self.assertEqual(schema.get("type"), "object")
+            for k, prop in (schema.get("properties") or {}).items():
+                if prop.get("type") == "array":
+                    items = prop.get("items") or {}
+                    if items.get("type") == "object" and not items.get("properties"):
+                        loose_object_arrays.append((t["name"], k))
+        self.assertEqual(loose_object_arrays, [], f"Loose array object schemas without properties: {loose_object_arrays}")
+
+    def test_python_and_csharp_routes_1_to_1(self):
+        with open(os.path.join(SRC_DIR, "Revit2018Bridge.cs"), "r", encoding="utf-8") as f:
+            cs_text = f.read()
+        with open(os.path.join(SRC_DIR, "revit2018_mcp.py"), "r", encoding="utf-8") as f:
+            py_text = f.read()
+
+        cs_routes = set(re.findall(r'case\s+"(/[a-z0-9_]+)"', cs_text))
+        py_routes = set(re.findall(r'"(/[a-z0-9_]+)"', py_text))
+        self.assertEqual(cs_routes, py_routes, f"Route mismatch: C# only={cs_routes - py_routes}, Py only={py_routes - cs_routes}")
+        self.assertEqual(len(cs_routes), 47)
+
+    def test_version_consistency_across_repo(self):
+        expected = mcp_mod.SERVER_INFO["version"]
+        with open(os.path.join(SRC_DIR, "Revit2018Bridge.cs"), "r", encoding="utf-8") as f:
+            cs_text = f.read()
+        m_cs = re.search(r'public const string BridgeVersion = "([^"]+)"', cs_text)
+        self.assertIsNotNone(m_cs, "BridgeVersion constant missing in Revit2018Bridge.cs")
+        self.assertEqual(m_cs.group(1), expected)
+        # Ensure /ping no longer hardcodes stale 5.0.0
+        self.assertNotIn('"version", "5.0.0"', cs_text)
+
+        with open(os.path.join(REPO_ROOT, "install.ps1"), "r", encoding="utf-8") as f:
+            ps_text = f.read()
+        self.assertIn(f"v{expected}", ps_text)
+
+        with open(os.path.join(REPO_ROOT, "README.md"), "r", encoding="utf-8") as f:
+            readme = f.read()
+        self.assertIn(f"`v{expected}`", readme)
+        self.assertIn(f"revit2018-mcp-v{expected}.zip", readme)
+
+    def test_dry_run_declared_on_high_impact_tools(self):
+        for tname in ("revit_rollback_batch", "revit_copy_level_elements", "revit_create_rebar"):
+            props = mcp_mod.TOOLS_BY_NAME[tname]["inputSchema"]["properties"]
+            self.assertIn("dry_run", props, f"{tname} missing dry_run schema property")
+            self.assertEqual(props["dry_run"]["type"], "boolean")
+
+
+class TestValidationAndProfiles(unittest.TestCase):
+    def test_wall_typo_and_zero_length_rejected_locally(self):
+        # Mistyped start/end instead of p0/p1
+        res = mcp_mod.validate_tool_args("revit_create_walls", {
+            "walls": [{"start": [0, 0], "end": [6000, 0]}]
+        })
+        self.assertIsNotNone(res)
+        self.assertFalse(res["ok"])
+        joined = " ".join(res["validation_errors"])
+        self.assertIn("p0", joined)
+        self.assertIn("p1", joined)
+
+        # Zero-length wall
+        res2 = mcp_mod.validate_tool_args("revit_create_walls", {
+            "walls": [{"p0": [1000, 2000], "p1": [1000, 2000]}]
+        })
+        self.assertIsNotNone(res2)
+        self.assertIn("重合", " ".join(res2["validation_errors"]))
+
+        # Valid wall
+        self.assertIsNone(mcp_mod.validate_tool_args("revit_create_walls", {
+            "walls": [{"p0": [0, 0], "p1": [6000, 0]}]
+        }))
+
+    def test_column_and_rebar_typo_suggestions(self):
+        res_col = mcp_mod.validate_tool_args("revit_create_columns", {
+            "columns": [{"x": 0, "y": 6000, "width": 500}]
+        })
+        self.assertIsNotNone(res_col)
+        txt = " ".join(res_col["validation_errors"])
+        self.assertIn("x_mm", txt)
+        self.assertIn("y_mm", txt)
+
+        res_rb = mcp_mod.validate_tool_args("revit_create_rebar", {
+            "category": "beams",
+            "pingfa": "KL1 250x600 2C20; 4C22"
+        })
+        self.assertIsNotNone(res_rb)
+        self.assertIn("target_category", " ".join(res_rb["validation_errors"]))
+
+        # Missing both host_id and target_category
+        res_rb2 = mcp_mod.validate_tool_args("revit_create_rebar", {"pingfa": "KL1 250x600"})
+        self.assertIsNotNone(res_rb2)
+        self.assertIn("target_category", " ".join(res_rb2["validation_errors"]))
+
+    def test_type_bool_enum_and_geometry_guards(self):
+        # Boolean should NOT pass integer/number validation
+        res_bool = mcp_mod.validate_tool_args("revit_create_beams", {
+            "beams": [{"p0": [0, 0], "p1": [6000, 0]}],
+            "width_mm": True
+        })
+        self.assertIsNotNone(res_bool)
+
+        # Invalid enum
+        res_enum = mcp_mod.validate_tool_args("revit_create_stair", {
+            "mode": "curved",
+            "base_level": "1F",
+            "top_level": "2F"
+        })
+        self.assertIsNotNone(res_enum)
+        self.assertIn("straight", " ".join(res_enum["validation_errors"]))
+
+        # Straight stair missing p0/p1
+        res_st = mcp_mod.validate_tool_args("revit_create_stair", {
+            "mode": "straight",
+            "base_level": "1F",
+            "top_level": "2F"
+        })
+        self.assertIsNotNone(res_st)
+
+        # Floor polygon < 3 vertices
+        res_fl = mcp_mod.validate_tool_args("revit_create_floor", {"points_mm": [[0, 0], [6000, 0]]})
+        self.assertIsNotNone(res_fl)
+
+        # Inverted floor opening
+        res_op = mcp_mod.validate_tool_args("revit_cut_floor_opening", {
+            "floor_id": 100, "min_x_mm": 5000, "max_x_mm": 1000, "min_y_mm": 0, "max_y_mm": 3000
+        })
+        self.assertIsNotNone(res_op)
+
+        # Ramp quad wrong pts count
+        res_rmp = mcp_mod.validate_tool_args("revit_create_sloped_ramp", {
+            "quads_mm": [{"pts": [[0, 0], [1000, 0]], "z_offsets": [0, -100]}]
+        })
+        self.assertIsNotNone(res_rmp)
+
+        # Railing with neither stair_id nor points_mm
+        res_rl = mcp_mod.validate_tool_args("revit_create_railing", {"level": "2F"})
+        self.assertIsNotNone(res_rl)
+
+    def test_profiles_and_rpc_handshake(self):
+        all_tools = mcp_mod.get_tools_for_profile("all")
+        arch_tools = mcp_mod.get_tools_for_profile("arch")
+        civil_tools = mcp_mod.get_tools_for_profile("civil")
+        self.assertEqual(len(all_tools), 48)
+        self.assertLess(len(arch_tools), 48)
+        self.assertLess(len(civil_tools), 48)
+        self.assertNotIn("revit_create_rebar", {t["name"] for t in arch_tools})
+        self.assertNotIn("revit_place_trees", {t["name"] for t in civil_tools})
+
+        init_resp = mcp_mod.handle_rpc_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        self.assertEqual(init_resp["result"]["serverInfo"]["version"], mcp_mod.SERVER_INFO["version"])
+        self.assertIn("instructions", init_resp["result"])
+
+        unk_resp = mcp_mod.handle_rpc_message({"jsonrpc": "2.0", "id": 2, "method": "no/such/method"})
+        self.assertEqual(unk_resp["error"]["code"], -32601)
+
+    def test_stdio_subprocess_roundtrip(self):
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(SRC_DIR, "revit2018_mcp.py"), "--profile", "civil"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        req_lines = "\n".join([
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "revit_create_walls", "arguments": {"walls": [{"start": [0, 0], "end": [1000, 0]}]}
+            }}),
+        ]) + "\n"
+        out, err = proc.communicate(req_lines, timeout=10)
+        self.assertEqual(proc.returncode, 0, f"stderr: {err}")
+        resps = [json.loads(ln) for ln in out.strip().splitlines() if ln.strip()]
+        self.assertEqual(len(resps), 3)
+        self.assertEqual(resps[0]["id"], 1)
+        self.assertEqual(len(resps[1]["result"]["tools"]), len(mcp_mod.get_tools_for_profile("civil")))
+        self.assertTrue(resps[2]["result"]["isError"])
+        payload = json.loads(resps[2]["result"]["content"][0]["text"])
+        self.assertIn("validation_errors", payload)
+
+
+class TestMockBridgeDispatch(unittest.TestCase):
+    def setUp(self):
+        self._orig_url = mcp_mod.BASE_URL
+        self._orig_tok = os.environ.get("REVIT_BRIDGE_TOKEN")
+
+    def tearDown(self):
+        mcp_mod.BASE_URL = self._orig_url
+        if self._orig_tok is None:
+            os.environ.pop("REVIT_BRIDGE_TOKEN", None)
+        else:
+            os.environ["REVIT_BRIDGE_TOKEN"] = self._orig_tok
+
+    def test_health_version_match_and_mismatch(self):
+        tok = "abcdef0123456789abcdef0123456789"
+        os.environ["REVIT_BRIDGE_TOKEN"] = tok
+        with _MockBridgeServer(expected_token=tok, bridge_version=mcp_mod.SERVER_INFO["version"]) as srv:
+            mcp_mod.BASE_URL = srv.url
+            res = mcp_mod.dispatch_tool("revit_health", {})
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["version_mismatch"])
+            self.assertEqual(srv.requests[0]["token"], tok)
+
+        with _MockBridgeServer(expected_token=tok, bridge_version="5.0.0") as srv_old:
+            mcp_mod.BASE_URL = srv_old.url
+            res_old = mcp_mod.dispatch_tool("revit_health", {})
+            self.assertTrue(res_old["ok"])
+            self.assertTrue(res_old["version_mismatch"])
+            self.assertIn("install.bat", res_old["warning"])
+
+    def test_401_includes_hint_and_dry_run_forwarded(self):
+        tok = "goodtoken0123456789abcdef0123456"
+        with _MockBridgeServer(expected_token=tok) as srv:
+            mcp_mod.BASE_URL = srv.url
+            os.environ["REVIT_BRIDGE_TOKEN"] = "wrongtoken"
+            res_unauth = mcp_mod.dispatch_tool("revit_summary", {})
+            self.assertFalse(res_unauth["ok"])
+            self.assertIn("hint", res_unauth)
+
+            os.environ["REVIT_BRIDGE_TOKEN"] = tok
+            r1 = mcp_mod.dispatch_tool("revit_rollback_batch", {"batch_id": "latest", "dry_run": True})
+            self.assertTrue(r1["ok"])
+            self.assertEqual(r1["route"], "/rollback_batch")
+            self.assertTrue(r1["echo"]["dry_run"])
+
+            r2 = mcp_mod.dispatch_tool("revit_copy_level_elements", {
+                "source_level": "2F", "target_levels": ["3F", "4F"], "dry_run": True
+            })
+            self.assertTrue(r2["ok"])
+            self.assertEqual(r2["route"], "/copy_level_elements")
+            self.assertTrue(r2["echo"]["dry_run"])
+
+            r3 = mcp_mod.dispatch_tool("revit_create_rebar", {
+                "target_category": "beams", "pingfa": "KL1 250x600 2C20; 4C22", "dry_run": True
+            })
+            self.assertTrue(r3["ok"])
+            self.assertEqual(r3["route"], "/create_rebar")
+            self.assertTrue(r3["echo"]["dry_run"])
+
+
+class TestClientConfiguratorAndDoctor(unittest.TestCase):
+    def test_json_client_upsert_preserves_siblings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "mcp.json")
+            with open(cfg, "w", encoding="utf-8") as f:
+                json.dump({"mcpServers": {"other-server": {"command": "node"}}}, f)
+            msg = cfg_mod.upsert_json_client(cfg, r"C:\Python312\python.exe", r"C:\repo\src\revit2018_mcp.py", "tok1234567890abcdef")
+            self.assertIn("[OK]", msg)
+            with open(cfg, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self.assertIn("other-server", data["mcpServers"])
+            self.assertEqual(data["mcpServers"]["revit2018-bridge"]["env"]["REVIT_BRIDGE_TOKEN"], "tok1234567890abcdef")
+            # Backup created
+            baks = [fn for fn in os.listdir(tmp) if ".bak_" in fn]
+            self.assertEqual(len(baks), 1)
+
+    def test_dsh_yaml_create_add_and_idempotent_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            yml = os.path.join(tmp, "cordis.patch.yml")
+            # Case A: create from scratch (top-level YAML list matching DSH format)
+            m1 = cfg_mod.upsert_dsh_yaml(yml, r"C:\Py\python.exe", r"C:\v1\revit2018_mcp.py", token="tok_aaa")
+            self.assertIn("[OK]", m1)
+            with open(yml, "r", encoding="utf-8") as f:
+                t1 = f.read()
+            self.assertTrue(t1.startswith("- id: mcp-manager"))
+            self.assertIn('REVIT_BRIDGE_TOKEN: "tok_aaa"', t1)
+
+            # Case B: add alongside an existing sibling server, then update in-place
+            with open(yml, "w", encoding="utf-8") as f:
+                f.write(
+                    "- id: mcp-manager\n"
+                    '  name: "@deepseek-ai/dsh-mcp-manager"\n'
+                    "  config:\n"
+                    "    servers:\n"
+                    "      sibling-tool:\n"
+                    "        enabled: true\n"
+                )
+            m2 = cfg_mod.upsert_dsh_yaml(yml, r"C:\Py\python.exe", r"C:\v1\revit2018_mcp.py", token="tok_bbb")
+            self.assertIn("Added", m2)
+            m3 = cfg_mod.upsert_dsh_yaml(yml, r"C:\Py\python.exe", r"C:\v2\revit2018_mcp.py", token="tok_ccc")
+            self.assertIn("Updated", m3)
+            with open(yml, "r", encoding="utf-8") as f:
+                t3 = f.read()
+            self.assertEqual(t3.count("revit2018-bridge:"), 1)
+            self.assertIn("sibling-tool:", t3)
+            self.assertIn("v2\\\\revit2018_mcp.py", t3)
+            self.assertIn('REVIT_BRIDGE_TOKEN: "tok_ccc"', t3)
+
+    def test_dsh_wrapped_yaml_strings_inspected_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "home")
+            dsh_dir = os.path.join(home, ".dsh", "profiles", "desktop")
+            os.makedirs(dsh_dir)
+            yml = os.path.join(dsh_dir, "cordis.patch.yml")
+            py_esc = sys.executable.replace("\\", "\\\\")
+            mcp_esc = os.path.join(SRC_DIR, "revit2018_mcp.py").replace("\\", "\\\\")
+            # Simulate js-yaml 80-col backslash-newline line wrap
+            split_py = py_esc[:-4] + "\\\n          " + py_esc[-4:]
+            split_mcp = mcp_esc[:-8] + "\\\n            " + mcp_esc[-8:]
+            with open(yml, "w", encoding="utf-8") as f:
+                f.write(
+                    "- id: mcp-manager\n"
+                    '  name: "@deepseek-ai/dsh-mcp-manager"\n'
+                    "  config:\n"
+                    "    servers:\n"
+                    "      revit2018-bridge:\n"
+                    "        enabled: true\n"
+                    f'        command: "{split_py}"\n'
+                    "        args:\n"
+                    f'          - "{split_mcp}"\n'
+                )
+            inspected = cfg_mod.inspect_client_configs(
+                expected_mcp_py=os.path.join(SRC_DIR, "revit2018_mcp.py"),
+                home=home,
+                appdata="",
+            )
+            self.assertEqual(len(inspected), 1)
+            self.assertTrue(inspected[0]["configured"])
+            self.assertEqual(inspected[0]["issues"], [])
+
+    def test_detect_and_inspect_all_supported_clients(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "home")
+            appdata = os.path.join(tmp, "appdata")
+            os.makedirs(os.path.join(home, ".dsh", "profiles", "desktop"))
+            os.makedirs(os.path.join(home, ".cursor"))
+            os.makedirs(os.path.join(appdata, "Claude"))
+            os.makedirs(os.path.join(appdata, "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "settings"))
+            os.makedirs(os.path.join(appdata, "Trae", "User"))
+            os.makedirs(os.path.join(appdata, "CherryStudio"))
+            with open(os.path.join(appdata, "CherryStudio", "mcp.json"), "w", encoding="utf-8") as f:
+                json.dump({"mcpServers": {}}, f)
+
+            found = cfg_mod.detect_clients(home=home, appdata=appdata)
+            names = {n for n, _, _ in found}
+            self.assertTrue({"DeepSeek Harness (dsh)", "Cursor", "Claude Desktop", "Cline (VS Code)", "Trae", "Cherry Studio"}.issubset(names))
+
+            # Configure Cursor with stale MCP path -> inspect should flag it
+            cur_cfg = os.path.join(home, ".cursor", "mcp.json")
+            cfg_mod.upsert_json_client(cur_cfg, sys.executable, os.path.join(tmp, "missing_old_mcp.py"), "tok")
+            inspected = cfg_mod.inspect_client_configs(
+                expected_mcp_py=os.path.join(SRC_DIR, "revit2018_mcp.py"),
+                home=home,
+                appdata=appdata,
+            )
+            cur = [c for c in inspected if c["name"] == "Cursor"][0]
+            self.assertTrue(cur["configured"])
+            self.assertTrue(any("不存在" in i for i in cur["issues"]))
+
+    def test_doctor_diagnostics_and_token_masking(self):
+        secret_tok = "supersecret1234567890abcdef12345"
+        with tempfile.TemporaryDirectory() as tmp:
+            local_app = os.path.join(tmp, "local")
+            roam_app = os.path.join(tmp, "roam")
+            bridge_dir = os.path.join(local_app, "Revit2018Bridge")
+            addin_dir = os.path.join(roam_app, "Autodesk", "Revit", "Addins", "2018")
+            os.makedirs(bridge_dir)
+            os.makedirs(addin_dir)
+            fake_dll = os.path.join(bridge_dir, "Revit2018Bridge_v2.dll")
+            with open(fake_dll, "wb") as f:
+                f.write(b"MZ" + b"\x00" * 100)
+            with open(os.path.join(bridge_dir, "bridge.token"), "w", encoding="utf-8") as f:
+                f.write(secret_tok)
+            with open(os.path.join(addin_dir, "Revit2018Bridge.addin"), "w", encoding="utf-8") as f:
+                f.write(f"<RevitAddIns><AddIn><Assembly>{fake_dll}</Assembly></AddIn></RevitAddIns>")
+
+            old_env_tok = os.environ.pop("REVIT_BRIDGE_TOKEN", None)
+            try:
+                with _MockBridgeServer(expected_token=secret_tok, bridge_version=mcp_mod.SERVER_INFO["version"]) as srv:
+                    rep = doc_mod.run_diagnostics(
+                        base_url=srv.url,
+                        expected_mcp_py=os.path.join(SRC_DIR, "revit2018_mcp.py"),
+                        local_appdata=local_app,
+                        appdata=roam_app,
+                    )
+                    by_id = {c["id"]: c for c in rep["checks"]}
+                    self.assertEqual(by_id["addin_manifest"]["status"], "PASS")
+                    self.assertEqual(by_id["token"]["status"], "PASS")
+                    self.assertEqual(by_id["bridge_port"]["status"], "PASS")
+                    self.assertEqual(by_id["version_sync"]["status"], "PASS")
+                    self.assertEqual(by_id["bridge_auth"]["status"], "PASS")
+                    txt = doc_mod.format_report_text(rep)
+                    # Raw secret token MUST never appear in printed report
+                    self.assertNotIn(secret_tok, txt)
+                    self.assertIn("supe****2345", txt)
+
+                # Version mismatch scenario
+                with _MockBridgeServer(expected_token=secret_tok, bridge_version="5.0.0") as srv_old:
+                    rep_old = doc_mod.run_diagnostics(
+                        base_url=srv_old.url,
+                        expected_mcp_py=os.path.join(SRC_DIR, "revit2018_mcp.py"),
+                        local_appdata=local_app,
+                        appdata=roam_app,
+                    )
+                    by_id = {c["id"]: c for c in rep_old["checks"]}
+                    self.assertEqual(by_id["version_sync"]["status"], "WARN")
+            finally:
+                if old_env_tok is not None:
+                    os.environ["REVIT_BRIDGE_TOKEN"] = old_env_tok
+
+
+if __name__ == "__main__":
+    unittest.main()

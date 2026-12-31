@@ -1,8 +1,12 @@
-# Revit 2018 Bridge v5.0 — Engineering Playbook & Verified Gotchas
+# Revit 2018 Bridge v5.1 — Engineering Playbook & Verified Gotchas
 
-This bridge connects any MCP client (Antigravity, Cursor, Claude Desktop, Cline, Cherry Studio, DeepSeek Harness `dsh`) directly to Autodesk Revit 2018 over token-authenticated local loopback HTTP (`http://127.0.0.1:48884`) + stdio MCP (`revit2018_mcp.py`, **48 native tools** with automatic `instructions` injection).
+This bridge connects any MCP client (Antigravity, Cursor, Claude Desktop, Cline, Trae, Cherry Studio, DeepSeek Harness `dsh`) directly to Autodesk Revit 2018 over token-authenticated local loopback HTTP (`http://127.0.0.1:48884`) + stdio MCP (`revit2018_mcp.py`, **48 native tools** with automatic `instructions` injection, client-side parameter validation, and `doctor.bat` diagnostics).
 
-## 0. v5.0 Golden Rules (16G101 3D Rebar + Smart CAD Recognition + Civil Frame Structure)
+## 0. v5.1 Golden Rules (Reliability + 16G101 3D Rebar + Smart CAD + Civil Frame)
+- **Fast Diagnostics & Safe Dry-Run Previews (v5.1)**:
+  - Run `doctor.bat` (or `python src/revit_cli.py doctor`) anytime to verify Revit 2018, DLL/MCP version match, token, port `48884`, and client configs.
+  - High-impact batch operations (`revit_rollback_batch`, `revit_copy_level_elements`, `revit_create_rebar`) support `dry_run=true` to preview targets, Pingfa parse results, and element counts before modifying the document.
+  - Client-side validation rejects mistyped field names (e.g. `start`/`end` instead of `p0`/`p1`) with immediate fix hints, and C# error responses automatically include `available_levels`/`available_views` + Chinese `hint` for 1-shot self-recovery.
 - **16G101 / 22G101 Pingfa to True 3D Rebar (`revit_create_rebar`)**:
   - Concrete hosts MUST be valid `RebarHostData` structural elements: use `revit_create_columns(structural=true)` (`OST_StructuralColumns`), `revit_create_beams` (`OST_StructuralFraming`), `revit_create_foundations` (`OST_StructuralFoundation`), or `revit_create_floor(structural=true)` (`OST_Floors`) — architectural columns (`OST_Columns`) cannot host rebar in Revit!
   - Pass Chinese Pingfa directly (`pingfa="KL1 250x600 C8@100/200(2) 2C20; 4C22 G4C12"` or `pingfa="KZ1 500x500 12C20 C10@100/200"`) or structured JSON overrides. `show_solid_in_3d=true` automatically makes 3D steel bars visible and unobscured inside concrete in `{三维}`!

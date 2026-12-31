@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
-"""Zero-dependency stdio MCP Server v5.0 wrapping Revit2018Bridge (http://127.0.0.1:48884)."""
+"""Zero-dependency stdio MCP Server v5.1.0 wrapping Revit2018Bridge (http://127.0.0.1:48884)."""
+import argparse
+import difflib
 import json
 import os
 import sys
@@ -42,10 +44,10 @@ def _load_bridge_token():
 
 BASE_URL = (os.environ.get("REVIT_BRIDGE_URL") or "http://127.0.0.1:48884").rstrip("/")
 LIBRARY_ROOT = _detect_library_root()
-SERVER_INFO = {"name": "revit2018-bridge", "version": "5.0.1"}
+SERVER_INFO = {"name": "revit2018-bridge", "version": "5.1.0"}
 
 MCP_INSTRUCTIONS = (
-    "Revit 2018 Bridge v5.0 Mandatory Engineering Rules (48 Native Tools — Architecture + Civil Frame + 16G101 3D Rebar + Smart CAD):\n"
+    "Revit 2018 Bridge v5.1 Mandatory Engineering Rules (48 Native Tools — Architecture + Civil Frame + 16G101 3D Rebar + Smart CAD):\n"
     "1. NEVER fake trees, columns, beams, foundations, rebar, railings, entrance steps, doors, windows, or stairs with DirectShape or OST_GenericModel gray blocks. "
     "ALWAYS use native tools: revit_create_columns, revit_create_beams, revit_create_foundations, revit_create_rebar (real 3D OST_Rebar!), revit_place_trees, "
     "revit_create_railing, revit_create_steps, revit_resolve_arch_family, revit_search_library, or user-provided .rfa files via revit_load_family.\n"
@@ -188,7 +190,7 @@ TOOLS = [
     # --- 1. Connectivity, Discovery & Safe Multi-File Inspection ---
     {
         "name": "revit_health",
-        "description": "Check Revit 2018 Bridge v5.0 connectivity, auth status, version, active document path, active view, and detected family library root.",
+        "description": "Check Revit 2018 Bridge v5.1 connectivity, auth status, version match (Python vs Revit DLL), Revit version, active document path, active view, and detected family library root.",
         "inputSchema": {"type": "object", "properties": {}}
     },
     {
@@ -295,18 +297,40 @@ TOOLS = [
             "properties": {
                 "levels": {
                     "type": "array",
-                    "description": "[{'name': 'B1', 'elevation_mm': -3000, 'create_plan': true}, ...]",
-                    "items": {"type": "object"}
+                    "description": "List of levels in mm, e.g. [{'name': '1F', 'elevation_mm': 0, 'create_plan': true}].",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "elevation_mm": {"type": "number"},
+                            "create_plan": {"type": "boolean", "default": True}
+                        },
+                        "required": ["name", "elevation_mm"]
+                    }
                 },
                 "x_grids": {
                     "type": "array",
-                    "description": "Vertical grid lines: [{'name': '1', 'x_mm': 0}, ...]",
-                    "items": {"type": "object"}
+                    "description": "Vertical grid lines along Y at fixed X (mm), e.g. [{'name': '1', 'x_mm': 0}].",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "x_mm": {"type": "number"}
+                        },
+                        "required": ["name", "x_mm"]
+                    }
                 },
                 "y_grids": {
                     "type": "array",
-                    "description": "Horizontal grid lines: [{'name': 'A', 'y_mm': 0}, ...]",
-                    "items": {"type": "object"}
+                    "description": "Horizontal grid lines along X at fixed Y (mm), e.g. [{'name': 'A', 'y_mm': 0}].",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "y_mm": {"type": "number"}
+                        },
+                        "required": ["name", "y_mm"]
+                    }
                 },
                 "grid_extension_mm": {"type": "number", "default": 3000},
                 "cleanup_default_levels": {"type": "boolean", "default": False, "description": "Set true on new projects to safely delete unused leftover template levels ('标高 1', '标高 2', 'Level 1', 'Level 2')."},
@@ -322,10 +346,26 @@ TOOLS = [
             "properties": {
                 "walls": {
                     "type": "array",
-                    "description": "[{'p0': [0,0], 'p1': [5400,0], 'mid': [optional arc midpt], 'wall_type': '...', 'base_level': 'F1', 'top_level': 'F2', 'height_mm': 3600, 'base_offset_mm': 0, 'location_line': 'CoreCenterline', 'flip': false, 'structural': false}]",
-                    "items": {"type": "object"}
+                    "description": "Wall segment list in mm; each wall requires p0=[x0,y0] and p1=[x1,y1].",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "p0": {"type": "array", "items": {"type": "number"}},
+                            "p1": {"type": "array", "items": {"type": "number"}},
+                            "mid": {"type": "array", "items": {"type": "number"}, "description": "Optional arc midpoint [xm, ym] in mm for curved walls."},
+                            "wall_type": {"type": "string"},
+                            "base_level": {"type": "string"},
+                            "top_level": {"type": "string"},
+                            "height_mm": {"type": "number"},
+                            "base_offset_mm": {"type": "number"},
+                            "location_line": {"type": "string", "enum": ["WallCenterline", "CoreCenterline", "FinishFaceExterior", "FinishFaceInterior"]},
+                            "flip": {"type": "boolean"},
+                            "structural": {"type": "boolean"}
+                        },
+                        "required": ["p0", "p1"]
+                    }
                 },
-                "base_level": {"type": "string", "default": "F1"},
+                "base_level": {"type": "string", "default": "1F"},
                 "top_level": {"type": "string"},
                 "wall_type": {"type": "string"},
                 "height_mm": {"type": "number", "default": 3600},
@@ -347,7 +387,7 @@ TOOLS = [
                     "type": "array",
                     "description": "Optional inline floor openings to cut in the same transaction (e.g. stairwell holes): array of {'min_x_mm':..., 'max_x_mm':..., 'min_y_mm':..., 'max_y_mm':...} OR 2D polygons [[x0,y0],...]."
                 },
-                "level": {"type": "string", "default": "F1"},
+                "level": {"type": "string", "default": "1F"},
                 "floor_type": {"type": "string"},
                 "offset_mm": {"type": "number"},
                 "structural": {"type": "boolean", "default": False},
@@ -363,7 +403,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "points_mm": {"type": "array", "description": "Ordered 2D eave polygon [[x0,y0], ...] in mm.", "items": {"type": "array"}},
-                "level": {"type": "string", "default": "F3"},
+                "level": {"type": "string", "default": "RF"},
                 "roof_type": {"type": "string"},
                 "offset_mm": {"type": "number", "default": 0},
                 "default_slope": {"type": "number", "default": 0.40, "description": "Default rise/run slope (0.40 = 40%, 0 = flat)."},
@@ -375,16 +415,35 @@ TOOLS = [
     },
     {
         "name": "revit_place_openings",
-        "description": "Batch-place Doors and Windows hosted on walls from JSON — auto-matching nearest wall by (x_mm, y_mm) or wall_id. Built-in v3.2 3D protrusion exterior auto-orientation (auto_orient_exterior=true by default for windows: measures actual 3D solid protrusion and auto-flips inverted bay windows like C5 outward!). Supports type_mark ('M1'/'C1'/'C5') & batch_id.",
+        "description": "Batch-place Doors and Windows hosted on walls from JSON — auto-matching nearest wall by (x_mm, y_mm) or wall_id. Built-in 3D protrusion exterior auto-orientation (auto_orient_exterior=true by default for windows: measures actual 3D solid protrusion and auto-flips inverted bay windows like C5 outward!). Supports type_mark ('M1'/'C1'/'C5') & batch_id.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "openings": {
                     "type": "array",
-                    "description": "[{'symbol_id': 12345 (or family_name/symbol_name), 'type_mark': 'C5', 'mark': optional, 'level': '1F', 'wall_id': optional, 'offset_along_wall_mm': optional, 'x_mm': 2700, 'y_mm': 0, 'sill_height_mm': 900, 'exterior_dir': [0,-1] (optional explicit outward vector), 'auto_orient_exterior': true, 'flip_facing': false, 'flip_hand': false}]",
-                    "items": {"type": "object"}
+                    "description": "List of doors/windows to place on walls.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "symbol_id": {"type": "integer"},
+                            "family_name": {"type": "string"},
+                            "symbol_name": {"type": "string"},
+                            "type_mark": {"type": "string"},
+                            "mark": {"type": "string"},
+                            "level": {"type": "string"},
+                            "wall_id": {"type": "integer"},
+                            "offset_along_wall_mm": {"type": "number"},
+                            "x_mm": {"type": "number"},
+                            "y_mm": {"type": "number"},
+                            "sill_height_mm": {"type": "number"},
+                            "exterior_dir": {"type": "array", "items": {"type": "number"}},
+                            "auto_orient_exterior": {"type": "boolean"},
+                            "flip_facing": {"type": "boolean"},
+                            "flip_hand": {"type": "boolean"}
+                        }
+                    }
                 },
-                "level": {"type": "string", "default": "F1"},
+                "level": {"type": "string", "default": "1F"},
                 "auto_orient_exterior": {"type": "boolean", "default": True, "description": "Auto-orient exterior windows/protruding bay windows outward using 2D wall raycast + 3D solid protrusion check."},
                 "batch_id": {"type": "string"}
             },
@@ -398,8 +457,8 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "mode": {"type": "string", "enum": ["straight", "spiral"], "default": "straight"},
-                "base_level": {"type": "string", "default": "F1"},
-                "top_level": {"type": "string", "default": "F2"},
+                "base_level": {"type": "string", "default": "1F"},
+                "top_level": {"type": "string", "default": "2F"},
                 "width_mm": {"type": "number", "default": 1200},
                 "risers": {"type": "integer", "default": 20},
                 "p0": {"type": "array", "items": {"type": "number"}, "description": "Start [x,y] mm for straight stair."},
@@ -444,8 +503,27 @@ TOOLS = [
             "properties": {
                 "columns": {
                     "type": "array",
-                    "description": "[{'x_mm': 0, 'y_mm': 0, 'base_level': '1F', 'top_level': '2F', 'base_offset_mm': 0, 'top_offset_mm': 0, 'shape': 'rect'|'round', 'width_mm': 500, 'depth_mm': 500, 'diameter_mm': optional, 'rotate_deg': 0, 'structural': true, 'type_mark': 'KZ1', 'mark': 'KZ1-1'}]",
-                    "items": {"type": "object"}
+                    "description": "Column placement list in mm; each item requires x_mm and y_mm.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "x_mm": {"type": "number"},
+                            "y_mm": {"type": "number"},
+                            "base_level": {"type": "string"},
+                            "top_level": {"type": "string"},
+                            "base_offset_mm": {"type": "number"},
+                            "top_offset_mm": {"type": "number"},
+                            "shape": {"type": "string", "enum": ["rect", "round"]},
+                            "width_mm": {"type": "number"},
+                            "depth_mm": {"type": "number"},
+                            "diameter_mm": {"type": "number"},
+                            "rotate_deg": {"type": "number"},
+                            "structural": {"type": "boolean"},
+                            "type_mark": {"type": "string"},
+                            "mark": {"type": "string"}
+                        },
+                        "required": ["x_mm", "y_mm"]
+                    }
                 },
                 "base_level": {"type": "string", "default": "1F"},
                 "top_level": {"type": "string", "default": "2F"},
@@ -464,8 +542,22 @@ TOOLS = [
             "properties": {
                 "beams": {
                     "type": "array",
-                    "description": "[{'p0': [0, 0], 'p1': [6000, 0], 'level': '2F', 'width_mm': 250, 'height_mm': 600, 'z_offset_mm': 0, 'type_mark': 'KL1', 'mark': 'KL1-1', 'material': 'concrete'|'steel'}]",
-                    "items": {"type": "object"}
+                    "description": "Beam segment list in mm; each item requires p0=[x0,y0] and p1=[x1,y1].",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "p0": {"type": "array", "items": {"type": "number"}},
+                            "p1": {"type": "array", "items": {"type": "number"}},
+                            "level": {"type": "string"},
+                            "width_mm": {"type": "number"},
+                            "height_mm": {"type": "number"},
+                            "z_offset_mm": {"type": "number"},
+                            "type_mark": {"type": "string"},
+                            "mark": {"type": "string"},
+                            "material": {"type": "string", "enum": ["concrete", "steel"]}
+                        },
+                        "required": ["p0", "p1"]
+                    }
                 },
                 "level": {"type": "string", "default": "2F", "description": "Reference level for beam top (e.g. '2F' for beams supporting the 2F floor slab)."},
                 "width_mm": {"type": "number", "default": 250},
@@ -487,8 +579,21 @@ TOOLS = [
                 "auto_under_columns": {"type": "boolean", "default": True, "description": "Automatically place isolated footings under all lowest-level columns that do not yet have a footing."},
                 "foundations": {
                     "type": "array",
-                    "description": "Optional explicit list: [{'x_mm': 0, 'y_mm': 0, 'level': '1F', 'length_mm': 1800, 'width_mm': 1800, 'thickness_mm': 500, 'z_offset_mm': 0, 'type_mark': 'JC1'}]",
-                    "items": {"type": "object"}
+                    "description": "Optional explicit footing list in mm; each item requires x_mm and y_mm.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "x_mm": {"type": "number"},
+                            "y_mm": {"type": "number"},
+                            "level": {"type": "string"},
+                            "length_mm": {"type": "number"},
+                            "width_mm": {"type": "number"},
+                            "thickness_mm": {"type": "number"},
+                            "z_offset_mm": {"type": "number"},
+                            "type_mark": {"type": "string"}
+                        },
+                        "required": ["x_mm", "y_mm"]
+                    }
                 },
                 "level": {"type": "string", "description": "Optional base level name (auto-detects lowest column base level if omitted)."},
                 "kind": {"type": "string", "enum": ["rect", "sloped", "stepped", "pile_cap"], "default": "rect"},
@@ -503,7 +608,7 @@ TOOLS = [
     },
     {
         "name": "revit_copy_level_elements",
-        "description": "v4.5 Multi-Story Accelerator: Replicate a finished standard floor (e.g. source_level='2F' columns, beams, walls, slabs with stairwell openings, doors, windows, railings, stairs) onto multiple upper stories (target_levels=['3F','4F','5F','6F']) in one call, cleanly rebinding base/top level constraints with zero offset drift!",
+        "description": "v4.5 Multi-Story Accelerator: Replicate a finished standard floor (e.g. source_level='2F' columns, beams, walls, slabs with stairwell openings, doors, windows, railings, stairs) onto multiple upper stories (target_levels=['3F','4F','5F','6F']) in one call, cleanly rebinding base/top level constraints with zero offset drift! Supports dry_run=true preview.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -520,6 +625,7 @@ TOOLS = [
                 },
                 "adjust_top_constraints": {"type": "boolean", "default": True, "description": "Automatically rebind copied walls/columns/stairs top level to the level immediately above each target_level."},
                 "include_ceiling_beams": {"type": "boolean", "default": False, "description": "Set true if source_level's ceiling beams are referenced to the next level above (e.g. 3F) and should also be replicated upward."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Set true to preview source element counts and target level dz/top-rebind plan without modifying the model."},
                 "batch_id": {"type": "string"}
             },
             "required": ["source_level", "target_levels"]
@@ -572,6 +678,7 @@ TOOLS = [
                 "anchorage_inset_mm": {"type": "number", "default": 40},
                 "show_solid_in_3d": {"type": "boolean", "default": True, "description": "Auto-set SetSolidInView & SetUnobscuredInView on 3D views so steel bars shine clearly inside concrete."},
                 "replace_existing": {"type": "boolean", "default": False, "description": "Delete existing OST_Rebar inside target hosts before generating new rebar."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Set true to preview parsed Pingfa rebar specs and matched valid/invalid host elements without creating any rebar."},
                 "batch_id": {"type": "string"}
             }
         }
@@ -622,8 +729,17 @@ TOOLS = [
                 "view_name": {"type": "string", "description": "Optional FloorPlan view name for RoomTags (defaults to matching level's FloorPlan)."},
                 "rooms": {
                     "type": "array",
-                    "description": "Optional list of [{'name': '客厅', 'number': '101', 'x_mm': 3000, 'y_mm': 2400}, ...]. Omit or set auto_detect=true to auto-discover all enclosed spaces.",
-                    "items": {"type": "object"}
+                    "description": "Optional list of rooms in mm. Omit or set auto_detect=true to auto-discover all enclosed spaces.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "number": {"type": "string"},
+                            "x_mm": {"type": "number"},
+                            "y_mm": {"type": "number"}
+                        },
+                        "required": ["x_mm", "y_mm"]
+                    }
                 },
                 "auto_detect": {"type": "boolean", "default": False},
                 "tag_rooms": {"type": "boolean", "default": True},
@@ -691,8 +807,17 @@ TOOLS = [
             "properties": {
                 "trees": {
                     "type": "array",
-                    "description": "[{'x_mm': -4000, 'y_mm': -3000, 'z_mm': optional, 'rotate_deg': optional}, ...]",
-                    "items": {"type": "object"}
+                    "description": "Tree coordinates in mm; each item requires x_mm and y_mm.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "x_mm": {"type": "number"},
+                            "y_mm": {"type": "number"},
+                            "z_mm": {"type": "number"},
+                            "rotate_deg": {"type": "number"}
+                        },
+                        "required": ["x_mm", "y_mm"]
+                    }
                 },
                 "style": {"type": "string", "enum": ["sculpted_3d", "rpc"], "default": "sculpted_3d"},
                 "height_mm": {"type": "number", "default": 4500},
@@ -714,11 +839,12 @@ TOOLS = [
     },
     {
         "name": "revit_rollback_batch",
-        "description": "Cleanly delete all elements created in a specific MCP batch_id (or pass batch_id='latest' to undo the most recent MCP modeling batch).",
+        "description": "Cleanly delete all elements created in a specific MCP batch_id (or pass batch_id='latest' to undo the most recent MCP modeling batch). Supports dry_run=true preview.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "batch_id": {"type": "string", "default": "latest", "description": "Target batch_id or 'latest'."}
+                "batch_id": {"type": "string", "default": "latest", "description": "Target batch_id or 'latest'."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Set true to preview which elements/categories would be deleted without modifying the model."}
             }
         }
     },
@@ -900,9 +1026,20 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "level": {"type": "string", "default": "GL"},
+                "level": {"type": "string", "default": "1F"},
                 "floor_type": {"type": "string", "default": "场地_车库坡道_250mm"},
-                "quads_mm": {"type": "array", "items": {"type": "object"}},
+                "quads_mm": {
+                    "type": "array",
+                    "description": "List of 4-vertex ramp quads: each item requires pts=[[x0,y0],[x1,y1],[x2,y2],[x3,y3]] and z_offsets=[z0,z1,z2,z3] in mm.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "pts": {"type": "array", "items": {"type": "array"}},
+                            "z_offsets": {"type": "array", "items": {"type": "number"}}
+                        },
+                        "required": ["pts", "z_offsets"]
+                    }
+                },
                 "replace_existing_type": {"type": "boolean", "default": False},
                 "batch_id": {"type": "string"}
             },
@@ -973,7 +1110,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "view_name": {"type": "string", "default": "F1"},
+                "view_name": {"type": "string", "default": "1F"},
                 "add_grid_dimensions": {"type": "boolean", "default": True},
                 "tag_doors": {"type": "boolean", "default": True},
                 "tag_windows": {"type": "boolean", "default": True},
@@ -1020,6 +1157,333 @@ TOOLS = [
 ]
 
 
+TOOLS_BY_NAME = {t["name"]: t for t in TOOLS}
+
+# Optional profile filtering for small-context models (--profile arch|civil|all)
+PROFILE_EXCLUDES = {
+    "all": set(),
+    "arch": {
+        "revit_create_beams",
+        "revit_create_foundations",
+        "revit_create_rebar",
+        "revit_clash_check",
+        "revit_export_bom_csv",
+    },
+    "civil": {
+        "revit_create_steps",
+        "revit_place_trees",
+        "revit_create_topography_and_pad",
+        "revit_create_sloped_ramp",
+        "revit_create_asymmetric_wall_type",
+        "revit_place_furniture",
+        "revit_create_roof",
+    },
+}
+
+# Common parameter aliases weak models frequently hallucinate -> real parameter names
+COMMON_ALIASES = {
+    "start": "p0",
+    "start_pt": "p0",
+    "start_point": "p0",
+    "start_mm": "p0",
+    "from": "p0",
+    "end": "p1",
+    "end_pt": "p1",
+    "end_point": "p1",
+    "end_mm": "p1",
+    "to": "p1",
+    "x": "x_mm",
+    "x_coord": "x_mm",
+    "y": "y_mm",
+    "y_coord": "y_mm",
+    "z": "z_mm",
+    "elevation": "elevation_mm",
+    "elev_mm": "elevation_mm",
+    "width": "width_mm",
+    "height": "height_mm",
+    "depth": "depth_mm",
+    "length": "length_mm",
+    "thickness": "thickness_mm",
+    "diameter": "diameter_mm",
+    "radius": "radius_mm",
+    "offset": "offset_mm",
+    "points": "points_mm",
+    "polygon": "points_mm",
+    "polygon_mm": "points_mm",
+    "bounds": "bounds_mm",
+    "category": "target_category",
+    "levels_target": "target_levels",
+    "target_level": "target_levels",
+    "source": "source_level",
+}
+
+# Internal pass-through keys injected by Python dispatchers (allowed even if not listed in public schema)
+INTERNAL_PASSTHROUGH_KEYS = {
+    "rect_rfa_path",
+    "round_rfa_path",
+    "struct_rect_rfa_path",
+    "struct_round_rfa_path",
+    "beam_rfa_path",
+    "steel_rfa_path",
+    "footing_rfa_path",
+    "room_tag_rfa",
+    "titleblock_rfa",
+    "rft_path",
+    "door_tag_rfa",
+    "window_tag_rfa",
+}
+
+
+def get_tools_for_profile(profile="all"):
+    p = (profile or "all").strip().lower()
+    excluded = PROFILE_EXCLUDES.get(p, set())
+    if not excluded:
+        return TOOLS
+    return [t for t in TOOLS if t["name"] not in excluded]
+
+
+def _is_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _is_integer(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_pt2(v):
+    return isinstance(v, list) and len(v) == 2 and _is_number(v[0]) and _is_number(v[1])
+
+
+def _suggest_key(bad_key, allowed_keys):
+    if bad_key in COMMON_ALIASES and COMMON_ALIASES[bad_key] in allowed_keys:
+        return COMMON_ALIASES[bad_key]
+    matches = difflib.get_close_matches(bad_key, list(allowed_keys), n=1, cutoff=0.6)
+    return matches[0] if matches else None
+
+
+def _check_type(val, schema_type):
+    if schema_type == "string":
+        return isinstance(val, str)
+    if schema_type == "boolean":
+        return isinstance(val, bool)
+    if schema_type == "integer":
+        return _is_integer(val)
+    if schema_type == "number":
+        return _is_number(val)
+    if schema_type == "array":
+        return isinstance(val, list)
+    if schema_type == "object":
+        return isinstance(val, dict)
+    return True
+
+
+def _validate_object_fields(obj, schema, prefix, errors, allow_internal=False):
+    props = schema.get("properties") or {}
+    allowed = set(props.keys())
+    if allow_internal:
+        allowed |= INTERNAL_PASSTHROUGH_KEYS
+
+    # 1) Required fields
+    for req in schema.get("required") or []:
+        if req not in obj or obj[req] is None:
+            alias_hit = [k for k in obj.keys() if _suggest_key(k, {req}) == req]
+            if alias_hit:
+                errors.append(f"缺少必填参数 '{prefix}{req}'（你传了 '{prefix}{alias_hit[0]}'，请改名为 '{req}'）")
+            else:
+                errors.append(f"缺少必填参数 '{prefix}{req}'")
+        elif props.get(req, {}).get("type") == "string" and isinstance(obj[req], str) and not obj[req].strip():
+            errors.append(f"必填字符串参数 '{prefix}{req}' 不能为空")
+
+    # 2) Unknown keys with typo suggestions
+    if props:
+        for k in obj.keys():
+            if k not in allowed:
+                sugg = _suggest_key(k, set(props.keys()))
+                if sugg:
+                    errors.append(f"未知参数 '{prefix}{k}'，你是不是想写 '{sugg}'？")
+                else:
+                    sample = ", ".join(sorted(props.keys())[:10])
+                    errors.append(f"未知参数 '{prefix}{k}'（允许的参数包括: {sample}）")
+
+    # 3) Type, enum & nested array-of-object checks
+    for k, v in obj.items():
+        if v is None or k not in props:
+            continue
+        ps = props[k]
+        st = ps.get("type")
+        if st and not _check_type(v, st):
+            errors.append(f"参数 '{prefix}{k}' 类型错误：需要 {st}，但收到 {type(v).__name__} ({repr(v)[:60]})")
+            continue
+        if "enum" in ps and v not in ps["enum"]:
+            errors.append(f"参数 '{prefix}{k}' 取值 '{v}' 不合法，可选值: {ps['enum']}")
+            continue
+        if st == "array" and isinstance(v, list):
+            item_schema = ps.get("items")
+            if isinstance(item_schema, dict):
+                it_type = item_schema.get("type")
+                for idx, elem in enumerate(v[:50]):
+                    if it_type and not _check_type(elem, it_type):
+                        errors.append(f"参数 '{prefix}{k}[{idx}]' 类型错误：需要 {it_type}，但收到 {type(elem).__name__}")
+                        break
+                    if it_type == "object" and item_schema.get("properties") and isinstance(elem, dict):
+                        _validate_object_fields(elem, item_schema, f"{prefix}{k}[{idx}].", errors)
+                        if len(errors) >= 6:
+                            return
+
+
+def validate_tool_args(name, args):
+    """Fast zero-dependency pre-validation giving weak models exact fix hints before touching Revit."""
+    tool = TOOLS_BY_NAME.get(name)
+    if not tool:
+        sugg = difflib.get_close_matches(name or "", list(TOOLS_BY_NAME.keys()), n=3, cutoff=0.5)
+        hint = f"最接近的工具名: {sugg}" if sugg else "请先调用 tools/list 查看 48 个可用工具。"
+        return {"ok": False, "error": f"Unknown tool: {name}", "hint": hint}
+
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        return {
+            "ok": False,
+            "error": f"Invalid arguments for {name}: expected JSON object, got {type(args).__name__}.",
+            "hint": "工具 arguments 必须是 JSON 对象（字典）。",
+        }
+
+    schema = tool.get("inputSchema") or {}
+    errors = []
+    _validate_object_fields(args, schema, "", errors, allow_internal=True)
+
+    # 4) Domain / geometry semantic sanity checks
+    if not errors:
+        if name in ("revit_create_walls", "revit_create_beams"):
+            key = "walls" if name == "revit_create_walls" else "beams"
+            items = args.get(key) or []
+            if len(items) == 0:
+                errors.append(f"'{key}' 数组不能为空，请至少传入 1 条构件数据。")
+            for idx, it in enumerate(items[:100]):
+                p0, p1 = it.get("p0"), it.get("p1")
+                if not _is_pt2(p0) or not _is_pt2(p1):
+                    errors.append(f"'{key}[{idx}]' 的 p0/p1 必须是二维毫米坐标数组 [x, y]，例如 [0, 0] 和 [6000, 0]。")
+                    break
+                if abs(p0[0] - p1[0]) < 1.0 and abs(p0[1] - p1[1]) < 1.0:
+                    errors.append(f"'{key}[{idx}]' 起终点重合（长度 < 1mm）：p0={p0}, p1={p1}，请检查坐标。")
+                    break
+
+        elif name in ("revit_create_floor", "revit_create_roof"):
+            pts = args.get("points_mm") or []
+            if len(pts) < 3:
+                errors.append("'points_mm' 多边形至少需要 3 个二维顶点 [[x0,y0], [x1,y1], [x2,y2]]。")
+            else:
+                for idx, pt in enumerate(pts[:100]):
+                    if not _is_pt2(pt):
+                        errors.append(f"'points_mm[{idx}]' 必须是 [x, y] 数值坐标，收到 {repr(pt)[:50]}。")
+                        break
+
+        elif name == "revit_create_columns":
+            if len(args.get("columns") or []) == 0:
+                errors.append("'columns' 数组不能为空，请至少传入 1 根柱坐标 {x_mm, y_mm}。")
+
+        elif name == "revit_place_openings":
+            ops = args.get("openings") or []
+            if len(ops) == 0:
+                errors.append("'openings' 数组不能为空。")
+            for idx, op in enumerate(ops[:50]):
+                if not any(op.get(k) is not None for k in ("symbol_id", "family_name", "symbol_name")):
+                    errors.append(f"'openings[{idx}]' 缺少族标识，请传 symbol_id 或 family_name（先用 revit_resolve_arch_family(load=true) 获取）。")
+                    break
+                has_xy = op.get("x_mm") is not None and op.get("y_mm") is not None
+                has_wall_off = op.get("wall_id") is not None and op.get("offset_along_wall_mm") is not None
+                if not has_xy and not has_wall_off:
+                    errors.append(f"'openings[{idx}]' 缺少定位坐标：请传 (x_mm, y_mm) 或 (wall_id, offset_along_wall_mm)。")
+                    break
+
+        elif name == "revit_create_stair":
+            mode = args.get("mode", "straight")
+            if mode == "straight":
+                p0, p1 = args.get("p0"), args.get("p1")
+                if not _is_pt2(p0) or not _is_pt2(p1):
+                    errors.append("直跑楼梯 (mode='straight') 必须提供 p0=[x0,y0] 和 p1=[x1,y1] 毫米坐标。")
+                elif abs(p0[0] - p1[0]) < 10.0 and abs(p0[1] - p1[1]) < 10.0:
+                    errors.append("直跑楼梯 p0 与 p1 过于接近或重合，请检查梯段长度。")
+            elif mode == "spiral":
+                if not _is_pt2(args.get("center_mm")):
+                    errors.append("螺旋楼梯 (mode='spiral') 必须提供 center_mm=[cx, cy] 圆心坐标。")
+
+        elif name == "revit_create_section":
+            p0, p1 = args.get("p0"), args.get("p1")
+            if not _is_pt2(p0) or not _is_pt2(p1):
+                errors.append("剖面切线 p0/p1 必须是二维坐标 [x, y]（单位 mm）。")
+            elif abs(p0[0] - p1[0]) < 10.0 and abs(p0[1] - p1[1]) < 10.0:
+                errors.append("剖面切线 p0 与 p1 不能重合。")
+
+        elif name == "revit_create_railing":
+            if not args.get("stair_id") and len(args.get("points_mm") or []) < 2:
+                errors.append("revit_create_railing 必须提供 stair_id（绑定楼梯）或至少 2 个顶点的 points_mm 折线。")
+
+        elif name == "revit_create_rebar":
+            has_host = (args.get("host_id") is not None and args.get("host_id", 0) > 0) or bool(args.get("host_ids"))
+            if not has_host and not args.get("target_category"):
+                errors.append("请指定配筋宿主：传 host_id、host_ids=[...]，或 target_category='beams'|'columns'|'foundations'|'floors'。")
+
+        elif name == "revit_create_foundations":
+            if args.get("auto_under_columns") is False and len(args.get("foundations") or []) == 0:
+                errors.append("当 auto_under_columns=false 时，必须提供非空的 foundations=[{x_mm, y_mm, ...}] 坐标列表。")
+
+        elif name == "revit_copy_level_elements":
+            if len(args.get("target_levels") or []) == 0:
+                errors.append("'target_levels' 不能为空，例如 ['3F', '4F', '5F']。")
+
+        elif name == "revit_cut_floor_opening":
+            if args["min_x_mm"] >= args["max_x_mm"] or args["min_y_mm"] >= args["max_y_mm"]:
+                errors.append(
+                    f"洞口坐标范围无效：必须满足 min_x_mm < max_x_mm 且 min_y_mm < max_y_mm，"
+                    f"收到 X=[{args['min_x_mm']}, {args['max_x_mm']}], Y=[{args['min_y_mm']}, {args['max_y_mm']}]。"
+                )
+
+        elif name == "revit_create_topography_and_pad":
+            b = args.get("bounds_mm") or []
+            if len(b) != 4 or not all(_is_number(x) for x in b):
+                errors.append("'bounds_mm' 必须是 4 个毫米数值 [min_x, min_y, max_x, max_y]。")
+            elif b[0] >= b[2] or b[1] >= b[3]:
+                errors.append(f"'bounds_mm' 必须满足 min_x < max_x 且 min_y < max_y，收到 {b}。")
+
+        elif name == "revit_create_sloped_ramp":
+            quads = args.get("quads_mm") or []
+            if len(quads) == 0:
+                errors.append("'quads_mm' 不能为空。")
+            for idx, q in enumerate(quads[:50]):
+                pts = q.get("pts") or []
+                zs = q.get("z_offsets") or []
+                if len(pts) != 4 or not all(_is_pt2(pt) for pt in pts):
+                    errors.append(f"'quads_mm[{idx}].pts' 必须是 4 个二维顶点 [[x0,y0], ..., [x3,y3]]。")
+                    break
+                if len(zs) != 4 or not all(_is_number(z) for z in zs):
+                    errors.append(f"'quads_mm[{idx}].z_offsets' 必须是与 4 个顶点对应的 4 个 Z 偏移数值（mm）。")
+                    break
+
+        elif name == "revit_create_steps":
+            if not _is_pt2(args.get("origin_mm")):
+                errors.append("'origin_mm' 必须是二维坐标 [x, y]（单位 mm）。")
+
+        elif name == "revit_place_trees":
+            if len(args.get("trees") or []) == 0:
+                errors.append("'trees' 数组不能为空。")
+
+        elif name == "revit_resolve_arch_family":
+            role = (args.get("role") or "").strip()
+            if role and role not in ARCH_ROLE_PRESETS:
+                # Allow Chinese/free keywords to fall through to disk search, only warn if clearly a typo of a preset
+                pass
+
+    if errors:
+        return {
+            "ok": False,
+            "error": f"Parameter validation failed for '{name}': " + "; ".join(errors[:6]),
+            "validation_errors": errors[:6],
+            "hint": "请根据 validation_errors 修正参数名或坐标格式后重试（本次未向 Revit 发送请求，未修改模型）。",
+        }
+    return None
+
+
 def call_bridge(route, payload=None, timeout=65):
     url = BASE_URL + route
     headers = {"Accept": "application/json"}
@@ -1040,11 +1504,18 @@ def call_bridge(route, payload=None, timeout=65):
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="replace")
         try:
-            return json.loads(raw)
+            parsed = json.loads(raw)
         except Exception:
-            return {"ok": False, "http_status": e.code, "error": raw}
+            parsed = {"ok": False, "http_status": e.code, "error": raw}
+        if e.code == 401 and "hint" not in parsed:
+            parsed["hint"] = "本地 Token 校验失败。请核对 REVIT_BRIDGE_TOKEN 与 %LOCALAPPDATA%\\Revit2018Bridge\\bridge.token，或运行 doctor.bat 排查。"
+        return parsed
     except Exception as e:
-        return {"ok": False, "error": f"Bridge unreachable at {BASE_URL} (is Revit 2018 running with Revit2018Bridge loaded?): {e}"}
+        return {
+            "ok": False,
+            "error": f"Bridge unreachable at {BASE_URL} (is Revit 2018 running with Revit2018Bridge loaded?): {e}",
+            "hint": "请确认 Revit 2018 已启动并在插件提示中点击「总是加载」；若仍无法连接，请运行仓库根目录 doctor.bat 一键诊断。",
+        }
 
 
 def search_library(args):
@@ -1054,7 +1525,11 @@ def search_library(args):
     limit = int(args.get("limit", 25))
     root = os.path.join(LIBRARY_ROOT, subfolder) if subfolder else LIBRARY_ROOT
     if not os.path.isdir(root):
-        return {"ok": False, "error": f"Library folder not found: {root}"}
+        return {
+            "ok": False,
+            "error": f"Library folder not found: {root}",
+            "hint": "未找到 Revit 2018 族库目录。请在 MCP 配置的 env 中设置 REVIT_LIBRARY_ROOT 指向本机 .rfa 族库根目录，或运行 doctor.bat 检查。",
+        }
     matches = []
     for dirpath, _, filenames in os.walk(root):
         if only_3d and (os.sep + "2D" + os.sep in dirpath + os.sep or dirpath.endswith(os.sep + "2D")):
@@ -1090,7 +1565,18 @@ def resolve_arch_family(args):
                 best = res["matches"][0]
                 break
     if not best:
-        return {"ok": False, "role": role, "error": f"No matching 3D .rfa found for role '{role}' under {LIBRARY_ROOT}"}
+        sugg = difflib.get_close_matches(role, list(ARCH_ROLE_PRESETS.keys()), n=3, cutoff=0.4)
+        out = {
+            "ok": False,
+            "role": role,
+            "error": f"No matching 3D .rfa found for role '{role}' under {LIBRARY_ROOT}",
+            "available_roles": sorted(ARCH_ROLE_PRESETS.keys()),
+        }
+        if sugg:
+            out["hint"] = f"未找到角色 '{role}'，你是不是想用 {sugg}？也可用 revit_search_library 按中文关键词搜索。"
+        else:
+            out["hint"] = "请从 available_roles 中选择预设角色，或调用 revit_search_library(keyword=...) 手动查找 .rfa 文件。"
+        return out
     if not args.get("load", False):
         return {"ok": True, "role": role, "resolved": best}
 
@@ -1152,6 +1638,9 @@ DIRECT_ROUTES = {
 
 
 def dispatch_tool(name, args):
+    val_err = validate_tool_args(name, args)
+    if val_err is not None:
+        return val_err
     args = args or {}
     if name == "revit_health":
         res = call_bridge("/health")
@@ -1159,6 +1648,18 @@ def dispatch_tool(name, args):
         res["library_root"] = LIBRARY_ROOT
         res["library_exists"] = os.path.isdir(LIBRARY_ROOT)
         res["token_loaded"] = bool(_load_bridge_token())
+        res["mcp_version"] = SERVER_INFO["version"]
+        if res.get("ok"):
+            bridge_ver = str(res.get("version") or "").strip()
+            res["bridge_version"] = bridge_ver
+            if bridge_ver and bridge_ver != SERVER_INFO["version"]:
+                res["version_mismatch"] = True
+                res["warning"] = (
+                    f"Version mismatch: Revit loaded DLL is v{bridge_ver}, while Python MCP is v{SERVER_INFO['version']}. "
+                    "Close Revit 2018 and re-run install.bat to compile the latest DLL, then restart Revit."
+                )
+            else:
+                res["version_mismatch"] = False
         return res
     if name == "revit_search_library":
         return search_library(args)
@@ -1260,7 +1761,62 @@ def send_msg(obj):
     sys.stdout.flush()
 
 
-def main():
+def handle_rpc_message(msg, profile="all"):
+    """Process a single JSON-RPC 2.0 MCP message and return response dict (or None for notifications)."""
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": params.get("protocolVersion", "2024-11-05"),
+                "capabilities": {"tools": {}},
+                "serverInfo": SERVER_INFO,
+                "instructions": MCP_INSTRUCTIONS,
+            },
+        }
+    if method == "notifications/initialized":
+        return None
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": get_tools_for_profile(profile)}}
+    if method == "tools/call":
+        tname = params.get("name")
+        targs = params.get("arguments")
+        res = dispatch_tool(tname, targs)
+        is_err = not bool(res.get("ok", False))
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
+                "isError": is_err,
+            },
+        }
+    if req_id is not None:
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+    return None
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Revit 2018 Bridge stdio MCP Server v5.1.0")
+    parser.add_argument(
+        "--profile",
+        choices=["all", "arch", "civil"],
+        default=(os.environ.get("REVIT_MCP_PROFILE") or "all").strip().lower(),
+        help="Tool profile exposed in tools/list (all=48, arch=43, civil=41). Default: all.",
+    )
+    parsed, _ = parser.parse_known_args(argv)
+    profile = parsed.profile if parsed.profile in PROFILE_EXCLUDES else "all"
+
     try:
         sys.stdin.reconfigure(encoding="utf-8", errors="replace")
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -1274,47 +1830,9 @@ def main():
             msg = json.loads(raw_line)
         except Exception:
             continue
-
-        req_id = msg.get("id")
-        method = msg.get("method")
-        params = msg.get("params") or {}
-
-        if method == "initialize":
-            send_msg({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "protocolVersion": params.get("protocolVersion", "2024-11-05"),
-                    "capabilities": {"tools": {}},
-                    "serverInfo": SERVER_INFO,
-                    "instructions": MCP_INSTRUCTIONS
-                }
-            })
-        elif method == "notifications/initialized":
-            continue
-        elif method == "ping":
-            send_msg({"jsonrpc": "2.0", "id": req_id, "result": {}})
-        elif method == "tools/list":
-            send_msg({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
-        elif method == "tools/call":
-            tname = params.get("name")
-            targs = params.get("arguments") or {}
-            res = dispatch_tool(tname, targs)
-            is_err = not bool(res.get("ok", False))
-            send_msg({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
-                    "isError": is_err
-                }
-            })
-        elif req_id is not None:
-            send_msg({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32601, "message": f"Method not found: {method}"}
-            })
+        resp = handle_rpc_message(msg, profile=profile)
+        if resp is not None:
+            send_msg(resp)
 
 
 if __name__ == "__main__":

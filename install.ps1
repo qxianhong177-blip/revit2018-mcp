@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     One-click installer for Revit 2018 Bridge MCP (zero Visual Studio / NuGet / pip dependencies).
 .DESCRIPTION
@@ -135,11 +135,31 @@ if (-not (Test-Path $csCore) -or -not (Test-Path $csModel) -or -not (Test-Path $
     exit 1
 }
 
-Write-Step "1/6 Detecting Autodesk Revit 2018 installation..."
+Write-Step "1/6 Detecting Autodesk Revit 2018 installation & process lock..."
+$runningRevit = Get-Process -Name "Revit" -ErrorAction SilentlyContinue
+if ($runningRevit -and (-not $DryRun)) {
+    Write-Warn "检测到 Autodesk Revit 正在运行 (PID: $(($runningRevit | Select-Object -ExpandProperty Id) -join ', '))！"
+    Write-Warn "Revit 运行时会锁定 Revit2018Bridge_v2.dll，必须先保存项目并完全关闭 Revit 2018。"
+    $canPrompt = $false
+    try { $canPrompt = -not [Console]::IsInputRedirected } catch {}
+    if ($canPrompt) {
+        Read-Host "  请关闭 Revit 2018 后按回车继续安装 (或 Ctrl+C 取消)" | Out-Null
+        $runningRevit = Get-Process -Name "Revit" -ErrorAction SilentlyContinue
+        if ($runningRevit) {
+            Write-Err "Revit 仍在运行，无法覆盖 DLL。请彻底退出 Revit 2018 后重新双击 install.bat。"
+            exit 2
+        }
+    } else {
+        Write-Err "Revit is currently running and locks Revit2018Bridge_v2.dll. Close Revit 2018 first, then re-run install.ps1."
+        exit 2
+    }
+}
+
 $detectedRevit = Find-Revit2018Dir $RevitDir
 if (-not $detectedRevit) {
-    Write-Err "Revit 2018 was not found automatically (RevitAPI.dll / RevitAPIUI.dll missing)."
-    Write-Host '  Please specify your Revit 2018 folder manually, e.g.:' -ForegroundColor Yellow
+    Write-Err "未能自动找到 Autodesk Revit 2018（缺少 RevitAPI.dll / RevitAPIUI.dll）。"
+    Write-Host '  常见原因：Revit 2018 安装在非常规目录，或本机安装的是其他年份版本（如 2020/2023）。' -ForegroundColor Yellow
+    Write-Host '  请手动指定你的 Revit 2018 安装目录，例如：' -ForegroundColor Yellow
     Write-Host '    .\install.ps1 -RevitDir "C:\Program Files\Autodesk\Revit 2018"' -ForegroundColor Yellow
     exit 1
 }
@@ -166,24 +186,37 @@ $tokenFile = Join-Path $InstallDir "bridge.token"
 $addinDir  = Join-Path $env:APPDATA "Autodesk\Revit\Addins\2018"
 $addinXml  = Join-Path $addinDir "Revit2018Bridge.addin"
 
-Write-Step "2/6 Compiling Revit2018Bridge v5.0.1 DLL (48 native tools: 16G101 3D Rebar, Smart CAD Wall/Col Recognition, Civil Frame, Curtain Walls, Clash Radar, BOM CSV)..."
+Write-Step "2/6 Compiling Revit2018Bridge v5.1.0 DLL (48 native tools: 16G101 3D Rebar, Smart CAD Recognition, Civil Frame, Weak-Model Hints & Dry-Run)..."
 if ($DryRun) {
     Write-Warn "[DryRun] Would compile $csCore + $csModel + $csPro + $csStruct + $csRebar -> $outDll"
 } else {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    & $csc /nologo /target:library /platform:x64 /optimize+ `
+    $cscOut = & $csc /nologo /target:library /platform:x64 /optimize+ `
         "/out:$outDll" `
         "/r:$revitApi" `
         "/r:$revitApiUi" `
         "/r:$sysWebExt" `
         /r:System.dll /r:System.Core.dll /r:Microsoft.CSharp.dll `
-        "$csCore" "$csModel" "$csPro" "$csStruct" "$csRebar"
+        "$csCore" "$csModel" "$csPro" "$csStruct" "$csRebar" 2>&1
     if ($LASTEXITCODE -ne 0) {
-        Write-Err "Compilation failed (exit code $LASTEXITCODE). If Revit 2018 is currently open, close Revit first so the DLL is not locked."
+        Write-Err "编译失败 (exit code $LASTEXITCODE)！"
+        if ($cscOut) { $cscOut | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkRed } }
+        $cscText = ($cscOut | Out-String)
+        if ($cscText -match "CS2012|being used by another process|正由另一进程使用") {
+            Write-Warn "原因诊断：目标 DLL 正被占用，请彻底关闭 Revit 2018（检查任务管理器无 Revit.exe）后重试。"
+        } elseif ($cscText -match "CS0006|metadata file.*could not be found") {
+            Write-Warn "原因诊断：引用的 RevitAPI.dll 路径无效或被杀毒软件拦截，请核对 -RevitDir。"
+        } else {
+            Write-Warn "原因诊断：请确认压缩包已完整解压（不要在 zip 压缩包内直接双击），且所有 5 个 .cs 文件完整。"
+        }
         exit $LASTEXITCODE
     }
     $dllInfo = Get-Item $outDll
     Write-Ok ("Compiled: {0} ({1:N0} bytes)" -f $dllInfo.FullName, $dllInfo.Length)
+    $legacyDll = Join-Path $InstallDir "Revit2018Bridge.dll"
+    if (Test-Path $legacyDll) {
+        Write-Warn "检测到旧版残留 $legacyDll（当前 .addin 使用 Revit2018Bridge_v2.dll，可放心忽略或手动删除）。"
+    }
 }
 
 # =========================================================================
@@ -255,7 +288,7 @@ if ($pyExe) {
 # =========================================================================
 # 6. Auto-Detect & Optionally Auto-Configure Local AI MCP Clients
 # =========================================================================
-Write-Step "6/6 Detecting local AI clients (DeepSeek Harness / Cursor / Claude Desktop)..."
+Write-Step "6/6 Detecting local AI clients (DSH / Cursor / Claude Desktop / Cline / Trae / Cherry Studio)..."
 if ($hasRealPy -and (Test-Path $cfgPy) -and (-not $NoAutoConfigure)) {
     $detected = & $pyExe $cfgPy --python $pyExe --mcp $mcpPy --token $bridgeToken --detect-only 2>$null
     if ($detected -and ($detected -notcontains "NO_CLIENTS_DETECTED")) {
@@ -309,3 +342,4 @@ Write-Host @"
 }
 "@ -ForegroundColor Gray
 Write-Host "Note: On the same PC, revit2018_mcp.py also auto-reads $tokenFile if REVIT_BRIDGE_TOKEN is omitted." -ForegroundColor DarkGray
+Write-Host "Tip: 启动 Revit 2018 后，双击根目录 doctor.bat 可 1 秒验证环境、令牌、端口与客户端配置是否全部就绪！" -ForegroundColor Cyan

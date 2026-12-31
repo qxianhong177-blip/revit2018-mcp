@@ -253,6 +253,7 @@ namespace Revit2018Bridge
         {
             if (doc == null) return new Dictionary<string, object> { { "ok", false }, { "error", "No active document." } };
             string target = GetString(payload, "batch_id", "latest");
+            bool dryRun = GetBool(payload, "dry_run", false);
             var byBatch = new Dictionary<string, List<ElementId>>();
             foreach (Element el in new FilteredElementCollector(doc).WhereElementIsNotElementType())
             {
@@ -274,7 +275,38 @@ namespace Revit2018Bridge
             }
             List<ElementId> toDelete;
             if (!byBatch.TryGetValue(target, out toDelete) || toDelete.Count == 0)
-                return new Dictionary<string, object> { { "ok", false }, { "error", "Batch not found: " + target } };
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "error", "Batch not found: " + target },
+                    { "available_batches", byBatch.Keys.OrderBy(k => k).ToList() }
+                };
+            }
+
+            if (dryRun)
+            {
+                var catCounts = new Dictionary<string, int>();
+                var sampleIds = new List<int>();
+                foreach (ElementId id in toDelete)
+                {
+                    Element el = doc.GetElement(id);
+                    if (el == null) continue;
+                    string cn = (el.Category != null && !string.IsNullOrEmpty(el.Category.Name)) ? el.Category.Name : el.GetType().Name;
+                    catCounts[cn] = catCounts.ContainsKey(cn) ? (catCounts[cn] + 1) : 1;
+                    if (sampleIds.Count < 20) sampleIds.Add(id.IntegerValue);
+                }
+                return new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "dry_run", true },
+                    { "target_batch", target },
+                    { "would_delete_count", toDelete.Count },
+                    { "by_category", catCounts },
+                    { "sample_ids", sampleIds },
+                    { "hint", "预览模式未删除任何构件。确认无误后请传 dry_run=false 执行撤回。" }
+                };
+            }
 
             BridgeFailurePreprocessor pre;
             int deleted = 0;

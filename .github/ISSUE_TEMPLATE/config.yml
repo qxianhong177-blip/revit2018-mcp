@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 📖 查看开箱即用提示词模板 (examples/prompts.md)
+    url: https://github.com/qxianhong177-blip/revit2018-mcp/blob/main/examples/prompts.md
+    about: 复制 60 秒首秀模板、CAD 自动翻模、框架教学楼与 16G101 平法配筋模板
+  - name: 🛠️ 常见安装与连接问题 FAQ (README)
+    url: https://github.com/qxianhong177-blip/revit2018-mcp#常见问题排查faq
+    about: 先看 FAQ 或双击 doctor.bat 一键体检，多数连接/端口问题 1 分钟即可定位

@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  python-tests:
+    name: Python ${{ matrix.python-version }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ windows-latest, ubuntu-latest ]
+        python-version: [ "3.8", "3.12" ]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Compile Python sources
+        run: python -m py_compile src/revit2018_mcp.py src/revit_cli.py src/revit_doctor.py src/configure_clients.py tests/test_mcp_suite.py
+      - name: Run zero-dependency unit tests
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+  powershell-syntax:
+    name: PowerShell Script Syntax Check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse PowerShell scripts with AST parser
+        shell: pwsh
+        run: |
+          $scripts = @("install.ps1", "uninstall.ps1", "scripts/build_release.ps1")
+          $hasErr = $false
+          foreach ($s in $scripts) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $s), [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors -and $errors.Count -gt 0) {
+              Write-Host "Syntax errors in $s :" -ForegroundColor Red
+              $errors | ForEach-Object { Write-Host "  Line $($_.Extent.StartLineNumber): $($_.Message)" -ForegroundColor Red }
+              $hasErr = $true
+            } else {
+              Write-Host "[OK] $s parsed cleanly" -ForegroundColor Green
+            }
+          }
+          if ($hasErr) { exit 1 }
