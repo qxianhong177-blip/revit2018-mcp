@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""CLI client v5.1.0 for Revit2018Bridge (http://127.0.0.1:48884)."""
+"""CLI client v5.2.0 for Revit2018Bridge (http://127.0.0.1:48884)."""
 import argparse
 import json
 import os
@@ -65,7 +65,7 @@ def main():
     except Exception:
         pass
 
-    p = argparse.ArgumentParser(description="Revit2018Bridge CLI v5.1.0")
+    p = argparse.ArgumentParser(description="Revit2018Bridge CLI v5.2.0")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pdoc = sub.add_parser("doctor", help="Run full one-click environment, DLL, token & client diagnostics")
@@ -127,6 +127,9 @@ def main():
 
     sub.add_parser("audit")
     sub.add_parser("batches")
+    pdel = sub.add_parser("delete", help="Delete one or more elements by ElementId")
+    pdel.add_argument("ids", nargs="+", type=int)
+    pdel.add_argument("--dry-run", action="store_true")
     prb = sub.add_parser("rollback")
     prb.add_argument("--batch", default="latest")
     prb.add_argument("--dry-run", action="store_true")
@@ -210,6 +213,8 @@ def main():
         res = call_bridge("/audit_model", {})
     elif args.cmd == "batches":
         res = call_bridge("/list_batches")
+    elif args.cmd == "delete":
+        res = call_bridge("/delete_elements", {"element_ids": args.ids, "dry_run": args.dry_run})
     elif args.cmd == "rollback":
         payload = {"batch_id": args.batch}
         if args.dry_run: payload["dry_run"] = True

@@ -1,7 +1,7 @@
 # Revit 2018 Bridge MCP (`revit2018-bridge`)
 
 > **专为国内高校土木 / 建筑 / 工程造价 / BIM 专业大学生打造的开源 Revit 2018 MCP 服务**  
-> Zero-dependency C# Add-in + Python stdio MCP Server (`v5.1.0`, **48 Native Tools**) for **Autodesk Revit 2018** (.NET Framework 4.6)
+> Zero-dependency C# Add-in + Python stdio MCP Server (`v5.2.0`, **52 Native Tools**) for **Autodesk Revit 2018** (.NET Framework 4.6)
 
 [![Revit](https://img.shields.io/badge/Autodesk%20Revit-2018%20(x64)-0696D7?style=flat-square)](#)
 [![MCP](https://img.shields.io/badge/Protocol-MCP%20stdio-10B981?style=flat-square)](#)
@@ -55,7 +55,14 @@
   - Revit 端插件 `Revit2018Bridge.cs` 使用 Windows 自带 `.NET Framework 4.x csc.exe` 直接编译，**不需要安装 Visual Studio 或 NuGet**；
   - MCP 端 `revit2018_mcp.py` 仅使用 Python 3 标准库，**不需要 `pip install`**；
   - 本地回环纯 TCP 通信（`127.0.0.1:48884`），**不需要管理员权限或 `netsh urlacl`**，机房普通账号也能跑。
-- **杜绝模态弹窗卡死**：内置 `IFailuresPreprocessor` 自动吞并警告、安全回滚致命错误；载入带 `.txt` 类型目录的族（如 `办公桌 1.rfa`）时自动调用 `LoadFamilySymbol`，不再弹出卡死对话框。
+- **杜绝模态弹窗卡死（v5.2 全局护盾升级）**：所有原生事务内置 `IFailuresPreprocessor` 自动吞并警告、安全回滚致命错误；v5.2 在 `revit_exec` 外层进一步挂接临时 `Application.FailuresProcessing` 全局防弹窗护盾（即使脚本里手写 `new Transaction(fdoc, ...)` 也不会弹出阻塞主线程的警告框）；载入带 `.txt` 类型目录的族时自动调用 `LoadFamilySymbol`。
+- **原生参数化异形窗/飘窗 `.rfa` 一键生成器 + 双跑转折楼梯 + 精细 CRUD（v5.2 实测重构新增）**：
+  - **`revit_create_custom_window_rfa`**：原生基于 `公制窗.rft` 自动生成三面飘窗（`bay_3sided`）、矩形飘窗（`bay_rect`）、多格平开窗（`casement`）或拱形窗（`arched`）**真 `OST_Windows` 可载入族**并自动载入项目与打 `type_mark`——彻底告别用 `OST_GenericModel` 冒充窗导致门窗表为空，把自定义窗族建模从 30 分钟压到 10 秒！
+  - **`revit_create_stair` 新增双跑转折模式**：除直跑/螺旋外，原生支持 `mode="u_shaped"`（180° 双跑+自动休息平台）与 `mode="l_shaped"`（90° 双跑+自动平台），直接产出真原生 `OST_Stairs`；
+  - **精细单构件编辑与清理**：新增 **`revit_delete_elements`**（按 ID 批量删除，支持 `dry_run=true`）与 **`revit_set_parameters`**（改任意实例/类型参数，支持 `thickness_mm` 真改楼板 `CompoundStructure` 层厚）；`revit_create_floor` 同步修复了上层标高生成位置并支持直接传 `thickness_mm`；
+  - **房间/明细表/图纸防踩坑全面加固**：`revit_create_rooms` 改为逐房间 `SubTransaction` 隔离（单个未闭合边界不再回滚整批有效房间，失败时自动吐出当前层 `available_closed_circuits_mm` 闭合环坐标）；`revit_create_schedule` 自动汇报 `element_count`/`is_empty` 并支持 `delete_if_empty=true` 防空表；`revit_create_sheet` 支持 `replace_existing=true`（告别 `-2` 后缀）、`steal_viewports=true`（跨图重用视图）及 `titleblock_params`（一键填写图签项目名/设计/审核）；
+  - **专为 DeepSeek (`dsh` / `flash`) 降低提示词门槛 & 节省上下文**：新增 **`revit_get_workflow`** 工具与标准 MCP **`prompts/list` / `prompts/get`**（一句话任务自动按需拉取 4 阶段作业卡，不再每次手动贴几十行提示词）；精简工具 Schema、全链路改用紧凑单行 JSON（省 30–50% 返回 Token）、自动合并重复警告为 `(xN)`，并支持 `revit_export_view(return_image=true)` 直接内联回传 PNG 供视觉复核；
+  - **14 项体检精准消误报 + 防偷懒守门**：`revit_audit_model` 消除厨房嵌套水槽、挂墙/台下洗手盆及室内楼板的悬空误报，同时严抓 `OST_GenericModel` 冒充门窗/304.8 倍英尺单位错误及“画完墙体却零门窗/零楼板/零楼梯”半成品偷懒行为。
 - **16G101 / 22G101 中国平法标注 → 自动配真三维钢筋（v5.0 王炸新增）**：新增 **`revit_create_rebar`**，直接把平法标注丢给 AI（如 `KZ1 500x500 12C20 C10@100/200`、`KL1 250x600 C8@100/200(2) 2C20; 4C22 G4C12`、`DJJ01 B:C12@150/C12@150`），即可在框架梁、结构柱、独立基础及现浇楼板内原生生成**真三维 `OST_Rebar` 实体钢筋**（含上下纵筋、腰筋 `G/N`、三段式抗震加密/非加密封闭箍筋 + 135° 弯钩、基础/楼板双向正交钢筋网），并自动开启 `{三维}` 视图无遮挡实体显示与精确钢筋重量计算；
 - **CAD `.dwg`/`.dxf` 智能双墙合并 & 矩形柱识别（v5.0 重磅升级）**：升级 **`revit_read_linked_cad`**，在 C# 底层直接将平行且间距 `90～400mm` 的双墙线**自动合并成墙中心线 + 实测墙厚（`detected_walls`）**，并把闭合矩形柱框**自动识别成柱中心 `(x,y)` + 截面 `b×h`（`detected_columns`）**，让 DeepSeek / 轻量模型不再面对几百根散线算晕，直接无脑喂给建墙/建柱工具！
 - **土木课设/毕设“框架结构全家桶”（v4.5 新增）**：补齐土木工程毕业设计 90% 高频刚需的**钢筋混凝土框架结构**核心积木——新增 **`revit_create_beams`**（按轴网端点批量建混凝土矩形主次梁/钢梁）、**`revit_create_foundations`**（在全部底层柱脚一键居中生成矩形/坡形/三阶独立基础或桩基承台，零重复算坐标）与 **`revit_copy_level_elements`**（**标准层 3 秒一键复制**：把建好的 `2F` 柱、梁、板、洞口、墙、门窗整层复制到 `3F～6F` 并自动重绑顶底标高，零偏移漂移）；
@@ -75,7 +82,7 @@
   - **零依赖自动化测试 + GitHub Actions CI + Release SHA-256 校验和**：全部 48 工具路由与 C# 路由自动对齐校验，杜绝“改一个工具坏另一个”。
 - **小白一键自动写入 6 大 AI 客户端配置（v4.0 → v5.1 升级）**：双击 `install.bat` 编译前会自动检测 `Revit.exe` 是否占锁，编译完自动探测本机的 **DeepSeek Harness (`dsh`) / Cursor / Claude Desktop / Cline (VS Code) / Trae / Cherry Studio**，按一下回车即可自动备份原配置并无痛写入 MCP 配置（含 Token 同步，不再手改 JSON/YAML！）；
 - **一键撤回与快照备份**：每次建模自动写入 `MCP:<batch_id>` 批次标签，画错直接 `revit_rollback_batch` 一键清空重来；大改前可 `revit_checkpoint` 一键留存时间戳备份；
-- **全原生编译 + 内存防泄漏 + 本地门锁**：全部 48 个内置工具均为 C# 原生路由（零动态编译内存泄漏），`/exec` 启用 SHA-256 编译缓存；本地端口内置 **`X-Bridge-Token` 鉴权 + 拒绝浏览器跨域 `Origin` 请求**。
+- **全原生编译 + 内存防泄漏 + 本地门锁**：全部 52 个内置工具（50 个 C# 原生路由 + 2 个本地 Python 工具）零动态编译内存泄漏，`/exec` 启用 SHA-256 编译缓存且支持 `REVIT_BRIDGE_DISABLE_EXEC=1` 禁用；本地端口内置 **`X-Bridge-Token` 鉴权 + 拒绝浏览器跨域 `Origin` 请求**。
 - **深度适配中国本土建筑/土木建模与 BIM 考试**：
   - 内置 24 类高频中国建筑与结构族库语义解析（混凝土矩形梁、H 型钢梁、矩形/坡形/三阶独立基础、桩承台、混凝土框架矩形柱/圆柱、卷帘门、带贴面平开窗/上悬窗、三层三列组合窗、飘窗、入户防盗门、带亮窗嵌板玻璃门/推拉门、建筑装饰柱、乔木/灌木等）；
   - 支持核心居轴 + 外保温偏心复合墙、原生 `TopographySurface` + `BuildingPad` 基坑开挖、防呆斜坡道生成器、平面多道轴网标注与门窗自动标记；
@@ -91,10 +98,10 @@
 - Python 3.8+（建议官方安装包，避开 Windows Store 空壳）
 
 ### 第 1 步：下载安装压缩包或克隆仓库
-- **小白直接下载（推荐）**：前往右侧 [Releases 最新发行版](https://github.com/qxianhong177-blip/revit2018-mcp/releases/latest)，下载 **`revit2018-mcp-v5.1.0.zip`** 并完整解压到本地任意文件夹（不要在压缩包预览界面里直接双击）。
+- **小白直接下载（推荐）**：前往右侧 [Releases 最新发行版](https://github.com/qxianhong177-blip/revit2018-mcp/releases/latest)，下载 **`revit2018-mcp-v5.2.0.zip`** 并完整解压到本地任意文件夹（不要在压缩包预览界面里直接双击）。
   - 可选校验压缩包完整性（与 Release 页 `SHA256SUMS.txt` 对比）：
     ```powershell
-    Get-FileHash .\revit2018-mcp-v5.1.0.zip -Algorithm SHA256
+    Get-FileHash .\revit2018-mcp-v5.2.0.zip -Algorithm SHA256
     ```
 - **使用 Git / AI Agent 自动拉取**：
   ```powershell
@@ -166,7 +173,7 @@
 ```
 
 > **多语言 / 自定义族库路径**：默认自动按 `China → Chinese → US Metric → Generic → Libraries` 探测 `C:\ProgramData\Autodesk\RVT 2018\Libraries`。如果你的族库在其它盘符，在 `env` 中补充 `"REVIT_LIBRARY_ROOT": "D:\\RVT2018\\Libraries\\China"` 即可。  
-> **轻量模型省 Token 模式（可选）**：如果客户端上下文较紧，可在 `args` 里追加 `"--profile", "arch"`（仅建筑/BIM 考证工具）或 `"--profile", "civil"`（仅土木框架/配筋工具），默认 `"all"` 暴露全部 48 个工具。
+> **轻量模型省 Token 模式（可选）**：如果客户端上下文较紧，可在 `args` 里追加 `"--profile", "arch"`（仅建筑/BIM 考证工具，47 个）或 `"--profile", "civil"`（仅土木框架/配筋工具，44 个），默认 `"all"` 暴露全部 52 个工具。
 
 ### 第 4 步（推荐）：1 秒体检 + 60 秒跑出你的第一个模型！
 1. 启动 Revit 2018 后，双击根目录 **`doctor.bat`**（或在终端运行 `python src\revit_cli.py doctor`），确认全绿 `PASS`（自动核对版本、端口、令牌与客户端配置）。
@@ -188,11 +195,12 @@
 
 ---
 
-## 全部 48 个原生 MCP 工具一览
+## 全部 52 个原生 MCP 工具一览
 
 | 分类 | 工具名 | 核心能力 |
 |---|---|---|
-| **连通、巡检与智能 CAD 翻模** | `revit_health` | 检查桥接连通性、鉴权状态、Revit 版本、当前文档与族库路径 |
+| **连通、作业卡与智能 CAD 翻模** | `revit_health` | 检查桥接连通性、鉴权状态、Revit 版本、当前文档与族库路径 |
+| | `revit_get_workflow` | **v5.2 新增**：按场景（`bim_exam`/`cad_to_bim`/`rc_frame`/`custom_family`）按需拉取紧凑阶段作业卡与防偷懒红线（同步暴露为 MCP Prompts） |
 | | `revit_summary` | 只读 X-Ray 透视当前文档的标高(mm)、轴网(mm)、可打印视图与构件统计 |
 | | `revit_spatial_summary` | **v4.5 新增**：`<1k Token` 防失忆多层拓扑摘要（轴网跨度、各层柱梁板墙统计与缺漏提示） |
 | | `revit_query_elements` | 按楼层/类别查询构件 ID、三维包围盒(mm)、墙/梁端点、板面积、钢筋与门窗朝向 |
@@ -209,10 +217,10 @@
 | **零代码 JSON 建筑建模积木** | `revit_create_levels_grids` | 纯 JSON 批量创建/更新标高与 X/Y 轴网（自动拉伸全楼高层轴网与立面标高线、清理多余 `标高 1/2`） |
 | | `revit_create_walls` | 纯 JSON 批量建直墙/弧墙或**商业玻璃幕墙（`店面`/`幕墙`）**（支持 CoreCenterline 与顶底约束） |
 | | `revit_create_columns` | **v4.5 增强**：纯 JSON 批量放真建筑柱或混凝土框架结构柱（`structural=true` 自动载入混凝土柱族） |
-| | `revit_create_floor` | 纯 JSON 创建或替换（`replace_floor_id`）楼板，支持同步切出楼梯洞口（`openings_mm`） |
-| | `revit_create_roof` | 纯 JSON 创建平/坡屋顶（支持全局坡度或逐边坡度） |
+| | `revit_create_floor` | 纯 JSON 创建或替换（`replace_floor_id`）楼板，支持 `thickness_mm` 真改复合层厚与同步切楼梯洞口（`openings_mm`） |
+| | `revit_create_roof` | 纯 JSON 创建平/坡屋顶（支持全局坡度或逐边坡度，自动容错带标高注释的层名） |
 | | `revit_place_openings` | 纯 JSON 批量放门窗（自动吸附宿主墙、**自动外翻反装飘窗**、支持 `type_mark` 自动编号） |
-| | `revit_create_stair` | 纯 JSON 创建原生直跑/螺旋楼梯并回传真实占地包围盒与踏步数 |
+| | `revit_create_stair` | **v5.2 增强**：纯 JSON 创建原生直跑、螺旋、**U 型双跑（`u_shaped`）与 L 型转折（`l_shaped`）楼梯**并回传包围盒 |
 | | `revit_create_railing` | **v4.0 新增**：按折线生成阳台/露台栏杆扶手，或一键绑定至已有楼梯 |
 | | `revit_create_steps` | 实体落地室外入口踏步（每级直抵地坪，零悬空缝隙） |
 | | `revit_place_trees` | 批量布置真实 `OST_Planting` 立体绿化乔木（告别灰色常规模型） |
@@ -220,11 +228,14 @@
 | | `revit_create_rooms` | **v4.0 新增**：批量放房间（支持自动探测全部围合空间）并自动贴中国有面积房间标记 |
 | | `revit_create_schedule` | **v4.5 增强**：一键生成门/窗/房间面积/墙体/柱/框架梁/独立基础国标明细表并返回表格数据 |
 | | `revit_create_sheet` | **v4.0 新增**：自动套用 A0–A3 国标图框并网格排版平面、立面、剖面、三维与门窗表 |
-| **一键撤回与备份 (v3.0)** | `revit_list_batches` | 列出模型内所有 MCP 建模批次（`MCP:<batch_id>`）与构件分类统计 |
+| **精细编辑、撤回与备份 (v3.0–v5.2)** | `revit_delete_elements` | **v5.2 新增**：按 `element_id`/`element_ids` 精确删除构件（支持 `dry_run=true` 预览） |
+| | `revit_set_parameters` | **v5.2 新增**：修改任意构件实例/类型参数（支持 `params_mm` 毫米自动换算与 `thickness_mm` 真改楼板层厚） |
+| | `revit_list_batches` | 列出模型内所有 MCP 建模批次（`MCP:<batch_id>`）与构件分类统计 |
 | | `revit_rollback_batch` | 一键删除指定批次或最新一批（`batch_id="latest"`）构件，防画错重叠 |
 | | `revit_checkpoint` | 自动保存并复制带时间戳的 `.rvt` 安全快照至 `checkpoints/` 目录 |
 | **族库与精细构件** | `revit_search_library` | 离线检索本地 Revit 2018 三维 `.rfa` 族库并标记 `.txt` 类型目录 |
 | | `revit_resolve_arch_family` | 语义映射 24 类中国建筑与结构族并原生一键载入改尺寸与写入 `type_mark` |
+| | `revit_create_custom_window_rfa` | **v5.2 新增**：基于 `公制窗.rft` 一键生成三面飘窗/矩形飘窗/平开窗/拱窗**真 `OST_Windows` `.rfa`** 并自动载入打编号（可进原生窗明细表） |
 | | `revit_inspect_rfa` | 只读拆解 `.rfa` 族放置类型、内部实体包围盒与可写参数 |
 | | `revit_load_family` | 安全载入 `.rfa` 族（自动绕过 `.txt` 类型目录弹窗） |
 | | `revit_create_asymmetric_wall_type` | 原生创建**核心居轴 + 外保温装饰层**偏心复合墙 |
@@ -234,10 +245,10 @@
 | **场地、坡道与脚本兜底** | `revit_create_topography_and_pad` | 原生创建 `TopographySurface` 地形表面与 `BuildingPad` 地下基坑 |
 | | `revit_create_sloped_ramp` | 原生防呆直线/弧形斜坡道生成器（自动校验三维高差） |
 | | `revit_exec` | 高阶兜底：带 SHA-256 编译缓存的 C# 5 Revit API 执行器 |
-| **质检、标注与出图** | `revit_audit_model` | **v3.2 升级（13 项体检）**：查楼梯穿楼板未开洞、飘窗内凹反装、屋顶漏盖、DirectShape 常规模型滥用、悬空踏步、门窗缺编号、平面零标注、悬空家具、露天卫浴、柱穿楼板、假坡道、内部立面相机 |
+| **质检、标注与出图** | `revit_audit_model` | **v5.2 升级（14 项体检）**：精准消误报（嵌套水槽/台下盆/室内板），抓楼梯穿板、飘窗反装、屋顶漏盖、常规模型冒充门窗/304.8x 单位错、偷懒半成品门控、悬空踏步、缺编号/标注、柱穿板、假坡道与内部立面相机 |
 | | `revit_fix_elevations` | 自动校准南/北/东/西立面相机到场地外侧、关闭远剪裁并隐藏植物 |
 | | `revit_auto_annotate_plan` | 一键添加四向多道轴网尺寸标注与防重复门窗标记（自动补载标记族） |
-| | `revit_export_view` | 静默批量导出高清白底 PNG（平面/立面/剖面/3D） |
+| | `revit_export_view` | 静默批量导出高清白底 PNG（平面/立面/剖面/3D），支持 `return_image=true` 直接内联回传图像 |
 | | `revit_switch_view` | 切换 Revit 活动视图（精确区分 `FloorPlan` 与 `EngineeringPlan`） |
 | | `revit_save` | 静默保存或另存为当前 `.rvt` 文档 |
 
@@ -268,7 +279,7 @@
 ## 开发者自测与打包
 
 ```powershell
-# 运行零依赖 Python 自动化测试（校验 48 工具/路由一致性、参数校验、客户端配置与诊断模块）
+# 运行零依赖 Python 自动化测试（校验 52 工具/50 C# 路由一致性、参数校验、上下文压缩、Prompts 与诊断模块）
 python -m unittest discover -s tests -p "test_*.py" -v
 
 # 打包带 SHA256SUMS.txt 校验和的 Release 压缩包（输出到 dist/）

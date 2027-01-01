@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Zero-dependency automated test suite for Revit 2018 Bridge MCP v5.1.0."""
+"""Zero-dependency automated test suite for Revit 2018 Bridge MCP v5.2.0."""
 import http.server
 import json
 import os
@@ -101,7 +101,7 @@ class _MockBridgeServer:
 
 class TestParityAndVersions(unittest.TestCase):
     def test_tool_count_and_schema_completeness(self):
-        self.assertEqual(len(mcp_mod.TOOLS), 48)
+        self.assertEqual(len(mcp_mod.TOOLS), 52)
         names = [t["name"] for t in mcp_mod.TOOLS]
         self.assertEqual(len(names), len(set(names)), "Duplicate tool names found")
 
@@ -125,7 +125,7 @@ class TestParityAndVersions(unittest.TestCase):
         cs_routes = set(re.findall(r'case\s+"(/[a-z0-9_]+)"', cs_text))
         py_routes = set(re.findall(r'"(/[a-z0-9_]+)"', py_text))
         self.assertEqual(cs_routes, py_routes, f"Route mismatch: C# only={cs_routes - py_routes}, Py only={py_routes - cs_routes}")
-        self.assertEqual(len(cs_routes), 47)
+        self.assertEqual(len(cs_routes), 50)
 
     def test_version_consistency_across_repo(self):
         expected = mcp_mod.SERVER_INFO["version"]
@@ -147,7 +147,7 @@ class TestParityAndVersions(unittest.TestCase):
         self.assertIn(f"revit2018-mcp-v{expected}.zip", readme)
 
     def test_dry_run_declared_on_high_impact_tools(self):
-        for tname in ("revit_rollback_batch", "revit_copy_level_elements", "revit_create_rebar"):
+        for tname in ("revit_rollback_batch", "revit_copy_level_elements", "revit_create_rebar", "revit_delete_elements"):
             props = mcp_mod.TOOLS_BY_NAME[tname]["inputSchema"]["properties"]
             self.assertIn("dry_run", props, f"{tname} missing dry_run schema property")
             self.assertEqual(props["dry_run"]["type"], "boolean")
@@ -243,22 +243,84 @@ class TestValidationAndProfiles(unittest.TestCase):
         res_rl = mcp_mod.validate_tool_args("revit_create_railing", {"level": "2F"})
         self.assertIsNotNone(res_rl)
 
+        # v5.2 U/L-shaped stairs validation
+        res_u_bad = mcp_mod.validate_tool_args("revit_create_stair", {
+            "mode": "u_shaped", "base_level": "1F", "top_level": "2F"
+        })
+        self.assertIsNotNone(res_u_bad)
+        self.assertIsNone(mcp_mod.validate_tool_args("revit_create_stair", {
+            "mode": "u_shaped", "base_level": "1F", "top_level": "2F",
+            "p0": [1000, 2000], "direction": [0, 1], "turn": "left", "risers": 18
+        }))
+        self.assertIsNone(mcp_mod.validate_tool_args("revit_create_stair", {
+            "mode": "l_shaped", "base_level": "1F", "top_level": "2F",
+            "p0": [1000, 2000], "direction": [1, 0], "turn": "right"
+        }))
+
+        # v5.2 delete_elements, set_parameters, custom_window_rfa validation
+        self.assertIsNotNone(mcp_mod.validate_tool_args("revit_delete_elements", {}))
+        self.assertIsNone(mcp_mod.validate_tool_args("revit_delete_elements", {"element_ids": [101, 102], "dry_run": True}))
+        self.assertIsNotNone(mcp_mod.validate_tool_args("revit_set_parameters", {"element_id": 101}))
+        self.assertIsNone(mcp_mod.validate_tool_args("revit_set_parameters", {"element_id": 101, "thickness_mm": 180}))
+        self.assertIsNotNone(mcp_mod.validate_tool_args("revit_create_custom_window_rfa", {"width_mm": -500}))
+        self.assertIsNotNone(mcp_mod.validate_tool_args("revit_create_custom_window_rfa", {"frame_rgb": [255, 0]}))
+        self.assertIsNone(mcp_mod.validate_tool_args("revit_create_custom_window_rfa", {
+            "style": "bay_3sided", "width_mm": 2400, "height_mm": 1800, "protrusion_mm": 600, "type_mark": "C5"
+        }))
+
     def test_profiles_and_rpc_handshake(self):
         all_tools = mcp_mod.get_tools_for_profile("all")
         arch_tools = mcp_mod.get_tools_for_profile("arch")
         civil_tools = mcp_mod.get_tools_for_profile("civil")
-        self.assertEqual(len(all_tools), 48)
-        self.assertLess(len(arch_tools), 48)
-        self.assertLess(len(civil_tools), 48)
+        self.assertEqual(len(all_tools), 52)
+        self.assertLess(len(arch_tools), 52)
+        self.assertLess(len(civil_tools), 52)
         self.assertNotIn("revit_create_rebar", {t["name"] for t in arch_tools})
         self.assertNotIn("revit_place_trees", {t["name"] for t in civil_tools})
+        self.assertNotIn("revit_create_custom_window_rfa", {t["name"] for t in civil_tools})
 
         init_resp = mcp_mod.handle_rpc_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertEqual(init_resp["result"]["serverInfo"]["version"], mcp_mod.SERVER_INFO["version"])
         self.assertIn("instructions", init_resp["result"])
+        self.assertIn("prompts", init_resp["result"]["capabilities"])
+
+        # MCP native prompts/list & prompts/get + revit_get_workflow parity
+        plist = mcp_mod.handle_rpc_message({"jsonrpc": "2.0", "id": 10, "method": "prompts/list", "params": {}})
+        pnames = {p["name"] for p in plist["result"]["prompts"]}
+        self.assertEqual(pnames, {"bim_exam", "cad_to_bim", "rc_frame", "custom_family"})
+        pget = mcp_mod.handle_rpc_message({"jsonrpc": "2.0", "id": 11, "method": "prompts/get", "params": {"name": "bim_exam"}})
+        self.assertIn("revit_create_custom_window_rfa", pget["result"]["messages"][0]["content"]["text"])
+        pbad = mcp_mod.handle_rpc_message({"jsonrpc": "2.0", "id": 12, "method": "prompts/get", "params": {"name": "nope"}})
+        self.assertEqual(pbad["error"]["code"], -32602)
+
+        wf = mcp_mod.dispatch_tool("revit_get_workflow", {"scene": "custom_family"})
+        self.assertTrue(wf["ok"])
+        self.assertIn("MM(", wf["workflow"])
 
         unk_resp = mcp_mod.handle_rpc_message({"jsonrpc": "2.0", "id": 2, "method": "no/such/method"})
         self.assertEqual(unk_resp["error"]["code"], -32601)
+
+    def test_compact_json_warning_dedup_and_next_step(self):
+        compacted = mcp_mod._compact_response("revit_create_walls", {
+            "ok": True,
+            "warnings": ["Wall overlap", "Wall overlap", "Wall overlap", "Minor note"],
+            "created": list(range(50)),
+        })
+        self.assertEqual(compacted["warnings"], ["Wall overlap (x3)", "Minor note"])
+        self.assertEqual(compacted["created_total"], 50)
+        self.assertLess(len(compacted["created"]), 25)
+
+        empty_warn = mcp_mod._compact_response("revit_health", {"ok": True, "has_document": False, "warnings": []})
+        self.assertNotIn("warnings", empty_warn)
+        self.assertIn("revit_new_document", empty_warn["next_step"])
+
+        # Verify tools/call serializes compact single-line JSON (no indent=2 bloat)
+        rpc_res = mcp_mod.handle_rpc_message({
+            "jsonrpc": "2.0", "id": 99, "method": "tools/call",
+            "params": {"name": "revit_get_workflow", "arguments": {"scene": "cad_to_bim"}}
+        })
+        raw_txt = rpc_res["result"]["content"][0]["text"]
+        self.assertNotIn("\n  ", raw_txt)
 
     def test_stdio_subprocess_roundtrip(self):
         proc = subprocess.Popen(
@@ -345,6 +407,29 @@ class TestMockBridgeDispatch(unittest.TestCase):
             self.assertTrue(r3["ok"])
             self.assertEqual(r3["route"], "/create_rebar")
             self.assertTrue(r3["echo"]["dry_run"])
+            # v5.2: timeout_ms automatically propagated to C# bridge
+            self.assertGreaterEqual(r3["echo"]["timeout_ms"], 115000)
+
+            r4 = mcp_mod.dispatch_tool("revit_create_custom_window_rfa", {
+                "style": "bay_3sided", "width_mm": 2400, "height_mm": 1800, "type_mark": "C5"
+            })
+            self.assertTrue(r4["ok"])
+            self.assertEqual(r4["route"], "/create_custom_window_rfa")
+            self.assertEqual(r4["echo"]["style"], "bay_3sided")
+
+    def test_export_view_inline_return_image_block(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            png_path = os.path.join(tmp, "test_view.png")
+            # Minimal valid PNG header bytes
+            png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+            with open(png_path, "wb") as f:
+                f.write(png_bytes)
+            blocks = mcp_mod._extract_exported_pngs({"ok": True, "file_path": png_path})
+            self.assertEqual(len(blocks), 1)
+            self.assertEqual(blocks[0]["type"], "image")
+            self.assertEqual(blocks[0]["mimeType"], "image/png")
+            import base64
+            self.assertEqual(base64.b64decode(blocks[0]["data"]), png_bytes)
 
 
 class TestClientConfiguratorAndDoctor(unittest.TestCase):

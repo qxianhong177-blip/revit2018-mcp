@@ -1,9 +1,14 @@
-# Revit 2018 Bridge v5.1 — Engineering Playbook & Verified Gotchas
+# Revit 2018 Bridge v5.2 — Engineering Playbook & Verified Gotchas
 
-This bridge connects any MCP client (Antigravity, Cursor, Claude Desktop, Cline, Trae, Cherry Studio, DeepSeek Harness `dsh`) directly to Autodesk Revit 2018 over token-authenticated local loopback HTTP (`http://127.0.0.1:48884`) + stdio MCP (`revit2018_mcp.py`, **48 native tools** with automatic `instructions` injection, client-side parameter validation, and `doctor.bat` diagnostics).
+This bridge connects any MCP client (Antigravity, Cursor, Claude Desktop, Cline, Trae, Cherry Studio, DeepSeek Harness `dsh`) directly to Autodesk Revit 2018 over token-authenticated local loopback HTTP (`http://127.0.0.1:48884`) + stdio MCP (`revit2018_mcp.py`, **52 native tools**, MCP native `prompts/list`, compact JSON responses, client-side validation, and `doctor.bat` diagnostics).
 
-## 0. v5.1 Golden Rules (Reliability + 16G101 3D Rebar + Smart CAD + Civil Frame)
-- **Fast Diagnostics & Safe Dry-Run Previews (v5.1)**:
+## 0. v5.2 Golden Rules (Zero Modal Freezes + Custom Windows + U/L Stairs + Compact Context)
+- **One-Call Workflow Cards (`revit_get_workflow` / MCP `prompts/list`)**: Instead of pasting huge prompts every turn, call `revit_get_workflow(scene="bim_exam"|"cad_to_bim"|"rc_frame"|"custom_family")` to load the exact stage checklist & anti-lazy redlines on demand.
+- **True `OST_Windows` Custom Window Builder (`revit_create_custom_window_rfa`)**: NEVER use `公制常规模型.rft` (`OST_GenericModel`) to fake windows or doors! For 3-sided bay windows (`bay_3sided`, e.g. C5), rectangular bay windows (`bay_rect`), custom multi-grid windows (`casement`), or arched windows (`arched`), call `revit_create_custom_window_rfa` to build a genuine wall-hosted `OST_Windows` `.rfa` from `公制窗.rft`, auto-load it, and assign `type_mark` so native Window Schedules & tags work automatically.
+- **Native 2-Flight Stairs & Granular CRUD**: Use `revit_create_stair(mode="u_shaped"|"l_shaped")` for native two-flight stairs with automatic intermediate landings; use `revit_delete_elements` and `revit_set_parameters` (including `thickness_mm` for Floor `CompoundStructure`) for surgical edits without rolling back an entire batch.
+- **Isolated Room Creation, Empty-Schedule Guards & Sheet Reuse**: `revit_create_rooms` isolates each room in its own `SubTransaction` and returns `available_closed_circuits_mm` when walls aren't enclosed; `revit_create_schedule` reports `element_count`/`is_empty` and supports `delete_if_empty=true`; `revit_create_sheet` supports `replace_existing=true`, `steal_viewports=true`, and `titleblock_params={...}`.
+- **Global Modal Dialog Shield in `revit_exec`**: Every `revit_exec` call now wraps execution in a temporary `Application.FailuresProcessing` handler so even user-created transactions in family documents cannot pop up blocking Revit modal dialogs; C# 5 / Revit 2018 API compiler errors automatically return exact fix hints (`StartSafeTx`, `CreateFamilyDoc`, `SetFloorTypeThicknessMM`, `CreateFamilyMaterial`).
+- **Fast Diagnostics & Safe Dry-Run Previews**:
   - Run `doctor.bat` (or `python src/revit_cli.py doctor`) anytime to verify Revit 2018, DLL/MCP version match, token, port `48884`, and client configs.
   - High-impact batch operations (`revit_rollback_batch`, `revit_copy_level_elements`, `revit_create_rebar`) support `dry_run=true` to preview targets, Pingfa parse results, and element counts before modifying the document.
   - Client-side validation rejects mistyped field names (e.g. `start`/`end` instead of `p0`/`p1`) with immediate fix hints, and C# error responses automatically include `available_levels`/`available_views` + Chinese `hint` for 1-shot self-recovery.
@@ -25,7 +30,7 @@ This bridge connects any MCP client (Antigravity, Cursor, Claude Desktop, Cline,
 - **Reshaping Floors & Cutting Stairwell Openings**: Revit 2018 API does not allow in-place Floor sketch editing — use **`revit_create_floor(replace_floor_id=..., points_mm=..., openings_mm=[...])`** or **`revit_cut_floor_opening`**.
 - **Automatic Outward Bay Windows (`C5` / 飘窗)**: Keep `auto_orient_exterior=true` (default) in `revit_place_openings` (or pass explicit `exterior_dir=[dx,dy]`).
 - **Final Deliverables (Rooms, Schedules, Sections, Sheets)**: Use **`revit_create_section`**, **`revit_create_rooms(auto_detect=true)`**, **`revit_create_schedule`** (`doors`/`windows`/`rooms`/`walls`/`columns`), and **`revit_create_sheet`** (`A0`–`A3` metric titleblock + automatic viewport grid layout).
-- **Mandatory 13-Check QA Finish Gate**: Before declaring done, ALWAYS run `revit_fix_elevations()` -> `revit_auto_annotate_plan(...)` -> `revit_audit_model()` (must pass 0 issues including `stair_floor_clashes` and `inverted_protruding_openings`) -> `revit_export_view(...)`.
+- **Mandatory 14-Check QA Finish Gate**: Before declaring done, ALWAYS run `revit_fix_elevations()` -> `revit_auto_annotate_plan(...)` -> `revit_clash_check()` + `revit_audit_model()` (must pass 0 issues including `stair_floor_clashes`, `inverted_protruding_openings`, `generic_model_abuses`, and `incomplete_model_issues`) -> `revit_export_view(return_image=true)`.
 
 ## 1. Standard Modeling Workflow (Zero-Error Loop)
 1. **Context First**: Call `revit_health` + `revit_summary` + `revit_query_elements(level="F2")` to read exact grid coordinates, level elevations, and existing elements in mm. Never guess origin coordinates.

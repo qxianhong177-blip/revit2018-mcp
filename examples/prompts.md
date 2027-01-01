@@ -1,6 +1,11 @@
-# 大学生高频实战 Prompt 模板库（v5.1）
+# 大学生高频实战 Prompt 模板库（v5.2）
 
-把下面对应场景的提示词直接复制到已接入 `revit2018-bridge` 的 AI 客户端（**DeepSeek Harness `dsh` / Cursor / Claude Desktop / Cline / Trae / Cherry Studio / Antigravity**）中，把 `【...】` 替换成你自己的文件名或路径即可直接跑！
+> **v5.2 懒人一句话入口（专为 DeepSeek `dsh` / 轻量模型降低门槛）**：  
+> 现在不再需要每次手动粘贴几十行规则！MCP 已内置 `revit_get_workflow` 作业卡工具和标准 MCP Prompts，你只需发一句：  
+> **`请先调用 revit_get_workflow(scene="bim_exam") 读取规范，然后按我发给你的图纸在 Revit 2018 里完成建模并终检出图！`**  
+> （可选场景：`bim_exam` 建筑/BIM 考证、`cad_to_bim` CAD 翻模、`rc_frame` 土木多层框架与配筋、`custom_family` 自定义可载入族 3-5 分钟速建）。
+
+如果需要精细控制每一步，也可以直接复制下面对应的详细模板：
 
 ---
 
@@ -34,15 +39,16 @@
 2. 严禁使用 DirectShape 或常规模型代替树木、柱子、门窗、栏杆或踏步！
    - 柱子用 revit_create_columns；栏杆用 revit_create_railing；
    - 室外入口踏步用 revit_create_steps（实心落地）；场地树木用 revit_place_trees；
-   - 门窗优先用题目族或 revit_resolve_arch_family(load=true)，并用 revit_place_openings 放置，必须传入 type_mark（如 M1/C1/C5）且保持 auto_orient_exterior=true 防止飘窗反装；
+   - 门窗优先用题目族或 revit_resolve_arch_family(load=true)；如果是异形飘窗/三面飘窗/拱窗（如 C5），直接用 revit_create_custom_window_rfa(style="bay_3sided", type_mark="C5") 生成真 OST_Windows 族（严禁做成公制常规模型！），并用 revit_place_openings 放置且保持 auto_orient_exterior=true；
+   - 双跑/转折楼梯直接用 revit_create_stair(mode="u_shaped" 或 "l_shaped") 生成原生 Stairs，再配 revit_create_railing(stair_id=...)；
    - 门廊/雨棚等外部可载入族，放完必须用 revit_align_element(snap={...}) 按三维实体包围盒 0mm 贴齐外墙皮与地面；
-3. 上层楼板遇到楼梯间必须用 revit_create_floor(..., openings_mm=[...]) 或 revit_cut_floor_opening 掏出楼梯洞口；
+3. 上层楼板遇到楼梯间必须用 revit_create_floor(..., thickness_mm=150, openings_mm=[...]) 或 revit_cut_floor_opening 掏出楼梯洞口；
 4. 收尾必须按顺序执行：
    - revit_fix_elevations()
    - revit_create_section(name="1-1剖面图", ...)
    - revit_auto_annotate_plan 对每一层主平面图加四向轴网尺寸与门窗编号
-   - revit_audit_model() 跑完 13 项体检并修到 total_issues=0
-   - revit_export_view 导出 {三维}、各层平面、南立面、1-1剖面图核对无误后保存。
+   - revit_audit_model() 跑完 14 项体检并修到 total_issues=0
+   - revit_export_view(return_image=true) 导出 {三维}、各层平面、南立面、1-1剖面图核对无误后保存。
 ```
 
 ---
@@ -92,8 +98,8 @@
 当前 Revit 2018 模型主体已完成，请帮我补齐交作业所需的全套出图成果：
 1. 房间与面积：调用 revit_create_rooms(level="1F", auto_detect=true, tag_rooms=true) 和 level="2F"，自动识别全部围合房间并打上带面积的房间标记，把房间面积清单列给我；
 2. 剖面图：调用 revit_create_section 沿楼梯间和客厅位置切出一张【1-1剖面图】（比例 1:100）；
-3. 工程量明细表：调用 revit_create_schedule 分别生成【门明细表】（category="doors"）、【窗明细表】（category="windows"）和【房间面积明细表】（category="rooms"）；
-4. 一键布图：调用 revit_create_sheet(sheet_number="A-101", sheet_name="建筑平立剖面及门窗表", paper_size="A1", views=["1F", "2F", "南", "1-1剖面图"], schedules=["门明细表", "窗明细表"]) 自动套国标 A1 图框排版；
+3. 工程量明细表：调用 revit_create_schedule(delete_if_empty=true) 分别生成【门明细表】（category="doors"）、【窗明细表】（category="windows"）和【房间面积明细表】（category="rooms"）；
+4. 一键布图：调用 revit_create_sheet(sheet_number="A-101", sheet_name="建筑平立剖面及门窗表", paper_size="A1", views=["1F", "2F", "南", "1-1剖面图"], schedules=["门明细表", "窗明细表"], replace_existing=true, steal_viewports=true, titleblock_params={"项目名称": "【填项目名】", "设计": "【填姓名】"}) 自动套国标 A1 图框、填图签并排版；
 5. 最后导出新建图纸 A-101 的高清 PNG 给我核对排版效果并保存。
 ```
 

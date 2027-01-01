@@ -1178,6 +1178,7 @@ namespace Revit2018Bridge
 
             var createdIds = new List<ElementId>();
             var roomsOut = new List<object>();
+            var failedRooms = new List<object>();
             int tagsCreated = 0;
 
             BridgeFailurePreprocessor pre;
@@ -1217,28 +1218,57 @@ namespace Revit2018Bridge
 
                 if (reqRooms.Count > 0)
                 {
+                    // v5.2.0: Isolate each room in its own SubTransaction so one unenclosed room NEVER rolls back valid rooms!
                     foreach (var it in reqRooms)
                     {
                         double xMm = GetDouble(it, "x_mm", 0.0);
                         double yMm = GetDouble(it, "y_mm", 0.0);
                         string rName = GetString(it, "name", null);
                         string rNum = GetString(it, "number", null);
-                        Room rm = doc.Create.NewRoom(lv, new UV(RevitHelpers.MM(xMm), RevitHelpers.MM(yMm)));
-                        if (rm != null)
+                        using (SubTransaction st = new SubTransaction(doc))
                         {
-                            if (!string.IsNullOrEmpty(rName)) rm.Name = rName;
-                            if (!string.IsNullOrEmpty(rNum)) rm.Number = rNum;
-                            createdIds.Add(rm.Id);
-                            doc.Regenerate();
-                            maybeTag(rm, xMm, yMm);
-                            roomsOut.Add(new Dictionary<string, object>
+                            st.Start();
+                            try
                             {
-                                { "id", rm.Id.IntegerValue },
-                                { "name", rm.Name },
-                                { "number", rm.Number },
-                                { "area_m2", Math.Round(rm.Area * 0.092903, 2) },
-                                { "pt_mm", new double[] { Math.Round(xMm, 1), Math.Round(yMm, 1) } }
-                            });
+                                Room rm = doc.Create.NewRoom(lv, new UV(RevitHelpers.MM(xMm), RevitHelpers.MM(yMm)));
+                                if (rm == null)
+                                {
+                                    st.RollBack();
+                                    failedRooms.Add(new Dictionary<string, object> { { "name", rName }, { "pt_mm", new double[] { xMm, yMm } }, { "reason", "NewRoom returned null" } });
+                                    continue;
+                                }
+                                if (!string.IsNullOrEmpty(rName)) rm.Name = rName;
+                                if (!string.IsNullOrEmpty(rNum)) rm.Number = rNum;
+                                doc.Regenerate();
+                                double areaM2 = Math.Round(rm.Area * 0.092903, 2);
+                                if (areaM2 <= 0.01)
+                                {
+                                    st.RollBack();
+                                    failedRooms.Add(new Dictionary<string, object>
+                                    {
+                                        { "name", rName },
+                                        { "pt_mm", new double[] { Math.Round(xMm, 1), Math.Round(yMm, 1) } },
+                                        { "reason", "该点不在闭合房间边界内（面积为 0）：检查周围墙体是否被人为打断留缺口，或参考 available_closed_circuits_mm 坐标 / 改用 auto_detect=true。" }
+                                    });
+                                    continue;
+                                }
+                                st.Commit();
+                                createdIds.Add(rm.Id);
+                                maybeTag(rm, xMm, yMm);
+                                roomsOut.Add(new Dictionary<string, object>
+                                {
+                                    { "id", rm.Id.IntegerValue },
+                                    { "name", rm.Name },
+                                    { "number", rm.Number },
+                                    { "area_m2", areaM2 },
+                                    { "pt_mm", new double[] { Math.Round(xMm, 1), Math.Round(yMm, 1) } }
+                                });
+                            }
+                            catch (Exception ex)
+                            {
+                                if (st.GetStatus() == TransactionStatus.Started) st.RollBack();
+                                failedRooms.Add(new Dictionary<string, object> { { "name", rName }, { "pt_mm", new double[] { xMm, yMm } }, { "reason", ex.Message } });
+                            }
                         }
                     }
                 }
@@ -1250,23 +1280,38 @@ namespace Revit2018Bridge
                         foreach (PlanCircuit pc in pt.Circuits)
                         {
                             if (pc == null || pc.IsRoomLocated) continue;
-                            Room rm = doc.Create.NewRoom(null, pc);
-                            if (rm != null)
+                            using (SubTransaction st = new SubTransaction(doc))
                             {
-                                createdIds.Add(rm.Id);
-                                doc.Regenerate();
-                                LocationPoint lp = rm.Location as LocationPoint;
-                                double cx = lp != null ? RevitHelpers.ToMM(lp.Point.X) : 0;
-                                double cy = lp != null ? RevitHelpers.ToMM(lp.Point.Y) : 0;
-                                maybeTag(rm, cx, cy);
-                                roomsOut.Add(new Dictionary<string, object>
+                                st.Start();
+                                try
                                 {
-                                    { "id", rm.Id.IntegerValue },
-                                    { "name", rm.Name },
-                                    { "number", rm.Number },
-                                    { "area_m2", Math.Round(rm.Area * 0.092903, 2) },
-                                    { "pt_mm", new double[] { Math.Round(cx, 1), Math.Round(cy, 1) } }
-                                });
+                                    Room rm = doc.Create.NewRoom(null, pc);
+                                    if (rm != null)
+                                    {
+                                        doc.Regenerate();
+                                        double areaM2 = Math.Round(rm.Area * 0.092903, 2);
+                                        if (areaM2 <= 0.01) { st.RollBack(); continue; }
+                                        st.Commit();
+                                        createdIds.Add(rm.Id);
+                                        LocationPoint lp = rm.Location as LocationPoint;
+                                        double cx = lp != null ? RevitHelpers.ToMM(lp.Point.X) : 0;
+                                        double cy = lp != null ? RevitHelpers.ToMM(lp.Point.Y) : 0;
+                                        maybeTag(rm, cx, cy);
+                                        roomsOut.Add(new Dictionary<string, object>
+                                        {
+                                            { "id", rm.Id.IntegerValue },
+                                            { "name", rm.Name },
+                                            { "number", rm.Number },
+                                            { "area_m2", areaM2 },
+                                            { "pt_mm", new double[] { Math.Round(cx, 1), Math.Round(cy, 1) } }
+                                        });
+                                    }
+                                    else st.RollBack();
+                                }
+                                catch
+                                {
+                                    if (st.GetStatus() == TransactionStatus.Started) st.RollBack();
+                                }
                             }
                         }
                     }
@@ -1277,17 +1322,46 @@ namespace Revit2018Bridge
                 tx.Commit();
             }
 
-            return new Dictionary<string, object>
+            // If any requested room failed, report all detected closed circuits on this level for immediate self-recovery
+            var circuitsDiag = new List<object>();
+            if (failedRooms.Count > 0)
             {
-                { "ok", pre.Errors.Count == 0 },
+                try
+                {
+                    PlanTopology ptDiag = doc.get_PlanTopology(lv);
+                    if (ptDiag != null)
+                    {
+                        foreach (PlanCircuit pc in ptDiag.Circuits)
+                        {
+                            if (pc == null) continue;
+                            UV puv = pc.GetPointInside();
+                            circuitsDiag.Add(new Dictionary<string, object>
+                            {
+                                { "inside_pt_mm", new double[] { Math.Round(RevitHelpers.ToMM(puv.U), 1), Math.Round(RevitHelpers.ToMM(puv.V), 1) } },
+                                { "area_m2", Math.Round(pc.Area * 0.092903, 2) },
+                                { "already_has_room", pc.IsRoomLocated }
+                            });
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            var outDict = new Dictionary<string, object>
+            {
+                { "ok", pre.Errors.Count == 0 && (createdIds.Count > 0 || failedRooms.Count == 0) },
                 { "batch_id", batchId },
                 { "level", lv.Name },
                 { "created_count", createdIds.Count },
+                { "failed_count", failedRooms.Count },
                 { "tags_created", tagsCreated },
                 { "rooms", roomsOut },
+                { "failed_rooms", failedRooms },
                 { "warnings", pre.Warnings },
                 { "failure_errors", pre.Errors }
             };
+            if (circuitsDiag.Count > 0) outDict["available_closed_circuits_mm"] = circuitsDiag;
+            return outDict;
         }
 
         // =====================================================================
@@ -1500,16 +1574,42 @@ namespace Revit2018Bridge
                 }
             }
 
+            int elemCount = new FilteredElementCollector(doc).OfCategory(bic).WhereElementIsNotElementType().GetElementCount();
+            bool deleteIfEmpty = GetBool(payload, "delete_if_empty", false);
+            bool deletedEmpty = false;
+            var emptyHints = new List<string>();
+            if (elemCount == 0)
+            {
+                string extra = "";
+                if (bic == BuiltInCategory.OST_Doors || bic == BuiltInCategory.OST_Windows)
+                    extra = "（请检查是否误用常规模型 OST_GenericModel 代替了原生门窗族！）";
+                emptyHints.Add(string.Format("当前模型中类别 '{0}' 的原生构件数量为 0，生成的明细表无数据行{1}。", catKey, extra));
+                if (deleteIfEmpty && vs != null)
+                {
+                    BridgeFailurePreprocessor preDel;
+                    using (var txDel = RevitHelpers.StartSafeTx(doc, "Delete Empty Schedule", out preDel))
+                    {
+                        try { doc.Delete(vs.Id); deletedEmpty = true; } catch { }
+                        txDel.Commit();
+                    }
+                }
+            }
+            var allWarns = new List<string>(pre.Warnings);
+            allWarns.AddRange(emptyHints);
+
             return new Dictionary<string, object>
             {
-                { "ok", pre.Errors.Count == 0 && vs != null },
-                { "schedule_id", vs != null ? vs.Id.IntegerValue : -1 },
-                { "schedule_name", vs != null ? vs.Name : null },
+                { "ok", pre.Errors.Count == 0 && (vs != null || deletedEmpty) },
+                { "schedule_id", (vs != null && !deletedEmpty) ? vs.Id.IntegerValue : -1 },
+                { "schedule_name", deletedEmpty ? null : (vs != null ? vs.Name : null) },
                 { "category", catKey },
+                { "element_count", elemCount },
+                { "is_empty", elemCount == 0 },
+                { "deleted_empty", deletedEmpty },
                 { "fields", addedFieldNames },
                 { "row_count", rows.Count },
                 { "rows", rows },
-                { "warnings", pre.Warnings },
+                { "warnings", allWarns },
                 { "failure_errors", pre.Errors }
             };
         }
@@ -1526,6 +1626,11 @@ namespace Revit2018Bridge
             string paperSize = (GetString(payload, "paper_size", "A1") ?? "A1").Trim().ToUpperInvariant();
             string tbRfa = GetString(payload, "titleblock_rfa", null);
             int defScale = GetInt(payload, "default_scale", 0);
+            bool replaceExisting = GetBool(payload, "replace_existing", false);
+            bool stealViewports = GetBool(payload, "steal_viewports", false);
+            Dictionary<string, object> tbParams = payload.ContainsKey("titleblock_params") && payload["titleblock_params"] is Dictionary<string, object>
+                ? (Dictionary<string, object>)payload["titleblock_params"]
+                : null;
 
             var reqViews = new List<Dictionary<string, object>>();
             if (payload.ContainsKey("views") && payload["views"] is IEnumerable)
@@ -1574,9 +1679,20 @@ namespace Revit2018Bridge
                 ElementId tbId = tbSym != null ? tbSym.Id : ElementId.InvalidElementId;
                 if (tbSym != null) tbUsed = tbSym.FamilyName + " :: " + tbSym.Name;
 
+                // v5.2.0: Optional replace_existing deletes old sheet with same sheet_number (no -2 suffix + frees viewports!)
+                if (replaceExisting)
+                {
+                    ViewSheet oldSheet = new FilteredElementCollector(doc).OfClass(typeof(ViewSheet)).Cast<ViewSheet>()
+                        .FirstOrDefault(s => string.Equals(s.SheetNumber, sheetNum, StringComparison.OrdinalIgnoreCase));
+                    if (oldSheet != null)
+                    {
+                        try { doc.Delete(oldSheet.Id); doc.Regenerate(); } catch { }
+                    }
+                }
+
                 sheet = ViewSheet.Create(doc, tbId);
                 // Ensure unique sheet number
-                var existingNums = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(ViewSheet)).Cast<ViewSheet>().Select(s => s.SheetNumber), StringComparer.OrdinalIgnoreCase);
+                var existingNums = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(ViewSheet)).Cast<ViewSheet>().Where(s => s.Id != sheet.Id).Select(s => s.SheetNumber), StringComparer.OrdinalIgnoreCase);
                 string finalNum = sheetNum;
                 int sfx = 2;
                 while (existingNums.Contains(finalNum)) { finalNum = sheetNum + "-" + sfx; sfx++; }
@@ -1588,6 +1704,28 @@ namespace Revit2018Bridge
                 double minX = RevitHelpers.MM(35.0), maxX = RevitHelpers.MM(630.0);
                 double minY = RevitHelpers.MM(30.0), maxY = RevitHelpers.MM(565.0);
                 Element tbInst = new FilteredElementCollector(doc, sheet.Id).OfCategory(BuiltInCategory.OST_TitleBlocks).WhereElementIsNotElementType().FirstOrDefault();
+
+                // v5.2.0: Populate optional TitleBlock & ProjectInfo parameters (student/project info!)
+                if (tbParams != null && tbParams.Count > 0)
+                {
+                    ProjectInfo pInfo = doc.ProjectInformation;
+                    foreach (var kv in tbParams)
+                    {
+                        string val = kv.Value == null ? "" : kv.Value.ToString();
+                        bool setOk = false;
+                        foreach (Element tgt in new Element[] { sheet, tbInst, pInfo })
+                        {
+                            if (tgt == null) continue;
+                            Parameter tp = tgt.LookupParameter(kv.Key);
+                            if (tp != null && !tp.IsReadOnly && tp.StorageType == StorageType.String)
+                            {
+                                try { tp.Set(val); setOk = true; } catch { }
+                            }
+                        }
+                        if (!setOk) skipped.Add("titleblock_param not writable/found: " + kv.Key);
+                    }
+                    doc.Regenerate();
+                }
                 if (tbInst != null)
                 {
                     BoundingBoxXYZ tbb = tbInst.get_BoundingBox(sheet);
@@ -1631,7 +1769,26 @@ namespace Revit2018Bridge
                     int vScale = GetInt(rv, "scale", defScale);
                     View v = RevitHelpers.FindView(doc, vn, vt, vid);
                     if (v == null) { skipped.Add("View not found: " + (vn ?? vid.ToString())); continue; }
-                    if (!Viewport.CanAddViewToSheet(doc, sheet.Id, v.Id)) { skipped.Add("Cannot add view (already on another sheet?): " + v.Name); continue; }
+                    if (!Viewport.CanAddViewToSheet(doc, sheet.Id, v.Id))
+                    {
+                        Viewport existingVp = new FilteredElementCollector(doc).OfClass(typeof(Viewport)).Cast<Viewport>()
+                            .FirstOrDefault(vp0 => vp0.ViewId != null && vp0.ViewId.IntegerValue == v.Id.IntegerValue);
+                        if (stealViewports && existingVp != null)
+                        {
+                            try { doc.Delete(existingVp.Id); doc.Regenerate(); } catch { }
+                        }
+                        if (!Viewport.CanAddViewToSheet(doc, sheet.Id, v.Id))
+                        {
+                            string ownerSheet = "(another sheet)";
+                            if (existingVp != null)
+                            {
+                                ViewSheet os = doc.GetElement(existingVp.SheetId) as ViewSheet;
+                                if (os != null) ownerSheet = os.SheetNumber + " " + os.Name;
+                            }
+                            skipped.Add(string.Format("Cannot add view '{0}': already placed on sheet [{1}]. Pass replace_existing=true or steal_viewports=true to move it.", v.Name, ownerSheet));
+                            continue;
+                        }
+                    }
                     if (vScale > 0 && v.ViewType != ViewType.Schedule) try { v.Scale = vScale; } catch { }
                     ViewPlan vpPlan = v as ViewPlan;
                     if (autoCropPlans && vpPlan != null && mMinX < mMaxX)

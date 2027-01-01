@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
-"""Zero-dependency stdio MCP Server v5.1.0 wrapping Revit2018Bridge (http://127.0.0.1:48884)."""
+"""Zero-dependency stdio MCP Server v5.2.0 wrapping Revit2018Bridge (http://127.0.0.1:48884)."""
 import argparse
+import base64
 import difflib
 import json
 import os
@@ -44,36 +45,83 @@ def _load_bridge_token():
 
 BASE_URL = (os.environ.get("REVIT_BRIDGE_URL") or "http://127.0.0.1:48884").rstrip("/")
 LIBRARY_ROOT = _detect_library_root()
-SERVER_INFO = {"name": "revit2018-bridge", "version": "5.1.0"}
+SERVER_INFO = {"name": "revit2018-bridge", "version": "5.2.0"}
 
 MCP_INSTRUCTIONS = (
-    "Revit 2018 Bridge v5.1 Mandatory Engineering Rules (48 Native Tools — Architecture + Civil Frame + 16G101 3D Rebar + Smart CAD):\n"
-    "1. NEVER fake trees, columns, beams, foundations, rebar, railings, entrance steps, doors, windows, or stairs with DirectShape or OST_GenericModel gray blocks. "
-    "ALWAYS use native tools: revit_create_columns, revit_create_beams, revit_create_foundations, revit_create_rebar (real 3D OST_Rebar!), revit_place_trees, "
-    "revit_create_railing, revit_create_steps, revit_resolve_arch_family, revit_search_library, or user-provided .rfa files via revit_load_family.\n"
-    "2. SMART CAD (.dwg/.dxf) AUTO-CONVERSION (v5.0): If the user provides or links a CAD drawing, ALWAYS call revit_read_linked_cad(summary_only=true, auto_recognize=true) first! "
-    "The C# kernel automatically extracts suggested_x_grids_mm/suggested_y_grids_mm, merges parallel double wall lines into ready-to-build detected_walls (centerline p0/p1 + measured thickness_mm), "
-    "and detects closed rectangular column boxes into detected_columns (x_mm, y_mm, width_mm, depth_mm) — pass them straight to revit_create_walls and revit_create_columns!\n"
-    "3. CIVIL MULTI-STORY FRAME & 16G101 PINGFA 3D REBAR WORKFLOW (v4.5–v5.0): "
-    "   (a) Create all levels & grids once with revit_create_levels_grids(cleanup_default_levels=true); "
-    "   (b) Model 1F + standard floor 2F using revit_create_columns(structural=true), revit_create_foundations(auto_under_columns=true), "
-    "       revit_create_beams, revit_create_floor(structural=true, openings_mm=[...]), revit_create_walls, and revit_place_openings; "
-    "   (c) Replicate the finished standard floor to upper stories in one call via revit_copy_level_elements(source_level='2F', target_levels=['3F','4F','5F','6F']); "
-    "   (d) Reinforce concrete beams, columns, foundations, or slabs with real 3D OST_Rebar via revit_create_rebar — accepts Chinese 16G101/22G101 Pingfa strings directly "
-    "       (e.g. pingfa='KL1 250x600 C8@100/200(2) 2C20; 4C22 G4C12' or pingfa='KZ1 500x500 12C20 C10@100/200') and auto-enables 3D solid visibility! "
-    "       (Note: columns MUST be structural=true OST_StructuralColumns to host rebar.); "
-    "   (e) Call revit_spatial_summary() anytime to check compact per-floor topology & counts without flooding context!\n"
-    "4. ALIGNING CUSTOM LOADABLE .RFA FAMILIES (porches 门廊, canopies 雨棚, custom stairs): Custom .rfa origins are often off-center! "
-    "Call revit_inspect_rfa first to check alignment_hint/overall_solid_bbox_mm, then align with revit_place_furniture(snap={...}) or revit_align_element(snap={...}) for 0.0mm wall & ground flushness.\n"
-    "5. FLOOR SLABS & BAY WINDOWS: Cut stairwell openings via revit_create_floor(openings_mm=[...]) or revit_cut_floor_opening. "
-    "Always pass type_mark ('M1'/'C1'/'C5'/'KZ1'/'KL1') and keep auto_orient_exterior=true on windows.\n"
-    "6. MANDATORY FINISH GATE — before declaring done, ALWAYS run in order:\n"
-    "   (a) revit_fix_elevations()\n"
-    "   (b) revit_auto_annotate_plan(view_name=...) on main FloorPlans\n"
-    "   (c) Optional deliverables: revit_create_section, revit_create_rooms, revit_create_schedule, revit_create_sheet, revit_export_bom_csv (includes exact modeled 3D rebar kg by diameter!)\n"
-    "   (d) revit_clash_check() + revit_audit_model() — fix EVERY reported issue until passed=true\n"
-    "   (e) revit_export_view(...) for {三维} + FloorPlans + Elevations/Sections and visually inspect the exported PNGs."
+    "Revit 2018 Bridge v5.2 Engineering Rules (52 Native Tools, Compact JSON, Auto Failure Shield):\n"
+    "1. START & WORKFLOW: Call revit_health() first (if has_document=false, call revit_new_document()). "
+    "For full buildings, BIM exams, CAD-to-BIM, RC frames, or custom families, call revit_get_workflow(scene=...) first for the stage checklist instead of guessing.\n"
+    "2. NO FAKE GENERIC MODELS: NEVER fake Doors, Windows, Stairs, Columns, Beams, Foundations, Rebar, Railings, Steps, or Trees with OST_GenericModel or DirectShape! "
+    "Use native tools: standard doors/windows -> revit_resolve_arch_family(load=true); custom 3-sided/rect bay or arched windows -> revit_create_custom_window_rfa (true OST_Windows!); "
+    "2-flight stairs -> revit_create_stair(mode='u_shaped'|'l_shaped'); granular edits -> revit_set_parameters / revit_delete_elements.\n"
+    "3. UNITS & C# 5 SAFETY: All JSON tools use mm. Only use revit_exec as last resort: Revit internal unit is FEET (always call MM(mm)), C# 5 only (no $\"...\", no ?., use Plane.CreateByNormalAndOrigin, CreateFamilyDoc, StartSafeTx).\n"
+    "4. ANTI-LAZY FINISH GATE: Do NOT stop halfway or leave empty schedules/sheets. Before reporting done, run in order: "
+    "revit_fix_elevations() -> revit_auto_annotate_plan() -> revit_clash_check() + revit_audit_model() until passed=true -> revit_export_view() and verify images."
 )
+
+WORKFLOW_PROMPTS = {
+    "bim_exam": {
+        "description": "全国 BIM 等级考试 / 别墅建筑全流程（4 阶段打卡 + 门窗/楼梯/飘窗红线 + 终检清单）",
+        "text": (
+            "【BIM 建筑/别墅全流程标准作业卡 (v5.2)】\n"
+            "Stage 1 基准与体量：\n"
+            "- 调用 revit_health()；若 has_document=false 调 revit_new_document()。\n"
+            "- revit_create_levels_grids(cleanup_default_levels=true) 一次建齐全部标高与 X/Y 轴网。\n"
+            "- revit_create_walls 建外墙与内隔墙（外墙需保温偏心时用 revit_create_asymmetric_wall_type + CoreCenterline）。\n"
+            "- revit_create_floor 建各层楼板（指定 thickness_mm 自动改复合层厚，勿手写默认厚度参数；含楼梯间时传 openings_mm 或后用 revit_cut_floor_opening）。\n"
+            "Stage 2 门窗、楼梯、屋顶与自定义族（3-5 分钟红线）：\n"
+            "- 标准门窗：严禁使用公制常规模型冒充！一律用 revit_resolve_arch_family(role=..., load=true, width_mm=..., height_mm=..., type_mark='M1'/'C1')。\n"
+            "- 异形飘窗/三面飘窗/拱窗（如 C5）：直接调 revit_create_custom_window_rfa(style='bay_3sided'|'bay_rect'|'arched', type_mark='C5')，一键生成真 OST_Windows 族并自动切墙进门窗表！\n"
+            "- 放置门窗用 revit_place_openings（保持 auto_orient_exterior=true 自动外翻飘窗）。\n"
+            "- 双跑/转折楼梯：直接用 revit_create_stair(mode='u_shaped'|'l_shaped') 生成真原生 Stairs，再配 revit_create_railing(stair_id=...)。\n"
+            "- 外部门廊/雨棚等 .rfa：先 revit_inspect_rfa 看原点偏移，再用 revit_place_furniture/revit_align_element(snap={...}) 0mm 贴墙贴地。\n"
+            "- 屋顶用 revit_create_roof（level 传纯名称如 '檐口'），室外踏步用 revit_create_steps，绿化用 revit_place_trees。\n"
+            "Stage 3 房间、剖面、明细表与布图：\n"
+            "- revit_create_rooms(level=..., auto_detect=true)（若失败查看返回的 available_closed_circuits_mm 核查墙体闭合）。\n"
+            "- revit_create_section 切出 1-1 剖面图；revit_create_schedule(delete_if_empty=true) 建门/窗/房间明细表并核对 is_empty=false。\n"
+            "- revit_create_sheet(replace_existing=true, steal_viewports=true, titleblock_params={...}) 套图框、填图签、避免编号变 -2。\n"
+            "Stage 4 强制终检（不可偷懒跳过）：\n"
+            "- revit_fix_elevations() -> revit_auto_annotate_plan(view_name=...) -> revit_clash_check() + revit_audit_model() 全部修到 passed=true -> revit_export_view(return_image=true) 视觉复核 -> revit_save()。"
+        ),
+    },
+    "cad_to_bim": {
+        "description": "CAD (.dwg/.dxf) 智能双墙合并与矩形柱识别翻模流程",
+        "text": (
+            "【CAD 智能翻模标准作业卡 (v5.2)】\n"
+            "1. 调用 revit_read_linked_cad(dwg_path=..., level='1F', summary_only=true, auto_recognize=true)，一次提取 suggested_x_grids_mm/suggested_y_grids_mm、detected_walls（已合并双墙线为中心线+墙厚）与 detected_columns（闭合矩形柱中心+截面）。\n"
+            "2. 如图层名非标准，按返回的 layers_summary 再带 layer_filter 精准过滤一次。\n"
+            "3. 依次调用 revit_create_levels_grids -> revit_create_columns(structural=true) -> revit_create_walls -> revit_create_floor 完成主体翻模。\n"
+            "4. 载入真实门窗族（revit_resolve_arch_family）并用 revit_place_openings 布置。\n"
+            "5. 运行 revit_clash_check() + revit_audit_model() + revit_auto_annotate_plan() 验收并导出视图。"
+        ),
+    },
+    "rc_frame": {
+        "description": "土木多层框架结构 + 16G101 平法真三维配筋 + Excel 工程量表流程",
+        "text": (
+            "【土木框架结构 + 16G101 配筋标准作业卡 (v5.2)】\n"
+            "1. revit_create_levels_grids(cleanup_default_levels=true) 一次建齐基础顶、1F~NF 及屋面标高与柱网。\n"
+            "2. 首层+标准层(2F)：revit_create_columns(structural=true) -> revit_create_foundations(auto_under_columns=true) -> revit_create_beams -> revit_create_floor(structural=true, openings_mm=[...]) -> 墙体/门窗/revit_create_stair(mode='u_shaped')。\n"
+            "3. 先对 2F 跑 revit_clash_check() 确认零碰撞，再用 revit_copy_level_elements(source_level='2F', target_levels=['3F',...]) 整层复制。\n"
+            "4. 16G101 平法真三维配筋：按类别调 revit_create_rebar(target_category='columns'|'beams'|'foundations'|'floors', pingfa=..., show_solid_in_3d=true)（可先 dry_run=true 预览解析）。\n"
+            "5. 随时用 revit_spatial_summary() 核查全楼拓扑；最后跑 revit_clash_check() + revit_audit_model() + revit_export_bom_csv() 导出含精确三维钢筋重量的 Excel CSV。"
+        ),
+    },
+    "custom_family": {
+        "description": "自定义可载入族 3-5 分钟速建规范（防英尺单位错与模态卡死）",
+        "text": (
+            "【自定义可载入族 3-5 分钟速建红线 (v5.2)】\n"
+            "1. 能用原生工具绝不手写 revit_exec：\n"
+            "   - 任何自定义窗/飘窗/拱窗 -> 直接调 revit_create_custom_window_rfa（自动用公制窗.rft，真 OST_Windows，进门窗明细表，10 秒搞定）。\n"
+            "   - 常规门窗/柱/梁/基础/树 -> 直接调 revit_resolve_arch_family(load=true)。\n"
+            "2. 仅非标装饰件（门头/雨棚/雕塑等）才用 revit_exec：\n"
+            "   - 必须调用 CreateFamilyDoc('generic'|'window'|'door') 打开样板，禁止把门窗做成公制常规模型。\n"
+            "   - 所有坐标与拉伸深度必须包 MM(mm)（Revit 内部单位是英尺，裸传毫米会放大 304.8 倍！）。\n"
+            "   - 事务必须用 BridgeFailurePreprocessor / StartSafeTx（v5.2 已内置全局 FailuresProcessing 防弹窗护盾，但草图约束过约束仍应避免，直接用参数驱动拉伸端点而非堆砌复杂草图约束）。\n"
+            "   - C# 5 语法限制：禁止 $\"...\"（用 string.Format）、禁止 ?.、禁止表达式体 =>；用 Plane.CreateByNormalAndOrigin(normal, origin)、Element.get_BoundingBox(null)。\n"
+            "   - 一次事务完成全部几何创建、SaveAs 并 Close(false)，避免反复试错空转；载入后用 revit_inspect_rfa 验证包围盒尺寸（毫米）无误再放置。"
+        ),
+    },
+}
 
 
 def _detect_planting_rft():
@@ -99,7 +147,6 @@ def _detect_planting_rft():
 def _find_tag_rfa(kind):
     if not os.path.isdir(LIBRARY_ROOT):
         return ""
-    # Prefer exact China/Metric architectural door & window tag families
     preferred = (
         ["标记_门.rfa", "门标记.rfa", "m_door tag.rfa", "door tag.rfa"]
         if kind == "door"
@@ -187,71 +234,74 @@ ARCH_ROLE_PRESETS = {
 }
 
 TOOLS = [
-    # --- 1. Connectivity, Discovery & Safe Multi-File Inspection ---
+    # --- 1. Connectivity, Workflow, Discovery & Safe Multi-File Inspection ---
     {
         "name": "revit_health",
-        "description": "Check Revit 2018 Bridge v5.1 connectivity, auth status, version match (Python vs Revit DLL), Revit version, active document path, active view, and detected family library root.",
+        "description": "Check Revit 2018 Bridge connectivity, auth, DLL/MCP version match, active document/view, and library root.",
         "inputSchema": {"type": "object", "properties": {}}
     },
     {
+        "name": "revit_get_workflow",
+        "description": "Fetch compact stage-by-stage modeling checklist & redlines for complex tasks ('bim_exam', 'cad_to_bim', 'rc_frame', 'custom_family').",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scene": {"type": "string", "enum": ["bim_exam", "cad_to_bim", "rc_frame", "custom_family"]}
+            },
+            "required": ["scene"]
+        }
+    },
+    {
         "name": "revit_summary",
-        "description": "Instant read-only X-ray of the active Revit 2018 document: levels (mm), grids (mm), printable views, and element counts by category (including beams, structural columns, foundations, rooms).",
+        "description": "Read-only summary of active document: levels (mm), grids (mm), views, and category counts.",
         "inputSchema": {"type": "object", "properties": {}}
     },
     {
         "name": "revit_spatial_summary",
-        "description": "v4.5 Anti-amnesia ultra-compact topological summary for multi-story buildings: reports sorted levels with story heights, per-floor counts (columns, beams, walls, slabs, slab areas, openings, stairs, rooms, foundations), X/Y grid coordinates & spans, and missing-member flags in a concise text digest (<1k tokens).",
+        "description": "Compact multi-story topological digest (<1k tokens): story heights, grid spans, per-floor counts, and missing-member flags.",
         "inputSchema": {"type": "object", "properties": {}}
     },
     {
         "name": "revit_new_document",
-        "description": "Silently create, save, and activate a brand-new .rvt project file from an installed Revit 2018 .rte template (auto-detects DefaultCHSCHS.rte) — works even when Revit 2018 is on the Start Page with no active document!",
+        "description": "Create, save, and activate a new .rvt project from a Revit 2018 .rte template (works from Start Page).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Target absolute Windows .rvt file path (defaults to Desktop\\RevitProject_<timestamp>.rvt)."},
-                "template_path": {"type": "string", "description": "Optional explicit .rte template path (auto-detects China DefaultCHSCHS.rte if omitted)."},
+                "path": {"type": "string", "description": "Target .rvt path (defaults to Desktop)."},
+                "template_path": {"type": "string", "description": "Optional .rte path (auto-detects DefaultCHSCHS.rte)."},
                 "overwrite": {"type": "boolean", "default": True}
             }
         }
     },
     {
         "name": "revit_open_document",
-        "description": "Silently open and activate a local .rvt project file inside the running Revit 2018 instance without UI clicks.",
+        "description": "Open and activate a local .rvt project file inside running Revit 2018.",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Absolute Windows path to the .rvt file."}
-            },
+            "properties": {"path": {"type": "string"}},
             "required": ["path"]
         }
     },
     {
         "name": "revit_inspect_rvt_readonly",
-        "description": "Crash-safe background read-only X-ray of any local .rvt file (native C# OpenDocumentFile + Close(false), never opens UI tabs or modifies the file).",
+        "description": "Background read-only X-ray of any local .rvt without opening UI tabs or modifying it.",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Absolute Windows path to the .rvt file to inspect."}
-            },
+            "properties": {"path": {"type": "string"}},
             "required": ["path"]
         }
     },
     {
         "name": "revit_read_linked_cad",
-        "description": "v5.0 Smart CAD-to-BIM Recognizer: Link a local .dwg/.dxf drawing (optional dwg_path) and extract layers, suggested X/Y grid lines, AND natively merge parallel double wall lines into ready-to-build wall centerlines + measured thickness (detected_walls) and detect closed rectangular column boxes (detected_columns) — feed straight into revit_create_walls & revit_create_columns!",
+        "description": "Link .dwg/.dxf and auto-extract grids, merged double-line wall centerlines (detected_walls), and rectangular column boxes (detected_columns).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "dwg_path": {"type": "string", "description": "Optional absolute path to a .dwg/.dxf file to link onto 'level' automatically."},
-                "cad_id": {"type": "integer", "description": "Optional ElementId of an existing ImportInstance (auto-selects latest if omitted)."},
-                "level": {"type": "string", "description": "Target FloorPlan level name when linking a new dwg_path (e.g. '1F')."},
-                "layer_filter": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional CAD layer substring filters (e.g. ['WALL', 'AXIS', 'DOTE', '墙', '柱'])."
-                },
-                "auto_recognize": {"type": "boolean", "default": True, "description": "Enable v5.0 native C# parallel double-wall centerline merging (detected_walls) and rectangular column box recognition (detected_columns)."},
+                "dwg_path": {"type": "string"},
+                "cad_id": {"type": "integer"},
+                "level": {"type": "string"},
+                "layer_filter": {"type": "array", "items": {"type": "string"}},
+                "auto_recognize": {"type": "boolean", "default": True},
                 "detect_walls": {"type": "boolean", "default": True},
                 "detect_columns": {"type": "boolean", "default": True},
                 "min_wall_thickness_mm": {"type": "number", "default": 90},
@@ -261,17 +311,17 @@ TOOLS = [
                 "max_col_size_mm": {"type": "number", "default": 1500},
                 "min_length_mm": {"type": "number", "default": 100},
                 "max_segments": {"type": "integer", "default": 800},
-                "summary_only": {"type": "boolean", "default": False, "description": "Set true to skip raw scatter segments while still returning layers_summary, suggested grids, detected_walls, and detected_columns (ultra-compact for DSH!)."}
+                "summary_only": {"type": "boolean", "default": False}
             }
         }
     },
     {
         "name": "revit_query_elements",
-        "description": "Query elements by optional level name and categories, returning IDs, types, exact bounding boxes (mm), wall endpoints/orientations, floor offsets/areas, and door/window/furniture coordinates.",
+        "description": "Query elements by optional level & categories, returning IDs, types, bboxes (mm), endpoints, areas, and orientations.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "level": {"type": "string", "description": "Optional level name filter (e.g. 'F2'). Omit for all levels."},
+                "level": {"type": "string"},
                 "categories": {
                     "type": "array",
                     "items": {
@@ -288,16 +338,15 @@ TOOLS = [
         }
     },
 
-    # --- 2. Pure-JSON Modeling Building Blocks (zero C# required for any LLM!) ---
+    # --- 2. Pure-JSON Modeling Building Blocks (all lengths in mm) ---
     {
         "name": "revit_create_levels_grids",
-        "description": "Batch-create or update Levels (with optional FloorPlan views) and X/Y Grids from pure JSON coordinates in mm. Auto-tags created elements with batch_id for easy rollback.",
+        "description": "Batch-create/update Levels (with FloorPlans) and X/Y Grids in mm. Pass cleanup_default_levels=true on new projects.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "levels": {
                     "type": "array",
-                    "description": "List of levels in mm, e.g. [{'name': '1F', 'elevation_mm': 0, 'create_plan': true}].",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -310,49 +359,40 @@ TOOLS = [
                 },
                 "x_grids": {
                     "type": "array",
-                    "description": "Vertical grid lines along Y at fixed X (mm), e.g. [{'name': '1', 'x_mm': 0}].",
                     "items": {
                         "type": "object",
-                        "properties": {
-                            "name": {"type": "string"},
-                            "x_mm": {"type": "number"}
-                        },
+                        "properties": {"name": {"type": "string"}, "x_mm": {"type": "number"}},
                         "required": ["name", "x_mm"]
                     }
                 },
                 "y_grids": {
                     "type": "array",
-                    "description": "Horizontal grid lines along X at fixed Y (mm), e.g. [{'name': 'A', 'y_mm': 0}].",
                     "items": {
                         "type": "object",
-                        "properties": {
-                            "name": {"type": "string"},
-                            "y_mm": {"type": "number"}
-                        },
+                        "properties": {"name": {"type": "string"}, "y_mm": {"type": "number"}},
                         "required": ["name", "y_mm"]
                     }
                 },
                 "grid_extension_mm": {"type": "number", "default": 3000},
-                "cleanup_default_levels": {"type": "boolean", "default": False, "description": "Set true on new projects to safely delete unused leftover template levels ('标高 1', '标高 2', 'Level 1', 'Level 2')."},
-                "batch_id": {"type": "string", "description": "Optional custom batch tag for rollback."}
+                "cleanup_default_levels": {"type": "boolean", "default": False},
+                "batch_id": {"type": "string"}
             }
         }
     },
     {
         "name": "revit_create_walls",
-        "description": "Batch-create straight or curved Basic Walls OR Glass Curtain Walls (e.g. wall_type='店面' / '幕墙' / '外部玻璃') from pure JSON coordinates in mm (supports CoreCenterline / WallCenterline / FinishFaceExterior, base/top level constraints, and automatic batch_id rollback tagging).",
+        "description": "Batch-create straight/curved Basic Walls or Curtain Walls ('店面'/'幕墙') in mm.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "walls": {
                     "type": "array",
-                    "description": "Wall segment list in mm; each wall requires p0=[x0,y0] and p1=[x1,y1].",
                     "items": {
                         "type": "object",
                         "properties": {
                             "p0": {"type": "array", "items": {"type": "number"}},
                             "p1": {"type": "array", "items": {"type": "number"}},
-                            "mid": {"type": "array", "items": {"type": "number"}, "description": "Optional arc midpoint [xm, ym] in mm for curved walls."},
+                            "mid": {"type": "array", "items": {"type": "number"}},
                             "wall_type": {"type": "string"},
                             "base_level": {"type": "string"},
                             "top_level": {"type": "string"},
@@ -377,18 +417,16 @@ TOOLS = [
     },
     {
         "name": "revit_create_floor",
-        "description": "Create OR reshape/replace (via replace_floor_id) a native Floor slab from a 2D polygon in mm (points_mm), with optional inline stairwell/shaft openings_mm, floor_type, level, height offset, and automatic batch_id rollback tagging.",
+        "description": "Create or replace (replace_floor_id) a native Floor at exact level+offset_mm, with optional CompoundStructure thickness_mm and inline stairwell openings_mm. Returns verified z_range_mm.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "points_mm": {"type": "array", "description": "Ordered 2D polygon vertices [[x0,y0], [x1,y1], ...] in mm.", "items": {"type": "array"}},
-                "replace_floor_id": {"type": "integer", "description": "Optional existing Floor ElementId to atomically replace in one transaction (inherits its floor_type/level/offset_mm if omitted — solves Revit 2018's lack of in-place Floor sketch editing!)."},
-                "openings_mm": {
-                    "type": "array",
-                    "description": "Optional inline floor openings to cut in the same transaction (e.g. stairwell holes): array of {'min_x_mm':..., 'max_x_mm':..., 'min_y_mm':..., 'max_y_mm':...} OR 2D polygons [[x0,y0],...]."
-                },
+                "points_mm": {"type": "array", "items": {"type": "array"}},
+                "replace_floor_id": {"type": "integer"},
+                "openings_mm": {"type": "array"},
                 "level": {"type": "string", "default": "1F"},
                 "floor_type": {"type": "string"},
+                "thickness_mm": {"type": "number", "description": "Optional real slab thickness in mm (creates/updates FloorType CompoundStructure layer)."},
                 "offset_mm": {"type": "number"},
                 "structural": {"type": "boolean", "default": False},
                 "batch_id": {"type": "string"}
@@ -398,16 +436,16 @@ TOOLS = [
     },
     {
         "name": "revit_create_roof",
-        "description": "Create a native sloped or flat FootPrintRoof from a 2D polygon in mm (points_mm), with default_slope (e.g. 0.40 for 40% hipped roof) or per-edge edge_slopes, returning verified z_range_mm and batch_id.",
+        "description": "Create a sloped or flat FootPrintRoof from 2D eave polygon points_mm in mm with default_slope or edge_slopes.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "points_mm": {"type": "array", "description": "Ordered 2D eave polygon [[x0,y0], ...] in mm.", "items": {"type": "array"}},
+                "points_mm": {"type": "array", "items": {"type": "array"}},
                 "level": {"type": "string", "default": "RF"},
                 "roof_type": {"type": "string"},
                 "offset_mm": {"type": "number", "default": 0},
-                "default_slope": {"type": "number", "default": 0.40, "description": "Default rise/run slope (0.40 = 40%, 0 = flat)."},
-                "edge_slopes": {"type": "array", "items": {"type": "number"}, "description": "Optional per-edge slope overrides matching points_mm edges."},
+                "default_slope": {"type": "number", "default": 0.40},
+                "edge_slopes": {"type": "array", "items": {"type": "number"}},
                 "batch_id": {"type": "string"}
             },
             "required": ["points_mm"]
@@ -415,13 +453,12 @@ TOOLS = [
     },
     {
         "name": "revit_place_openings",
-        "description": "Batch-place Doors and Windows hosted on walls from JSON — auto-matching nearest wall by (x_mm, y_mm) or wall_id. Built-in 3D protrusion exterior auto-orientation (auto_orient_exterior=true by default for windows: measures actual 3D solid protrusion and auto-flips inverted bay windows like C5 outward!). Supports type_mark ('M1'/'C1'/'C5') & batch_id.",
+        "description": "Batch-place wall-hosted Doors/Windows by (x_mm,y_mm) or wall_id, with automatic exterior bay-window outward orientation and type_mark.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "openings": {
                     "type": "array",
-                    "description": "List of doors/windows to place on walls.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -444,7 +481,7 @@ TOOLS = [
                     }
                 },
                 "level": {"type": "string", "default": "1F"},
-                "auto_orient_exterior": {"type": "boolean", "default": True, "description": "Auto-orient exterior windows/protruding bay windows outward using 2D wall raycast + 3D solid protrusion check."},
+                "auto_orient_exterior": {"type": "boolean", "default": True},
                 "batch_id": {"type": "string"}
             },
             "required": ["openings"]
@@ -452,18 +489,23 @@ TOOLS = [
     },
     {
         "name": "revit_create_stair",
-        "description": "Create a native Revit straight or spiral staircase via StairsEditScope from pure JSON parameters (center_mm/radius_mm/start_deg/sweep_deg for spiral; p0/p1 for straight). Returns actual_risers, verified bbox_mm (check footprint against plan!), and batch_id.",
+        "description": "Create native Revit Stairs: 'straight', 'spiral', 'u_shaped' (180-deg 2-flight + landing), or 'l_shaped' (90-deg 2-flight + landing). Returns bbox_mm.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["straight", "spiral"], "default": "straight"},
+                "mode": {"type": "string", "enum": ["straight", "spiral", "u_shaped", "l_shaped"], "default": "straight"},
                 "base_level": {"type": "string", "default": "1F"},
                 "top_level": {"type": "string", "default": "2F"},
                 "width_mm": {"type": "number", "default": 1200},
                 "risers": {"type": "integer", "default": 20},
-                "p0": {"type": "array", "items": {"type": "number"}, "description": "Start [x,y] mm for straight stair."},
-                "p1": {"type": "array", "items": {"type": "number"}, "description": "End [x,y] mm for straight stair."},
-                "center_mm": {"type": "array", "items": {"type": "number"}, "description": "Center [x,y] mm for spiral stair."},
+                "p0": {"type": "array", "items": {"type": "number"}, "description": "Start [x,y] mm (straight, u_shaped, l_shaped)."},
+                "p1": {"type": "array", "items": {"type": "number"}, "description": "End [x,y] mm (straight)."},
+                "direction": {"type": "array", "items": {"type": "number"}, "description": "First-flight unit direction [dx,dy] for u_shaped/l_shaped (default [0,1])."},
+                "turn": {"type": "string", "enum": ["left", "right"], "default": "left", "description": "Landing turn side for u_shaped/l_shaped."},
+                "tread_mm": {"type": "number", "default": 280},
+                "flight_gap_mm": {"type": "number", "default": 200, "description": "Clear well gap between parallel flights for u_shaped."},
+                "landing_depth_mm": {"type": "number", "description": "Intermediate landing depth in mm (defaults to max(width_mm, 1200))."},
+                "center_mm": {"type": "array", "items": {"type": "number"}, "description": "Center [x,y] mm (spiral)."},
                 "radius_mm": {"type": "number", "default": 1200},
                 "start_deg": {"type": "number", "default": 0},
                 "sweep_deg": {"type": "number", "default": 180},
@@ -475,18 +517,18 @@ TOOLS = [
     },
     {
         "name": "revit_create_steps",
-        "description": "Create solid, fully grounded outdoor entrance steps from top_z_mm down to bottom_z_mm (every tier extends solidly to bottom_z_mm with ZERO air gaps — NEVER build floating thin slabs for steps!). Auto-tags batch_id.",
+        "description": "Create solid grounded outdoor entrance steps from top_z_mm to bottom_z_mm (zero air gaps).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "origin_mm": {"type": "array", "items": {"type": "number"}, "description": "Center [x, y] mm of the top step edge flush against the entrance doorway/porch."},
-                "direction": {"type": "array", "items": {"type": "number"}, "description": "Outward step-down direction vector [dx, dy] (e.g. [0, -1] stepping south)."},
+                "origin_mm": {"type": "array", "items": {"type": "number"}},
+                "direction": {"type": "array", "items": {"type": "number"}},
                 "width_mm": {"type": "number", "default": 1800},
-                "top_z_mm": {"type": "number", "default": 0, "description": "Top elevation of highest step/threshold in mm."},
-                "bottom_z_mm": {"type": "number", "default": -450, "description": "Outdoor ground/walkway elevation in mm where steps sit firmly."},
+                "top_z_mm": {"type": "number", "default": 0},
+                "bottom_z_mm": {"type": "number", "default": -450},
                 "step_count": {"type": "integer", "default": 3},
                 "tread_mm": {"type": "number", "default": 300},
-                "top_landing_mm": {"type": "number", "description": "Depth of the top step/landing closest to the doorway (defaults to tread_mm)."},
+                "top_landing_mm": {"type": "number"},
                 "level": {"type": "string", "default": "1F"},
                 "material_name": {"type": "string", "default": "室外台阶石材"},
                 "rgb": {"type": "array", "items": {"type": "integer"}},
@@ -497,13 +539,12 @@ TOOLS = [
     },
     {
         "name": "revit_create_columns",
-        "description": "Batch-create native Revit architectural or structural Columns (OST_Columns / OST_StructuralColumns) from pure JSON coordinates in mm. When structural=true, auto-loads official China '混凝土 - 矩形 - 柱.rfa' / '混凝土 - 圆形 - 柱.rfa' and resizes into clean parametric types (e.g. KZ1 500x500) — NEVER fake columns with DirectShape!",
+        "description": "Batch-create native architectural or structural Columns (structural=true for OST_StructuralColumns required by rebar).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "columns": {
                     "type": "array",
-                    "description": "Column placement list in mm; each item requires x_mm and y_mm.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -528,7 +569,7 @@ TOOLS = [
                 "base_level": {"type": "string", "default": "1F"},
                 "top_level": {"type": "string", "default": "2F"},
                 "shape": {"type": "string", "enum": ["rect", "round"], "default": "rect"},
-                "structural": {"type": "boolean", "default": False, "description": "Set true for RC frame structural columns (OST_StructuralColumns)."},
+                "structural": {"type": "boolean", "default": False},
                 "batch_id": {"type": "string"}
             },
             "required": ["columns"]
@@ -536,13 +577,12 @@ TOOLS = [
     },
     {
         "name": "revit_create_beams",
-        "description": "v4.5 Civil Frame Core: Batch-create native structural Beams (OST_StructuralFraming, concrete rectangular girders/secondary beams or steel H-beams) from pure JSON endpoints p0/p1 in mm. Auto-loads China '混凝土 - 矩形梁.rfa', duplicates b×h section types (e.g. KL1_250x600), and aligns beam top to level + z_offset_mm.",
+        "description": "Batch-create structural concrete rectangular or steel H-beams (OST_StructuralFraming) from p0/p1 in mm.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "beams": {
                     "type": "array",
-                    "description": "Beam segment list in mm; each item requires p0=[x0,y0] and p1=[x1,y1].",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -559,10 +599,10 @@ TOOLS = [
                         "required": ["p0", "p1"]
                     }
                 },
-                "level": {"type": "string", "default": "2F", "description": "Reference level for beam top (e.g. '2F' for beams supporting the 2F floor slab)."},
+                "level": {"type": "string", "default": "2F"},
                 "width_mm": {"type": "number", "default": 250},
                 "height_mm": {"type": "number", "default": 500},
-                "z_offset_mm": {"type": "number", "default": 0, "description": "Vertical offset of beam top relative to reference level in mm."},
+                "z_offset_mm": {"type": "number", "default": 0},
                 "material": {"type": "string", "enum": ["concrete", "steel"], "default": "concrete"},
                 "disallow_join": {"type": "boolean", "default": False},
                 "batch_id": {"type": "string"}
@@ -572,14 +612,13 @@ TOOLS = [
     },
     {
         "name": "revit_create_foundations",
-        "description": "v4.5 Civil Frame Core: Batch-create native isolated structural Foundations / Pile Caps (OST_StructuralFoundation) — either automatically centered under every lowest-level column (auto_under_columns=true, zero coordinate repetition!) OR at explicit foundations=[{x_mm, y_mm, ...}]. Auto-loads China '基脚 - 矩形.rfa' / '独立基础' / '桩帽'.",
+        "description": "Batch-create isolated structural Foundations/Pile Caps automatically under lowest columns (auto_under_columns=true) or at explicit coordinates.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "auto_under_columns": {"type": "boolean", "default": True, "description": "Automatically place isolated footings under all lowest-level columns that do not yet have a footing."},
+                "auto_under_columns": {"type": "boolean", "default": True},
                 "foundations": {
                     "type": "array",
-                    "description": "Optional explicit footing list in mm; each item requires x_mm and y_mm.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -595,12 +634,12 @@ TOOLS = [
                         "required": ["x_mm", "y_mm"]
                     }
                 },
-                "level": {"type": "string", "description": "Optional base level name (auto-detects lowest column base level if omitted)."},
+                "level": {"type": "string"},
                 "kind": {"type": "string", "enum": ["rect", "sloped", "stepped", "pile_cap"], "default": "rect"},
                 "length_mm": {"type": "number", "default": 1800},
                 "width_mm": {"type": "number", "default": 1800},
                 "thickness_mm": {"type": "number", "default": 500},
-                "z_offset_mm": {"type": "number", "default": 0, "description": "Top-of-footing Z offset from level in mm (auto-snaps to column base Z when auto_under_columns=true and omitted)."},
+                "z_offset_mm": {"type": "number", "default": 0},
                 "type_mark": {"type": "string", "default": "JC1"},
                 "batch_id": {"type": "string"}
             }
@@ -608,24 +647,16 @@ TOOLS = [
     },
     {
         "name": "revit_copy_level_elements",
-        "description": "v4.5 Multi-Story Accelerator: Replicate a finished standard floor (e.g. source_level='2F' columns, beams, walls, slabs with stairwell openings, doors, windows, railings, stairs) onto multiple upper stories (target_levels=['3F','4F','5F','6F']) in one call, cleanly rebinding base/top level constraints with zero offset drift! Supports dry_run=true preview.",
+        "description": "Replicate a finished standard floor (source_level) onto multiple target_levels with automatic base/top level rebinding. Supports dry_run=true.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "source_level": {"type": "string", "description": "Finished standard floor level name to copy from (e.g. '2F')."},
-                "target_levels": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Target upper/lower level names to copy onto (e.g. ['3F', '4F', '5F', '6F'])."
-                },
-                "categories": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional subset of categories to copy (defaults to ['Columns','Beams','Walls','Floors','Doors','Windows','Railings','Stairs'])."
-                },
-                "adjust_top_constraints": {"type": "boolean", "default": True, "description": "Automatically rebind copied walls/columns/stairs top level to the level immediately above each target_level."},
-                "include_ceiling_beams": {"type": "boolean", "default": False, "description": "Set true if source_level's ceiling beams are referenced to the next level above (e.g. 3F) and should also be replicated upward."},
-                "dry_run": {"type": "boolean", "default": False, "description": "Set true to preview source element counts and target level dz/top-rebind plan without modifying the model."},
+                "source_level": {"type": "string"},
+                "target_levels": {"type": "array", "items": {"type": "string"}},
+                "categories": {"type": "array", "items": {"type": "string"}},
+                "adjust_top_constraints": {"type": "boolean", "default": True},
+                "include_ceiling_beams": {"type": "boolean", "default": False},
+                "dry_run": {"type": "boolean", "default": False},
                 "batch_id": {"type": "string"}
             },
             "required": ["source_level", "target_levels"]
@@ -633,68 +664,57 @@ TOOLS = [
     },
     {
         "name": "revit_create_rebar",
-        "description": "v5.0 Flagship — 16G101 / 22G101 Chinese Pingfa to True 3D Revit Rebar (OST_Rebar): Automatically generates true 3D longitudinal bars, waist bars (G/N), 3-zone seismic dense/normal closed stirrups with 135° hooks, and orthogonal footing/slab rebar mats inside concrete Beams, Structural Columns, Foundations, or Structural Floors! Accepts raw Chinese Pingfa strings directly (e.g. pingfa='KL1 250x600 C8@100/200(2) 2C20; 4C22 G4C12' or pingfa='KZ1 500x500 12C20 C10@100/200') AND/OR explicit JSON parameters. Auto-enables 3D solid & unobscured visibility in {三维} and returns exact steel weight in kg!",
+        "description": "Generate true 3D OST_Rebar inside concrete Beams, Structural Columns, Foundations, or Structural Floors from Chinese 16G101/22G101 Pingfa strings and/or JSON specs. Supports dry_run=true.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "host_id": {"type": "integer", "description": "Single concrete host ElementId (beam, structural column, foundation, or structural floor)."},
-                "host_ids": {
-                    "type": "array",
-                    "items": {"type": "integer"},
-                    "description": "Batch list of concrete host ElementIds to reinforce together."
-                },
-                "target_category": {
-                    "type": "string",
-                    "enum": ["beams", "columns", "foundations", "floors"],
-                    "description": "Alternative to host_ids: batch-reinforce all matching concrete hosts of this category (optionally filtered by level / type_mark)."
-                },
-                "level": {"type": "string", "description": "Optional level filter when using target_category (e.g. '1F', '2F')."},
-                "type_mark": {"type": "string", "description": "Optional Type Mark / Type Name substring filter when using target_category (e.g. 'KZ1', 'KL1')."},
-                "pingfa": {
-                    "type": "string",
-                    "description": "Chinese 16G101/22G101 Pingfa notation string, e.g. 'KZ1 500x500 12C20 C10@100/200', 'KL1 250x600 C8@100/200(2) 2C20; 4C22 G4C12', or 'DJJ01 B:C12@150/C12@150'. Explicit JSON parameters below override parsed values."
-                },
-                "cover_mm": {"type": "number", "description": "Concrete cover thickness in mm (GB50010 defaults: Beam 25, Column 30, Foundation 40, Slab 15)."},
-                "top_count": {"type": "integer", "description": "Beam upper longitudinal bar count."},
-                "top_dia_mm": {"type": "number", "description": "Beam upper longitudinal bar diameter in mm."},
-                "bottom_count": {"type": "integer", "description": "Beam lower longitudinal bar count."},
-                "bottom_dia_mm": {"type": "number", "description": "Beam lower longitudinal bar diameter in mm."},
-                "waist_count": {"type": "integer", "description": "Beam side waist bar total count (both faces combined, e.g. 4 for G4C12)."},
-                "waist_dia_mm": {"type": "number", "description": "Beam side waist bar diameter in mm."},
-                "total_count": {"type": "integer", "description": "Column total perimeter longitudinal bars (e.g. 8, 12, 16)."},
-                "main_dia_mm": {"type": "number", "description": "Column longitudinal bar diameter in mm."},
-                "stirrup_dia_mm": {"type": "number", "description": "Closed stirrup diameter in mm (default 8)."},
-                "stirrup_dense_spacing_mm": {"type": "number", "description": "Seismic dense-zone stirrup spacing in mm (default 100)."},
-                "stirrup_normal_spacing_mm": {"type": "number", "description": "Mid-span / mid-height normal stirrup spacing in mm (default 200)."},
-                "dense_zone_ratio": {"type": "number", "description": "Optional explicit end dense-zone length ratio (0..0.4); omit for automatic 16G101 seismic formula."},
-                "stirrup_hooks": {"type": "boolean", "default": True, "description": "Attach 135-degree 10d seismic stirrup hooks."},
-                "x_dia_mm": {"type": "number", "description": "Foundation/Slab bottom X-direction bar diameter in mm."},
-                "x_spacing_mm": {"type": "number", "description": "Foundation/Slab X-direction bar spacing in mm."},
-                "y_dia_mm": {"type": "number", "description": "Foundation/Slab bottom Y-direction bar diameter in mm."},
-                "y_spacing_mm": {"type": "number", "description": "Foundation/Slab Y-direction bar spacing in mm."},
-                "top_mesh": {"type": "boolean", "description": "Include top orthogonal X/Y mesh (default true for slabs, false for isolated footings)."},
+                "host_id": {"type": "integer"},
+                "host_ids": {"type": "array", "items": {"type": "integer"}},
+                "target_category": {"type": "string", "enum": ["beams", "columns", "foundations", "floors"]},
+                "level": {"type": "string"},
+                "type_mark": {"type": "string"},
+                "pingfa": {"type": "string"},
+                "cover_mm": {"type": "number"},
+                "top_count": {"type": "integer"},
+                "top_dia_mm": {"type": "number"},
+                "bottom_count": {"type": "integer"},
+                "bottom_dia_mm": {"type": "number"},
+                "waist_count": {"type": "integer"},
+                "waist_dia_mm": {"type": "number"},
+                "total_count": {"type": "integer"},
+                "main_dia_mm": {"type": "number"},
+                "stirrup_dia_mm": {"type": "number"},
+                "stirrup_dense_spacing_mm": {"type": "number"},
+                "stirrup_normal_spacing_mm": {"type": "number"},
+                "dense_zone_ratio": {"type": "number"},
+                "stirrup_hooks": {"type": "boolean", "default": True},
+                "x_dia_mm": {"type": "number"},
+                "x_spacing_mm": {"type": "number"},
+                "y_dia_mm": {"type": "number"},
+                "y_spacing_mm": {"type": "number"},
+                "top_mesh": {"type": "boolean"},
                 "top_mesh_dia_mm": {"type": "number"},
                 "top_mesh_spacing_mm": {"type": "number"},
                 "anchorage_inset_mm": {"type": "number", "default": 40},
-                "show_solid_in_3d": {"type": "boolean", "default": True, "description": "Auto-set SetSolidInView & SetUnobscuredInView on 3D views so steel bars shine clearly inside concrete."},
-                "replace_existing": {"type": "boolean", "default": False, "description": "Delete existing OST_Rebar inside target hosts before generating new rebar."},
-                "dry_run": {"type": "boolean", "default": False, "description": "Set true to preview parsed Pingfa rebar specs and matched valid/invalid host elements without creating any rebar."},
+                "show_solid_in_3d": {"type": "boolean", "default": True},
+                "replace_existing": {"type": "boolean", "default": False},
+                "dry_run": {"type": "boolean", "default": False},
                 "batch_id": {"type": "string"}
             }
         }
     },
     {
         "name": "revit_create_railing",
-        "description": "Create a native Revit Railing along a 2D polyline (points_mm for balconies/terraces/openings) OR attach railings directly to an existing staircase (stair_id). Auto-tags batch_id.",
+        "description": "Create a native Railing along 2D polyline points_mm OR hosted on an existing stair_id.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "points_mm": {"type": "array", "description": "Ordered 2D vertices [[x0,y0], [x1,y1], ...] in mm.", "items": {"type": "array"}},
+                "points_mm": {"type": "array", "items": {"type": "array"}},
                 "closed": {"type": "boolean", "default": False},
                 "level": {"type": "string", "default": "2F"},
                 "offset_mm": {"type": "number", "default": 0},
                 "railing_type": {"type": "string"},
-                "stair_id": {"type": "integer", "description": "Optional Stair ElementId to host railings directly on stair treads/stringer."},
+                "stair_id": {"type": "integer"},
                 "position": {"type": "string", "enum": ["treads", "stringer"], "default": "treads"},
                 "batch_id": {"type": "string"}
             }
@@ -702,17 +722,17 @@ TOOLS = [
     },
     {
         "name": "revit_create_section",
-        "description": "Create a native architectural Section view (e.g. '1-1剖面图') from two cut-line endpoints p0/p1 in mm, automatically computing right-handed viewing direction, full building Z height, Fine + ShadingWithEdges display, and hiding planting.",
+        "description": "Create a native architectural Section view from p0/p1 cut-line endpoints in mm.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "name": {"type": "string", "default": "1-1剖面图"},
-                "p0": {"type": "array", "items": {"type": "number"}, "description": "Start [x0, y0] mm of the section cut line."},
-                "p1": {"type": "array", "items": {"type": "number"}, "description": "End [x1, y1] mm of the section cut line."},
-                "look_dir": {"type": "array", "items": {"type": "number"}, "description": "Optional viewing direction [dx, dy] perpendicular to p0->p1 (auto-points into building center if omitted)."},
+                "p0": {"type": "array", "items": {"type": "number"}},
+                "p1": {"type": "array", "items": {"type": "number"}},
+                "look_dir": {"type": "array", "items": {"type": "number"}},
                 "depth_mm": {"type": "number", "default": 8000},
-                "min_z_mm": {"type": "number", "description": "Optional bottom crop elevation in mm (auto-detects model min Z - 1500mm)."},
-                "max_z_mm": {"type": "number", "description": "Optional top crop elevation in mm (auto-detects model max Z + 2000mm)."},
+                "min_z_mm": {"type": "number"},
+                "max_z_mm": {"type": "number"},
                 "scale": {"type": "integer", "default": 100},
                 "hide_planting": {"type": "boolean", "default": True}
             },
@@ -721,15 +741,14 @@ TOOLS = [
     },
     {
         "name": "revit_create_rooms",
-        "description": "Batch-create native Revit Rooms on a level — either at explicit named points (rooms=[{'name':'客厅','x_mm':...,'y_mm':...}]) OR auto-detecting every enclosed room circuit (auto_detect=true) — and automatically place Room Area Tags (auto-loading China '标记_房间 - 有面积'). Returns exact room areas in m2.",
+        "description": "Create native Rooms (isolated SubTransaction per room so one bad boundary never rolls back valid rooms) + Area Tags. On failure returns available_closed_circuits_mm.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "level": {"type": "string", "default": "1F"},
-                "view_name": {"type": "string", "description": "Optional FloorPlan view name for RoomTags (defaults to matching level's FloorPlan)."},
+                "view_name": {"type": "string"},
                 "rooms": {
                     "type": "array",
-                    "description": "Optional list of rooms in mm. Omit or set auto_detect=true to auto-discover all enclosed spaces.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -749,65 +768,61 @@ TOOLS = [
     },
     {
         "name": "revit_create_schedule",
-        "description": "Create a native national-standard Revit Schedule (门明细表 / 窗明细表 / 房间面积明细表 / 墙体工程量明细表 / 柱明细表 / 结构框架梁明细表 / 独立基础明细表) grouped by Type Mark with counts and grand totals, and return the tabulated rows as JSON.",
+        "description": "Create a native Revit Schedule (doors/windows/rooms/walls/columns/beams/foundations), returning element_count, is_empty, and optional delete_if_empty cleanup.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "category": {"type": "string", "enum": ["doors", "windows", "rooms", "walls", "columns", "beams", "foundations"], "default": "doors"},
-                "name": {"type": "string", "description": "Optional custom schedule title (defaults to '门明细表', '窗明细表', '结构框架梁明细表', etc.)."},
-                "itemize_every_instance": {"type": "boolean", "description": "False (default for doors/windows) groups identical Type Marks with Count; True (default for rooms) lists every room."}
+                "name": {"type": "string"},
+                "itemize_every_instance": {"type": "boolean"},
+                "delete_if_empty": {"type": "boolean", "default": False, "description": "Auto-delete schedule if element_count == 0 to avoid empty header-only tables."}
             },
             "required": ["category"]
         }
     },
     {
         "name": "revit_export_bom_csv",
-        "description": "v5.0 Civil Quantity Takeoff & Exact Steel BOM: Computes per-floor and grand-total cast-in-place Concrete Volume (m3), B-Rep Formwork Contact Area (m2), Masonry Wall Volume (m3), Empirical Rebar Estimate, AND Exact 3D Modeled OST_Rebar Weight (kg/t grouped by bar grade & diameter!), plus Door/Window counts — writing an Excel-ready UTF-8-BOM .csv file (zero Chinese garbling in Windows Excel!).",
+        "description": "Export Excel-ready UTF-8-BOM CSV with per-floor concrete volume, formwork area, masonry, empirical rebar, and exact modeled 3D OST_Rebar weight by diameter.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "out_path": {"type": "string", "description": "Optional output .csv file path (defaults to '<rvt_dir>\\<doc_title>_BIM工程量汇总表.csv')."},
-                "rebar_ratio_foundation": {"type": "number", "default": 70, "description": "Empirical rebar kg/m3 for foundations."},
-                "rebar_ratio_column": {"type": "number", "default": 115, "description": "Empirical rebar kg/m3 for RC columns."},
-                "rebar_ratio_beam": {"type": "number", "default": 105, "description": "Empirical rebar kg/m3 for RC beams."},
-                "rebar_ratio_slab": {"type": "number", "default": 75, "description": "Empirical rebar kg/m3 for RC floor slabs."},
-                "rebar_ratio_concrete_wall": {"type": "number", "default": 90, "description": "Empirical rebar kg/m3 for RC shear/retaining walls."}
+                "out_path": {"type": "string"},
+                "rebar_ratio_foundation": {"type": "number", "default": 70},
+                "rebar_ratio_column": {"type": "number", "default": 115},
+                "rebar_ratio_beam": {"type": "number", "default": 105},
+                "rebar_ratio_slab": {"type": "number", "default": 75},
+                "rebar_ratio_concrete_wall": {"type": "number", "default": 90}
             }
         }
     },
     {
         "name": "revit_create_sheet",
-        "description": "Create a native Revit Sheet (图纸) with auto-loaded A0/A1/A2/A3 metric TitleBlock and automatically arrange requested views (FloorPlans, Elevations, Sections, 3D) and Schedules into a clean non-overlapping grid layout.",
+        "description": "Create a native Sheet with A0-A3 TitleBlock and auto-arranged views/schedules. Supports replace_existing (avoids -2 suffix), steal_viewports, and titleblock_params.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "sheet_number": {"type": "string", "default": "A-101"},
                 "sheet_name": {"type": "string", "default": "建筑平立剖面及门窗表"},
                 "paper_size": {"type": "string", "enum": ["A0", "A1", "A2", "A3"], "default": "A1"},
-                "views": {
-                    "type": "array",
-                    "description": "List of view names (e.g. ['1F', '2F', '南', '1-1剖面图']) OR objects [{'view_name':'1F', 'view_type':'FloorPlan', 'scale':100}]."
-                },
-                "schedules": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional list of schedule names to place along the right side of the sheet (e.g. ['门明细表', '窗明细表'])."
-                },
+                "views": {"type": "array"},
+                "schedules": {"type": "array", "items": {"type": "string"}},
                 "default_scale": {"type": "integer", "default": 100},
-                "auto_crop_plans": {"type": "boolean", "default": True, "description": "Auto-enable tidy CropBox & AnnotationCrop on uncropped FloorPlans so distant elevation markers never push viewports off-sheet."},
-                "auto_fit_scale": {"type": "boolean", "default": True, "description": "Auto-step large FloorPlans to the next standard national scale (1:150/200/250/300) if default_scale would overflow their sheet cell."}
+                "auto_crop_plans": {"type": "boolean", "default": True},
+                "auto_fit_scale": {"type": "boolean", "default": True},
+                "replace_existing": {"type": "boolean", "default": False, "description": "Delete existing sheet with same sheet_number first so viewports are freed and no '-2' suffix is appended."},
+                "steal_viewports": {"type": "boolean", "default": False, "description": "Move views already placed on another sheet onto this sheet."},
+                "titleblock_params": {"type": "object", "description": "Optional dict of TitleBlock/Sheet/ProjectInformation fields to fill (e.g. {'项目名称': '...', '设计': '...', '日期': '...'})."}
             }
         }
     },
     {
         "name": "revit_place_trees",
-        "description": "Batch-place real OST_Planting 3D trees (auto-builds a crisp green sculpted 3D planting .rfa family or loads an official library tree .rfa — NEVER fake trees with gray DirectShape GenericModel octagons!). Auto-grounds to TopographySurface and tags batch_id.",
+        "description": "Batch-place real OST_Planting 3D trees auto-grounded to TopographySurface.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "trees": {
                     "type": "array",
-                    "description": "Tree coordinates in mm; each item requires x_mm and y_mm.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -823,46 +838,72 @@ TOOLS = [
                 "height_mm": {"type": "number", "default": 4500},
                 "crown_radius_mm": {"type": "number", "default": 1400},
                 "level": {"type": "string"},
-                "z_mm": {"type": "number", "description": "Optional explicit ground elevation in mm (auto-detects TopographySurface Z if omitted)."},
-                "rfa_path": {"type": "string", "description": "Optional explicit .rfa path to a planting family."},
+                "z_mm": {"type": "number"},
+                "rfa_path": {"type": "string"},
                 "batch_id": {"type": "string"}
             },
             "required": ["trees"]
         }
     },
 
-    # --- 3. Batch Rollback & Snapshot Checkpoint ---
+    # --- 3. Granular CRUD, Batch Rollback & Snapshot Checkpoint ---
+    {
+        "name": "revit_delete_elements",
+        "description": "Delete one or multiple elements by ElementId(s) cleanly (supports dry_run=true preview).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "element_id": {"type": "integer"},
+                "element_ids": {"type": "array", "items": {"type": "integer"}},
+                "dry_run": {"type": "boolean", "default": False}
+            }
+        }
+    },
+    {
+        "name": "revit_set_parameters",
+        "description": "Update instance/type parameters (strings/numbers/booleans, mm lengths, or FloorType CompoundStructure thickness_mm) on any element.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "element_id": {"type": "integer"},
+                "params": {"type": "object", "description": "Instance parameters (raw string/int/double/bool)."},
+                "params_mm": {"type": "object", "description": "Instance length parameters in mm (auto-converted to feet)."},
+                "type_params": {"type": "object", "description": "ElementType parameters (raw)."},
+                "type_params_mm": {"type": "object", "description": "ElementType length parameters in mm."},
+                "thickness_mm": {"type": "number", "description": "For Floors/FloorTypes: modifies real CompoundStructure layer thickness in mm."}
+            },
+            "required": ["element_id"]
+        }
+    },
     {
         "name": "revit_list_batches",
-        "description": "List all MCP-created element batches (MCP:<batch_id>) currently in the document with element counts and category breakdown.",
+        "description": "List all MCP:<batch_id> batches in the document with category counts.",
         "inputSchema": {"type": "object", "properties": {}}
     },
     {
         "name": "revit_rollback_batch",
-        "description": "Cleanly delete all elements created in a specific MCP batch_id (or pass batch_id='latest' to undo the most recent MCP modeling batch). Supports dry_run=true preview.",
+        "description": "Delete all elements in a specific MCP batch_id (or 'latest'). Supports dry_run=true.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "batch_id": {"type": "string", "default": "latest", "description": "Target batch_id or 'latest'."},
-                "dry_run": {"type": "boolean", "default": False, "description": "Set true to preview which elements/categories would be deleted without modifying the model."}
+                "batch_id": {"type": "string", "default": "latest"},
+                "dry_run": {"type": "boolean", "default": False}
             }
         }
     },
     {
         "name": "revit_checkpoint",
-        "description": "Save the active .rvt and copy a timestamped backup snapshot into <project_dir>\\checkpoints\\ before risky modeling operations.",
+        "description": "Save active .rvt and copy a timestamped backup snapshot into <project_dir>\\checkpoints\\.",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "label": {"type": "string", "default": "checkpoint", "description": "Short label for the snapshot filename (e.g. 'before_roof')."}
-            }
+            "properties": {"label": {"type": "string", "default": "checkpoint"}}
         }
     },
 
-    # --- 4. Family Library, Asymmetric Walls, Furniture & Openings ---
+    # --- 4. Family Library, Custom Window Builder, Walls, Furniture & Alignment ---
     {
         "name": "revit_search_library",
-        "description": "Search the local official Revit 2018 .rfa family library on disk without touching Revit. Flags sibling .txt type catalogs.",
+        "description": "Search local Revit 2018 .rfa family library on disk without touching Revit.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -876,14 +917,14 @@ TOOLS = [
     },
     {
         "name": "revit_resolve_arch_family",
-        "description": "Resolve and natively load official Revit 2018 China architectural & structural families by semantic role ('garage_shutter', 'casement_mul', 'combo_win_3x3', 'combo_win_3x2', 'combo_win_2x1', 'awning_high_win', 'bay_window', 'entrance_door', 'glass_double_door', 'sliding_glass_door', 'wood_panel_door', 'double_wood_door', 'arch_column_rect', 'arch_column_round', 'struct_column_rect', 'struct_column_round', 'struct_beam_rect', 'struct_beam_steel', 'struct_footing_rect', 'struct_footing_sloped', 'struct_footing_stepped', 'struct_pile_cap', 'tree', 'shrub'), optionally duplicating a resized type and setting type_mark.",
+        "description": "Resolve and load official China architectural/structural families by role (garage_shutter, casement_mul, combo_win_3x3/3x2/2x1, awning_high_win, bay_window, entrance_door, glass_double_door, sliding_glass_door, wood_panel_door, double_wood_door, arch/struct columns, beams, footings, tree/shrub) with optional resize & type_mark.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "role": {"type": "string"},
                 "load": {"type": "boolean", "default": False},
                 "new_type_name": {"type": "string"},
-                "type_mark": {"type": "string", "description": "Optional Type Mark (类型标记) such as 'M1', 'C1', 'C5' for automatic plan tags."},
+                "type_mark": {"type": "string"},
                 "width_mm": {"type": "number"},
                 "height_mm": {"type": "number"}
             },
@@ -891,8 +932,31 @@ TOOLS = [
         }
     },
     {
+        "name": "revit_create_custom_window_rfa",
+        "description": "Build a genuine wall-hosted OST_Windows .rfa from 公制窗.rft (3-sided bay window 'bay_3sided', rect bay 'bay_rect', multi-grid 'casement', or 'arched') in mm, save to disk, and auto-load into project with type_mark — counts in Window Schedules!",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "style": {"type": "string", "enum": ["bay_3sided", "bay_rect", "casement", "arched"], "default": "bay_3sided"},
+                "family_name": {"type": "string"},
+                "width_mm": {"type": "number", "default": 2400},
+                "height_mm": {"type": "number", "default": 1800},
+                "sill_height_mm": {"type": "number", "default": 900},
+                "protrusion_mm": {"type": "number", "default": 600},
+                "frame_width_mm": {"type": "number", "default": 60},
+                "cols": {"type": "integer", "default": 3},
+                "rows": {"type": "integer", "default": 2},
+                "type_mark": {"type": "string"},
+                "out_path": {"type": "string"},
+                "template_path": {"type": "string"},
+                "load_into_project": {"type": "boolean", "default": True},
+                "frame_rgb": {"type": "array", "items": {"type": "integer"}}
+            }
+        }
+    },
+    {
         "name": "revit_inspect_rfa",
-        "description": "Open any .rfa family file read-only inside Revit 2018 and inspect category, FamilyPlacementType, solid bounding boxes, and writable parameters.",
+        "description": "Open an .rfa read-only in Revit 2018 to inspect category, FamilyPlacementType, solid bbox (mm), and writable params.",
         "inputSchema": {
             "type": "object",
             "properties": {"path": {"type": "string"}},
@@ -901,7 +965,7 @@ TOOLS = [
     },
     {
         "name": "revit_load_family",
-        "description": "Safely load an .rfa family into the active document (auto-handles .txt type catalogs and swallows non-fatal warnings).",
+        "description": "Safely load an .rfa into active document (auto-handles .txt type catalogs and suppresses popups).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -914,7 +978,7 @@ TOOLS = [
     },
     {
         "name": "revit_create_asymmetric_wall_type",
-        "description": "Natively create a compound WallType with structural core + exterior insulation/finish layer (e.g. 200mm core + 100mm exterior finish) for 0mm exterior dimension accuracy with CoreCenterline.",
+        "description": "Create a compound WallType with structural core + exterior insulation/finish layer for 0mm exterior accuracy with CoreCenterline.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -930,7 +994,7 @@ TOOLS = [
     },
     {
         "name": "revit_place_furniture",
-        "description": "One-call parametric resize, placement, orientation, and exact 0.0mm 3D SOLID bounding-box snapping (X/Y/Z) for ANY loadable non-hosted or wall-hosted family (porches 门廊, entrance canopies 雨棚, custom stairs, columns, furniture, plumbing, lighting). Returns exact solid_bbox_mm.",
+        "description": "Place, resize, orient, and 0.0mm 3D solid bbox-snap any loadable family (porches, canopies, furniture, fixtures).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -942,11 +1006,10 @@ TOOLS = [
                 "y_mm": {"type": "number", "default": 0},
                 "elevation_mm": {"type": "number", "default": 0},
                 "host_wall_id": {"type": "integer", "default": -1},
-                "facing": {"type": "array", "items": {"type": "number"}, "description": "Target facing vector [dx, dy] (e.g. [0, -1] facing south)."},
+                "facing": {"type": "array", "items": {"type": "number"}},
                 "rotate_deg": {"type": "number", "default": 0},
                 "snap": {
                     "type": "object",
-                    "description": "Exact 0.0mm 3D solid bounding-box snap targets in mm (ignores off-center .rfa origins!): supports min_x_mm, max_x_mm, cx_mm, min_y_mm, max_y_mm, cy_mm, min_z_mm, max_z_mm (e.g. {'max_y_mm': -100, 'cx_mm': 6000, 'min_z_mm': -450} to snap a porch flush to a south exterior wall and ground).",
                     "properties": {
                         "min_x_mm": {"type": "number"}, "max_x_mm": {"type": "number"}, "cx_mm": {"type": "number"},
                         "min_y_mm": {"type": "number"}, "max_y_mm": {"type": "number"}, "cy_mm": {"type": "number"},
@@ -960,21 +1023,20 @@ TOOLS = [
     },
     {
         "name": "revit_align_element",
-        "description": "Align, rotate, flip, nudge, or snap ANY already-placed element (loadable porch/gate/canopy, bay window C5, door, column, stair, furniture) to exact target X/Y/Z wall or ground coordinates with 0.0mm precision using its true 3D solid bounding box.",
+        "description": "Align, rotate, flip, nudge, or 0.0mm 3D solid bbox-snap any existing element.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "element_id": {"type": "integer", "description": "Target ElementId to align or flip."},
-                "flip_facing": {"type": "boolean", "default": False, "description": "Flip inside/outside facing of a hosted window/door (e.g. fix inverted C5 bay window)."},
-                "flip_hand": {"type": "boolean", "default": False, "description": "Flip left/right hand of a hosted door/window."},
-                "facing": {"type": "array", "items": {"type": "number"}, "description": "Rotate free-standing family to face [dx, dy]."},
+                "element_id": {"type": "integer"},
+                "flip_facing": {"type": "boolean", "default": False},
+                "flip_hand": {"type": "boolean", "default": False},
+                "facing": {"type": "array", "items": {"type": "number"}},
                 "rotate_deg": {"type": "number", "default": 0},
                 "dx_mm": {"type": "number", "default": 0},
                 "dy_mm": {"type": "number", "default": 0},
                 "dz_mm": {"type": "number", "default": 0},
                 "snap": {
                     "type": "object",
-                    "description": "Exact 3D solid bounding-box snap targets in mm: min_x_mm, max_x_mm, cx_mm, min_y_mm, max_y_mm, cy_mm, min_z_mm, max_z_mm.",
                     "properties": {
                         "min_x_mm": {"type": "number"}, "max_x_mm": {"type": "number"}, "cx_mm": {"type": "number"},
                         "min_y_mm": {"type": "number"}, "max_y_mm": {"type": "number"}, "cy_mm": {"type": "number"},
@@ -987,7 +1049,7 @@ TOOLS = [
     },
     {
         "name": "revit_cut_floor_opening",
-        "description": "Cut a rectangular opening in a floor slab and verify actual area_before_m2 vs area_after_m2.",
+        "description": "Cut a rectangular opening in a floor slab and return verified area_before_m2 vs area_after_m2.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1005,7 +1067,7 @@ TOOLS = [
     # --- 5. Site Topography, Sloped Ramps & Escape-Hatch C# Exec ---
     {
         "name": "revit_create_topography_and_pad",
-        "description": "Natively create a Revit TopographySurface and optionally excavate a BuildingPad footprint (auto-tags batch_id).",
+        "description": "Create a TopographySurface and optional excavated BuildingPad in mm.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1022,7 +1084,7 @@ TOOLS = [
     },
     {
         "name": "revit_create_sloped_ramp",
-        "description": "Natively create a verified multi-segment straight or curved sloped concrete ramp (handles SlabShapeEditor.Enable() + doc.Regenerate() and returns verified_z_drop_mm + batch_id).",
+        "description": "Create a verified multi-segment straight or curved sloped ramp (handles SlabShapeEditor + Regenerate).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1030,7 +1092,6 @@ TOOLS = [
                 "floor_type": {"type": "string", "default": "场地_车库坡道_250mm"},
                 "quads_mm": {
                     "type": "array",
-                    "description": "List of 4-vertex ramp quads: each item requires pts=[[x0,y0],[x1,y1],[x2,y2],[x3,y3]] and z_offsets=[z0,z1,z2,z3] in mm.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -1049,11 +1110,9 @@ TOOLS = [
     {
         "name": "revit_exec",
         "description": (
-            "Power-user escape hatch: compile (with SHA-256 assembly caching) and execute C# 5 Revit 2018 API code on Revit's main thread. "
-            "Prefer dedicated JSON tools (revit_create_walls, revit_create_floor, revit_create_roof, revit_place_openings, revit_create_stair, etc.) first. "
-            "In scope: uiapp, uidoc, doc (use doc.Application, NOT app), args, MM(mm), ToMM(ft), PT(x,y,z), GetLevel(name), GetView(name, viewType), "
-            "DupOrGet(baseId, newName), SetMM(elem, param, mm), SolidBBoxMM(elem), RotateToFacing(fi, tx, ty), RotateDeg(el, deg), "
-            "SnapBox(el, minX, maxX, cx, minY, maxY, cy), FlipWallKeepHosted(wall), SafeLoadFamily(path, sym, overwrite) -> returns Family, Log(msg)."
+            "Escape hatch (disabled if REVIT_BRIDGE_DISABLE_EXEC=1): run C# 5 Revit 2018 API code with global modal-dialog shield & SHA-256 cache. "
+            "In scope: uiapp, uidoc, doc, args, MM(mm), ToMM(ft), PT(x,y,z), GetLevel, GetView, DupOrGet, SetMM, SolidBBoxMM, RotateToFacing, RotateDeg, "
+            "SnapBox, FlipWallKeepHosted, SafeLoadFamily, StartSafeTx(targetDoc, name), CreateFamilyDoc(kind), SetFloorTypeThicknessMM(ft, mm), CreateFamilyMaterial(targetDoc, name, r, g, b, trans), Log(msg)."
         ),
         "inputSchema": {
             "type": "object",
@@ -1064,38 +1123,36 @@ TOOLS = [
                 "extra_usings": {"type": "array", "items": {"type": "string"}},
                 "extra_classes": {"type": "string"},
                 "args": {"type": "object"},
-                "timeout_ms": {"type": "integer", "default": 60000}
+                "timeout_ms": {"type": "integer", "default": 120000}
             },
             "required": ["code"]
         }
     },
 
-    # --- 6. Automated QA Audit, 3D Clash Radar, Annotation, View Switching, Export & Save ---
+    # --- 6. QA Audit, 3D Clash Radar, Annotation, View Switching, Export & Save ---
     {
         "name": "revit_clash_check",
-        "description": "v4.5 Pure-Text 3D Spatial Clash & Support Radar (built for DeepSeek/DSH & LLMs): detects (1) beams crushing door/window openings, (2) floating/unsupported beam endpoints not resting on columns/walls/girders, (3) columns blocking doors/windows, (4) floating upper-story columns, (5) beams cutting stair headroom, and (6) duplicate overlapping structural members — returning actionable 1-line Chinese fix instructions in readable_report!",
+        "description": "3D spatial clash & support radar: beams crushing openings, floating beam ends, columns blocking doors/windows, floating columns, stair headroom, duplicate overlaps.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "tolerance_mm": {"type": "number", "default": 20, "description": "Minimum 3D intrusion depth in mm to flag a hard clash (ignores flush 0mm face touches)."},
-                "support_tolerance_mm": {"type": "number", "default": 220, "description": "Search radius in mm around beam endpoints to detect supporting columns, walls, or primary girders."},
+                "tolerance_mm": {"type": "number", "default": 20},
+                "support_tolerance_mm": {"type": "number", "default": 220},
                 "min_stair_headroom_mm": {"type": "number", "default": 2000}
             }
         }
     },
     {
         "name": "revit_audit_model",
-        "description": "Native v3.2 one-call architectural QA auditor (13 checks): catches stairwell-vs-upper-floor clashes (uncut stair openings!), inverted protruding bay windows (C5 sticking inward!), uncovered top-story walls (missing/partial roofs), DirectShape/GenericModel placeholder abuse, floating outdoor steps/slabs, missing door/window Type Marks, unannotated FloorPlans, floating furniture, unroofed indoor fixtures, columns piercing upper slabs, flat ramps, interior elevation cameras, and windows exceeding host wall height.",
+        "description": "14-check architectural QA auditor (stair-floor clashes, inverted bay windows, uncovered roofs, GenericModel fake doors/windows/trees/unit-errors, floating steps/furniture, missing tags/marks, completeness gate, flat ramps, interior elevations).",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "ramp_keyword": {"type": "string", "default": "坡道"}
-            }
+            "properties": {"ramp_keyword": {"type": "string", "default": "坡道"}}
         }
     },
     {
         "name": "revit_fix_elevations",
-        "description": "Natively reposition any interior N/S/E/W elevation cameras outside the full model bounding box + margin_mm, disable Far Clipping, set Fine + ShadingWithEdges, and optionally hide OST_Planting.",
+        "description": "Reposition interior N/S/E/W elevation cameras outside model bounds, disable Far Clipping, set Fine+Shading, hide planting.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1106,7 +1163,7 @@ TOOLS = [
     },
     {
         "name": "revit_auto_annotate_plan",
-        "description": "Natively add multi-tier exterior Grid Dimensions and Door/Window category tags to a FloorPlan view in one call.",
+        "description": "Add exterior Grid Dimensions and Door/Window tags to a FloorPlan view in one call.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1120,7 +1177,7 @@ TOOLS = [
     },
     {
         "name": "revit_export_view",
-        "description": "Silently export one or multiple Revit 2018 views (FloorPlan, EngineeringPlan, ThreeD, Elevation, Section) to crisp white-background PNGs.",
+        "description": "Export one or multiple views to PNG. Set return_image=true to embed base64 PNG image blocks directly in the MCP response (up to 4 views).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1130,13 +1187,14 @@ TOOLS = [
                 "out_path": {"type": "string"},
                 "views": {"type": "array"},
                 "out_dir": {"type": "string"},
-                "width_px": {"type": "integer", "default": 1600}
+                "width_px": {"type": "integer", "default": 1600},
+                "return_image": {"type": "boolean", "default": False}
             }
         }
     },
     {
         "name": "revit_switch_view",
-        "description": "Switch the active view in Revit 2018 by view_name (and optional view_type).",
+        "description": "Switch active view in Revit 2018 by view_name/view_type or view_id.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1148,7 +1206,7 @@ TOOLS = [
     },
     {
         "name": "revit_save",
-        "description": "Silently save the active Revit 2018 document (or SaveAs to path).",
+        "description": "Silently save active .rvt document (or SaveAs to path).",
         "inputSchema": {
             "type": "object",
             "properties": {"path": {"type": "string"}}
@@ -1177,6 +1235,7 @@ PROFILE_EXCLUDES = {
         "revit_create_asymmetric_wall_type",
         "revit_place_furniture",
         "revit_create_roof",
+        "revit_create_custom_window_rfa",
     },
 }
 
@@ -1207,6 +1266,7 @@ COMMON_ALIASES = {
     "diameter": "diameter_mm",
     "radius": "radius_mm",
     "offset": "offset_mm",
+    "sill_mm": "sill_height_mm",
     "points": "points_mm",
     "polygon": "points_mm",
     "polygon_mm": "points_mm",
@@ -1215,6 +1275,9 @@ COMMON_ALIASES = {
     "levels_target": "target_levels",
     "target_level": "target_levels",
     "source": "source_level",
+    "id": "element_id",
+    "ids": "element_ids",
+    "workflow": "scene",
 }
 
 # Internal pass-through keys injected by Python dispatchers (allowed even if not listed in public schema)
@@ -1283,7 +1346,6 @@ def _validate_object_fields(obj, schema, prefix, errors, allow_internal=False):
     if allow_internal:
         allowed |= INTERNAL_PASSTHROUGH_KEYS
 
-    # 1) Required fields
     for req in schema.get("required") or []:
         if req not in obj or obj[req] is None:
             alias_hit = [k for k in obj.keys() if _suggest_key(k, {req}) == req]
@@ -1294,7 +1356,6 @@ def _validate_object_fields(obj, schema, prefix, errors, allow_internal=False):
         elif props.get(req, {}).get("type") == "string" and isinstance(obj[req], str) and not obj[req].strip():
             errors.append(f"必填字符串参数 '{prefix}{req}' 不能为空")
 
-    # 2) Unknown keys with typo suggestions
     if props:
         for k in obj.keys():
             if k not in allowed:
@@ -1305,7 +1366,6 @@ def _validate_object_fields(obj, schema, prefix, errors, allow_internal=False):
                     sample = ", ".join(sorted(props.keys())[:10])
                     errors.append(f"未知参数 '{prefix}{k}'（允许的参数包括: {sample}）")
 
-    # 3) Type, enum & nested array-of-object checks
     for k, v in obj.items():
         if v is None or k not in props:
             continue
@@ -1336,7 +1396,7 @@ def validate_tool_args(name, args):
     tool = TOOLS_BY_NAME.get(name)
     if not tool:
         sugg = difflib.get_close_matches(name or "", list(TOOLS_BY_NAME.keys()), n=3, cutoff=0.5)
-        hint = f"最接近的工具名: {sugg}" if sugg else "请先调用 tools/list 查看 48 个可用工具。"
+        hint = f"最接近的工具名: {sugg}" if sugg else f"请先调用 tools/list 查看 {len(TOOLS)} 个可用工具。"
         return {"ok": False, "error": f"Unknown tool: {name}", "hint": hint}
 
     if args is None:
@@ -1352,7 +1412,6 @@ def validate_tool_args(name, args):
     errors = []
     _validate_object_fields(args, schema, "", errors, allow_internal=True)
 
-    # 4) Domain / geometry semantic sanity checks
     if not errors:
         if name in ("revit_create_walls", "revit_create_beams"):
             key = "walls" if name == "revit_create_walls" else "beams"
@@ -1377,6 +1436,8 @@ def validate_tool_args(name, args):
                     if not _is_pt2(pt):
                         errors.append(f"'points_mm[{idx}]' 必须是 [x, y] 数值坐标，收到 {repr(pt)[:50]}。")
                         break
+            if name == "revit_create_floor" and args.get("thickness_mm") is not None and args["thickness_mm"] <= 0:
+                errors.append("'thickness_mm' 必须为大于 0 的毫米数值（如 120、150）。")
 
         elif name == "revit_create_columns":
             if len(args.get("columns") or []) == 0:
@@ -1388,7 +1449,7 @@ def validate_tool_args(name, args):
                 errors.append("'openings' 数组不能为空。")
             for idx, op in enumerate(ops[:50]):
                 if not any(op.get(k) is not None for k in ("symbol_id", "family_name", "symbol_name")):
-                    errors.append(f"'openings[{idx}]' 缺少族标识，请传 symbol_id 或 family_name（先用 revit_resolve_arch_family(load=true) 获取）。")
+                    errors.append(f"'openings[{idx}]' 缺少族标识，请传 symbol_id 或 family_name（先用 revit_resolve_arch_family 或 revit_create_custom_window_rfa 获取）。")
                     break
                 has_xy = op.get("x_mm") is not None and op.get("y_mm") is not None
                 has_wall_off = op.get("wall_id") is not None and op.get("offset_along_wall_mm") is not None
@@ -1407,6 +1468,11 @@ def validate_tool_args(name, args):
             elif mode == "spiral":
                 if not _is_pt2(args.get("center_mm")):
                     errors.append("螺旋楼梯 (mode='spiral') 必须提供 center_mm=[cx, cy] 圆心坐标。")
+            elif mode in ("u_shaped", "l_shaped"):
+                if not _is_pt2(args.get("p0")):
+                    errors.append(f"双跑转折楼梯 (mode='{mode}') 必须提供起跑起点 p0=[x0, y0] 毫米坐标。")
+                if args.get("direction") is not None and not _is_pt2(args.get("direction")):
+                    errors.append("'direction' 必须是二维方向向量 [dx, dy]，例如 [0, 1] 或 [1, 0]。")
 
         elif name == "revit_create_section":
             p0, p1 = args.get("p0"), args.get("p1")
@@ -1468,11 +1534,26 @@ def validate_tool_args(name, args):
             if len(args.get("trees") or []) == 0:
                 errors.append("'trees' 数组不能为空。")
 
-        elif name == "revit_resolve_arch_family":
-            role = (args.get("role") or "").strip()
-            if role and role not in ARCH_ROLE_PRESETS:
-                # Allow Chinese/free keywords to fall through to disk search, only warn if clearly a typo of a preset
-                pass
+        elif name == "revit_delete_elements":
+            eid = args.get("element_id")
+            eids = args.get("element_ids") or []
+            if (eid is None or eid <= 0) and len(eids) == 0:
+                errors.append("请提供正整数 element_id 或非空数组 element_ids=[...]。")
+
+        elif name == "revit_set_parameters":
+            if args.get("element_id", 0) <= 0:
+                errors.append("'element_id' 必须是正整数 ElementId。")
+            has_any = any(args.get(k) for k in ("params", "params_mm", "type_params", "type_params_mm")) or (args.get("thickness_mm") is not None)
+            if not has_any:
+                errors.append("请至少提供一个待修改参数组：params、params_mm、type_params、type_params_mm 或 thickness_mm。")
+
+        elif name == "revit_create_custom_window_rfa":
+            for dim_k in ("width_mm", "height_mm", "protrusion_mm", "frame_width_mm"):
+                if args.get(dim_k) is not None and args[dim_k] <= 0:
+                    errors.append(f"'{dim_k}' 必须大于 0（单位 mm）。")
+            rgb = args.get("frame_rgb")
+            if rgb is not None and len(rgb) != 3:
+                errors.append("'frame_rgb' 必须是 3 个 0-255 整数 [r, g, b]。")
 
     if errors:
         return {
@@ -1493,7 +1574,10 @@ def call_bridge(route, payload=None, timeout=65):
     data = None
     method = "GET"
     if payload is not None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        send_payload = dict(payload) if isinstance(payload, dict) else payload
+        if isinstance(send_payload, dict) and "timeout_ms" not in send_payload:
+            send_payload["timeout_ms"] = max(60000, int((timeout - 5) * 1000))
+        data = json.dumps(send_payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json; charset=utf-8"
         method = "POST"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -1516,6 +1600,23 @@ def call_bridge(route, payload=None, timeout=65):
             "error": f"Bridge unreachable at {BASE_URL} (is Revit 2018 running with Revit2018Bridge loaded?): {e}",
             "hint": "请确认 Revit 2018 已启动并在插件提示中点击「总是加载」；若仍无法连接，请运行仓库根目录 doctor.bat 一键诊断。",
         }
+
+
+def get_workflow(args):
+    scene = (args.get("scene") or "").strip().lower()
+    wf = WORKFLOW_PROMPTS.get(scene)
+    if not wf:
+        return {
+            "ok": False,
+            "error": f"Unknown workflow scene: {scene}",
+            "available_scenes": sorted(WORKFLOW_PROMPTS.keys()),
+        }
+    return {
+        "ok": True,
+        "scene": scene,
+        "description": wf["description"],
+        "workflow": wf["text"],
+    }
 
 
 def search_library(args):
@@ -1595,6 +1696,101 @@ def resolve_arch_family(args):
     return loaded
 
 
+def _dedup_string_list(items, max_unique=20):
+    if not isinstance(items, list) or len(items) <= 1:
+        return items
+    counts = {}
+    order = []
+    for it in items:
+        s = it if isinstance(it, str) else json.dumps(it, ensure_ascii=False, separators=(",", ":"))
+        if s not in counts:
+            counts[s] = 0
+            order.append(s)
+        counts[s] += 1
+    out = []
+    for s in order[:max_unique]:
+        c = counts[s]
+        out.append(f"{s} (x{c})" if c > 1 else s)
+    if len(order) > max_unique:
+        out.append(f"... (+{len(order) - max_unique} more unique messages)")
+    return out
+
+
+def _compact_response(name, res):
+    """Trim redundant warnings/oversized echo arrays and inject high-signal next_step nudges for small-context models."""
+    if not isinstance(res, dict):
+        return res
+    out = dict(res)
+
+    # 1. Deduplicate repetitive warnings / failure_errors
+    for wkey in ("warnings", "failure_errors"):
+        if isinstance(out.get(wkey), list):
+            if len(out[wkey]) == 0:
+                out.pop(wkey, None)
+            else:
+                out[wkey] = _dedup_string_list(out[wkey])
+
+    # 2. Cap oversized repetitive echo arrays while preserving totals, batch_id, and all error/failed lists
+    cap_rules = {
+        "segments": 40,
+        "host_results": 25,
+        "created": 30,
+        "placed": 30,
+        "deleted_ids": 30,
+    }
+    for k, cap in cap_rules.items():
+        val = out.get(k)
+        if isinstance(val, list) and len(val) > cap:
+            out[f"{k}_total"] = len(val)
+            out[k] = val[:15] + [{"_omitted": len(val) - 20}] + val[-5:]
+
+    # 3. Dynamic 1-line next_step nudges for weak/lazy models
+    if "next_step" not in out:
+        if name == "revit_health" and out.get("ok") and not out.get("has_document"):
+            out["next_step"] = "当前无活动文档：请先调用 revit_new_document() 新建项目或 revit_open_document(path=...) 打开已有 .rvt。"
+        elif name == "revit_create_custom_window_rfa" and out.get("ok") and out.get("loaded"):
+            out["next_step"] = f"已载入原生 OST_Windows 窗族 (symbol_id={out.get('symbol_id')})，可直接调用 revit_place_openings 放置到宿主墙（auto_orient_exterior=true）。"
+        elif name == "revit_create_stair" and out.get("ok"):
+            out["next_step"] = "原生楼梯已创建：请核对 bbox_mm 并在上层楼板使用 revit_cut_floor_opening 掏出楼梯洞口，再用 revit_create_railing(stair_id=...) 配栏杆。"
+        elif name == "revit_create_schedule" and out.get("ok") and out.get("is_empty"):
+            out["next_step"] = "该明细表 0 条数据（若门窗表为空请检查是否误用 OST_GenericModel 冒充门窗）；传 delete_if_empty=true 可避免留下空表。"
+        elif name == "revit_audit_model" and out.get("ok") and out.get("passed") is False:
+            out["next_step"] = "审计未通过：请逐项修复报告中的问题后重新运行 revit_audit_model() 直到 passed=true。"
+
+    return out
+
+
+def _extract_exported_pngs(res, max_images=4):
+    if not isinstance(res, dict):
+        return []
+    paths = []
+    fp = res.get("file_path")
+    if isinstance(fp, str) and fp:
+        paths.append(fp)
+    exp = res.get("exported")
+    if isinstance(exp, list):
+        for item in exp:
+            if isinstance(item, dict) and isinstance(item.get("file_path"), str):
+                paths.append(item["file_path"])
+            elif isinstance(item, str):
+                paths.append(item)
+    blocks = []
+    for p in paths:
+        if len(blocks) >= max_images:
+            break
+        if not os.path.isfile(p):
+            continue
+        try:
+            if os.path.getsize(p) > 6 * 1024 * 1024:
+                continue
+            with open(p, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode("ascii")
+            blocks.append({"type": "image", "data": b64, "mimeType": "image/png"})
+        except Exception:
+            continue
+    return blocks
+
+
 DIRECT_ROUTES = {
     "revit_summary": ("/summary", 65),
     "revit_spatial_summary": ("/spatial_summary", 65),
@@ -1616,6 +1812,9 @@ DIRECT_ROUTES = {
     "revit_create_section": ("/create_section", 65),
     "revit_create_schedule": ("/create_schedule", 65),
     "revit_export_bom_csv": ("/export_bom_csv", 90),
+    "revit_delete_elements": ("/delete_elements", 65),
+    "revit_set_parameters": ("/set_parameters", 65),
+    "revit_create_custom_window_rfa": ("/create_custom_window_rfa", 120),
     "revit_list_batches": ("/list_batches", 65),
     "revit_rollback_batch": ("/rollback_batch", 65),
     "revit_checkpoint": ("/checkpoint", 90),
@@ -1642,6 +1841,8 @@ def dispatch_tool(name, args):
     if val_err is not None:
         return val_err
     args = args or {}
+    if name == "revit_get_workflow":
+        return get_workflow(args)
     if name == "revit_health":
         res = call_bridge("/health")
         res["bridge_url"] = BASE_URL
@@ -1660,11 +1861,11 @@ def dispatch_tool(name, args):
                 )
             else:
                 res["version_mismatch"] = False
-        return res
+        return _compact_response(name, res)
     if name == "revit_search_library":
         return search_library(args)
     if name == "revit_resolve_arch_family":
-        return resolve_arch_family(args)
+        return _compact_response(name, resolve_arch_family(args))
     if name == "revit_create_columns":
         payload = dict(args)
         if not payload.get("rect_rfa_path"):
@@ -1683,7 +1884,7 @@ def dispatch_tool(name, args):
             rs2 = resolve_arch_family({"role": "struct_column_round", "load": False})
             if rs2.get("ok") and rs2.get("resolved"):
                 payload["struct_round_rfa_path"] = rs2["resolved"]["path"]
-        return call_bridge("/create_columns", payload, timeout=90)
+        return _compact_response(name, call_bridge("/create_columns", payload, timeout=90))
     if name == "revit_create_beams":
         payload = dict(args)
         if not payload.get("beam_rfa_path"):
@@ -1694,7 +1895,7 @@ def dispatch_tool(name, args):
             rs = resolve_arch_family({"role": "struct_beam_steel", "load": False})
             if rs.get("ok") and rs.get("resolved"):
                 payload["steel_rfa_path"] = rs["resolved"]["path"]
-        return call_bridge("/create_beams", payload, timeout=90)
+        return _compact_response(name, call_bridge("/create_beams", payload, timeout=90))
     if name == "revit_create_foundations":
         payload = dict(args)
         if not payload.get("footing_rfa_path"):
@@ -1708,21 +1909,21 @@ def dispatch_tool(name, args):
             rf = resolve_arch_family({"role": role_map.get(kind, "struct_footing_rect"), "load": False})
             if rf.get("ok") and rf.get("resolved"):
                 payload["footing_rfa_path"] = rf["resolved"]["path"]
-        return call_bridge("/create_foundations", payload, timeout=90)
+        return _compact_response(name, call_bridge("/create_foundations", payload, timeout=90))
     if name == "revit_create_rooms":
         payload = dict(args)
         if not payload.get("room_tag_rfa"):
             rt = _find_room_tag_rfa()
             if rt:
                 payload["room_tag_rfa"] = rt
-        return call_bridge("/create_rooms", payload, timeout=65)
+        return _compact_response(name, call_bridge("/create_rooms", payload, timeout=90))
     if name == "revit_create_sheet":
         payload = dict(args)
         if not payload.get("titleblock_rfa"):
             tb = _find_titleblock_rfa(payload.get("paper_size", "A1"))
             if tb:
                 payload["titleblock_rfa"] = tb
-        return call_bridge("/create_sheet", payload, timeout=90)
+        return _compact_response(name, call_bridge("/create_sheet", payload, timeout=90))
     if name == "revit_place_trees":
         payload = dict(args)
         if not payload.get("rft_path"):
@@ -1733,7 +1934,7 @@ def dispatch_tool(name, args):
             res_tree = resolve_arch_family({"role": "tree", "load": False})
             if res_tree.get("ok") and res_tree.get("resolved"):
                 payload["rfa_path"] = res_tree["resolved"]["path"]
-        return call_bridge("/place_trees", payload, timeout=90)
+        return _compact_response(name, call_bridge("/place_trees", payload, timeout=90))
     if name == "revit_auto_annotate_plan":
         payload = dict(args)
         if not payload.get("door_tag_rfa"):
@@ -1744,19 +1945,19 @@ def dispatch_tool(name, args):
             wt = _find_tag_rfa("window")
             if wt:
                 payload["window_tag_rfa"] = wt
-        return call_bridge("/auto_annotate_plan", payload, timeout=65)
+        return _compact_response(name, call_bridge("/auto_annotate_plan", payload, timeout=65))
     if name == "revit_exec":
-        t_s = max(65, int(args.get("timeout_ms", 60000)) // 1000 + 10)
-        return call_bridge("/exec", args, timeout=t_s)
+        t_s = max(125, int(args.get("timeout_ms", 120000)) // 1000 + 10)
+        return _compact_response(name, call_bridge("/exec", args, timeout=t_s))
     if name in DIRECT_ROUTES:
         route, timeout = DIRECT_ROUTES[name]
         payload = None if name in ("revit_summary", "revit_list_batches") else args
-        return call_bridge(route, payload, timeout=timeout)
+        return _compact_response(name, call_bridge(route, payload, timeout=timeout))
     return {"ok": False, "error": f"Unknown tool: {name}"}
 
 
 def send_msg(obj):
-    line = json.dumps(obj, ensure_ascii=False)
+    line = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
     sys.stdout.write(line + "\n")
     sys.stdout.flush()
 
@@ -1773,7 +1974,7 @@ def handle_rpc_message(msg, profile="all"):
             "id": req_id,
             "result": {
                 "protocolVersion": params.get("protocolVersion", "2024-11-05"),
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {}, "prompts": {}},
                 "serverInfo": SERVER_INFO,
                 "instructions": MCP_INSTRUCTIONS,
             },
@@ -1784,16 +1985,49 @@ def handle_rpc_message(msg, profile="all"):
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": get_tools_for_profile(profile)}}
+    if method == "prompts/list":
+        plist = [
+            {
+                "name": k,
+                "description": v["description"],
+                "arguments": [],
+            }
+            for k, v in WORKFLOW_PROMPTS.items()
+        ]
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": plist}}
+    if method == "prompts/get":
+        pname = (params.get("name") or "").strip().lower()
+        wf = WORKFLOW_PROMPTS.get(pname)
+        if not wf:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": f"Unknown prompt: {pname}. Available: {sorted(WORKFLOW_PROMPTS.keys())}"},
+            }
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "description": wf["description"],
+                "messages": [
+                    {"role": "user", "content": {"type": "text", "text": wf["text"]}}
+                ],
+            },
+        }
     if method == "tools/call":
         tname = params.get("name")
         targs = params.get("arguments")
         res = dispatch_tool(tname, targs)
         is_err = not bool(res.get("ok", False))
+        # Compact single-line JSON saves ~30-50% response tokens on weak/small-context clients (e.g. DSH)
+        content = [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}]
+        if tname == "revit_export_view" and isinstance(targs, dict) and targs.get("return_image") and res.get("ok"):
+            content.extend(_extract_exported_pngs(res))
         return {
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
-                "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
+                "content": content,
                 "isError": is_err,
             },
         }
@@ -1807,12 +2041,12 @@ def handle_rpc_message(msg, profile="all"):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Revit 2018 Bridge stdio MCP Server v5.1.0")
+    parser = argparse.ArgumentParser(description="Revit 2018 Bridge stdio MCP Server v5.2.0")
     parser.add_argument(
         "--profile",
         choices=["all", "arch", "civil"],
         default=(os.environ.get("REVIT_MCP_PROFILE") or "all").strip().lower(),
-        help="Tool profile exposed in tools/list (all=48, arch=43, civil=41). Default: all.",
+        help="Tool profile exposed in tools/list (all=52, arch=47, civil=44). Default: all.",
     )
     parsed, _ = parser.parse_known_args(argv)
     profile = parsed.profile if parsed.profile in PROFILE_EXCLUDES else "all"

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Zero-dependency one-click diagnostics (doctor) for Revit 2018 Bridge MCP v5.1.0."""
+"""Zero-dependency one-click diagnostics (doctor) for Revit 2018 Bridge MCP v5.2.0."""
 import argparse
 import datetime
 import json
