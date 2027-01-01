@@ -19,7 +19,37 @@
 
 ## 实测效果展示
 
-### 1. v5.0.1 极限实测：5 层圆角玻璃幕墙双创孵化中心 + 16G101 真三维配筋 + 地下室基坑开挖
+### 1. v5.2.0 真实实测复盘：DeepSeek Harness (`dsh` / `deepseek-flash`) 挑战第 26 期 BIM 二级别墅真题 → 成果展示与全量修复
+
+> 本次版本不是“纸上谈兵”，而是直接用轻量模型 **`deepseek-flash`**（通过 DeepSeek Harness `dsh`）全程无人手绘实测挑战**第 26 期全国 BIM 二级建筑别墅真题**，把实测中真实撞到的每一处 Revit 2018 API 坑、弹窗卡死、误报与上下文瓶颈全部复盘并在 **`v5.2.0`** 一次性修透：
+
+| DSH 实测生成：别墅三维全景（多坡屋面 + 门头 + 飘窗 + 场地绿化） | DSH 实测生成：1-1 建筑剖面图（五级标高 + 轴网 + 室内门窗） |
+| :---: | :---: |
+| ![DSH Villa 3D](docs/showcase/13_dsh_villa_3d.png) | ![DSH Villa Section 1-1](docs/showcase/14_dsh_villa_sec_1_1.png) |
+| **DSH 实测生成：1F 平面图（自动四向轴网尺寸标注 + 飘窗 + 门头）** | **DSH 实测生成：国标 A1 图纸（`A-102 南立面图` 自动套框排版）** |
+| ![DSH Villa 1F Plan](docs/showcase/15_dsh_villa_plan_1f.png) | ![DSH Sheet A-102](docs/showcase/16_dsh_sheet_a102.png) |
+
+| DSH 实测自定义族：入户门头族 | DSH 实测自定义族：三面飘窗 `C5` | DSH 实测自定义族：双跑转折楼梯族 |
+| :---: | :---: | :---: |
+| ![DSH Family Porch](docs/showcase/17_dsh_fam_porch.png) | ![DSH Family Bay C5](docs/showcase/18_dsh_fam_bay_c5.png) | ![DSH Family Stair](docs/showcase/19_dsh_fam_stair.png) |
+
+#### DSH 实测遇到的真实问题 → `v5.2.0` 已解决清单
+
+| 实测遇到的真实痛点 | `v5.2.0` 已落地的解决方案 |
+|---|---|
+| **1. 模态弹窗卡死主线程 + C# 5 / 2018 API 踩坑 + 空起始页失败**（造 3 个族时触发 12 次模态约束警告，耗掉约 30 分钟；`$"..."`/`?.`/`Plane` 构造报错） | `revit_exec` 外层挂接**全局临时 `Application.FailuresProcessing` 防弹窗护盾**（脚本内手写事务也不再卡死）；默认超时提至 `120s` 且 Python 自动同步 `timeout_ms`；编译失败返回 C# 5 / Revit 2018 精准修复提示并内置 `StartSafeTx`/`CreateFamilyDoc`；`revit_health` 无文档时主动引导先 `revit_new_document()` |
+| **2. 可载入族英尺放大 304.8 倍 + 常规模型冒充门窗导致门窗表为空**（`deepseek-flash` 用 `公制常规模型.rft` 造出 C1–C5、M1–M5，原生门窗表为 0） | 新增 **`revit_create_custom_window_rfa`**：原生基于 `公制窗.rft` **~10 秒一键生成**三面飘窗（`bay_3sided`）、矩形飘窗（`bay_rect`）、多格平开窗（`casement`）或拱窗（`arched`）**真 `OST_Windows` 族**并自动载入打 `type_mark`；`revit_audit_model` 严抓常规模型冒充门窗及 >50m 的 304.8 倍单位错 |
+| **3. 原生楼梯只有直跑/螺旋，无法表达双跑转折**（被迫用常规模型凑数，不被识别为原生 `Stairs`） | `revit_create_stair` 新增 **`mode="u_shaped"`（180° 双跑+自动休息平台）** 与 **`mode="l_shaped"`（90° 转折+自动平台）**，直接产出原生 `OST_Stairs` |
+| **4. 二层/露台楼板落到 `Z=0`、厚度参数写入无效 & 屋顶标高找不到**（旧版 `available_levels` 返回 `"檐口 (6600mm)"` 导致模型原样传入报错） | 修复 `revit_create_floor` 直接在目标标高建板并新增 **`thickness_mm`** 真改 `CompoundStructure` 层厚；新增 **`revit_set_parameters`** 与 **`revit_delete_elements`** 精细单构件编辑；`available_levels` 改回纯裸名且 `GetLevel` 自动容错剥离括号注释 |
+| **5. 审计误报（嵌套水槽/台下盆/室内楼板）& 房间批量创建连带回滚**（单间边界不闭合导致整批房间消失，且只报“不在闭合区域”） | `revit_audit_model` 升级至 14 项：跳过嵌套子族、挂墙/台面盆与室内楼板误报，并新增**防偷懒半成品门控**；`revit_create_rooms` 改为**每间独立 `SubTransaction` 隔离**，失败时吐出当前层 `available_closed_circuits_mm`（闭合环坐标与面积）定位缺口 |
+| **6. 空明细表返回成功、图纸视图不能跨图复用、编号变 `A-102-2` & 图签默认占位**（如上图 `A-102` 右侧仍为默认“所有者/项目名称”） | `revit_create_schedule` 汇报真实 `element_count`/`is_empty` 并支持 **`delete_if_empty=true`**；`revit_create_sheet` 新增 **`replace_existing=true`**（杜绝 `-2` 后缀）、**`steal_viewports=true`**（跨图搬移视图）与 **`titleblock_params`**（一键填项目名/考生/设计/审核） |
+| **7. 轻量模型提示词门槛高 + 上下文消耗大**（每次要贴几十行防呆规则，工具返回缩进冗余） | 新增 **`revit_get_workflow`** 与 MCP 原生 **`prompts/list` / `prompts/get`**（一句话按需拉取 4 阶段作业卡）；52 工具初始握手上下文比 v5.1（48 工具）反而**压缩 30.9%**；全链路改紧凑单行 JSON + 重复警告折叠 `(xN)` + `revit_export_view(return_image=true)` 内联回传 PNG |
+
+> **当前功能边界说明**：20 fps 室外漫游动画与高质量材质离屏渲染超出 Revit 2018 原生无头 API 范围（建议建模后进 Enscape/Lumion 出片）；极端复杂多山墙不等坡交接屋面与金属檐沟详图仍需人工微调；柱/梁/基础/真实三维钢筋 MCP 均已有原生工具（见下方实测 2 & 3），按作业卡即可补齐真实工程量。
+
+---
+
+### 2. v5.0.1 极限实测：5 层圆角玻璃幕墙双创孵化中心 + 16G101 真三维配筋 + 地下室基坑开挖
 全新空样板从起始页静默新建，全自动生成 **5 层四角圆弧（`R=6.6m`）玻璃幕墙公建 + 中央圆角钢构采光中庭天窗 + 首层环绕悬挑雨篷 + 三座出屋面机房/楼梯间 + `-1F` 地下室建筑地坪开挖**（42 独基、252 框架柱、452 框架/天窗 H 型钢梁、56 道直线/弧线幕墙、53 间房间净面积 `8,378.01 m²`、**1,368 根实体三维钢筋 / 5.91 吨**，`revit_clash_check` **1.57 秒零碰撞通过**）：
 
 | 5 层圆角双创孵化中心三维全景（弧形幕墙 + 环绕雨篷 + 采光天窗） | v5.0.1 16G101 平法真三维配筋透视（1,368 根实体钢筋 / 5.91 t） |
@@ -28,7 +58,7 @@
 | **1-1 纵向建筑剖面图（地下室基坑挖空 + 5 层贯通中庭 + 采光天窗）** | **国标 A1 建筑施工图（`A-101` 首层/标准层自动注释裁剪居中 + 门窗表）** |
 | ![Incubator Section 1-1](docs/showcase/11_incubator_sec_1_1.png) | ![Incubator Sheet A-101](docs/showcase/12_incubator_sheet_a101.png) |
 
-### 2. v5.0 旗舰实测：12 层双塔四翼商业中心 + 16G101 平法真三维配筋 + 国标 A1 施工图
+### 3. v5.0 旗舰实测：12 层双塔四翼商业中心 + 16G101 平法真三维配筋 + 国标 A1 施工图
 全楼 **696 根框架柱、1,036 根框架梁、60 个独立基础、306 道玻璃幕墙/核心筒墙、22 座楼梯、402 根实体三维钢筋** 均由本 MCP 驱动 Revit 2018 全自动生成（标准层一键复刻、`revit_clash_check` **0 碰撞通过**、一键导出现浇混凝土 `8,070.87 m³` + 实配钢筋 `2,139.69 kg` Excel 算量表）：
 
 | 12 层双塔四翼商业中心三维全景（基座 + 幕墙 + 钢雨棚） | v5.0 16G101 平法真三维钢筋透视（柱/梁/腰筋/加密箍筋/基础双网） |
@@ -37,7 +67,7 @@
 | **国标 A1 综合施工图（`A-101` 平立剖面 + 门/房间表自动排版）** | **2-2 建筑横剖面图（12 层连续楼梯核心筒 + 独立基础）** |
 | ![Sheet A-101](docs/showcase/07_commercial_sheet_a101.png) | ![Section 2-2](docs/showcase/08_commercial_sec_2_2.png) |
 
-### 3. 建筑与 BIM 考证实测（第二十四期 BIM 二级建筑真题全楼实测）
+### 4. 建筑与 BIM 考证实测（第二十四期 BIM 二级建筑真题全楼实测）
 
 以下四张视图均由本 MCP 驱动 Revit 2018 全自动建模（含自定义弧顶落地窗 `C7` 族、三类参数化装饰柱族、90° 弧形 7.2% 下沉车库坡道、弧形道路与立体绿化、自动立面校准与模型质检）并静默导出：
 
