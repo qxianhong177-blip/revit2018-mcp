@@ -319,7 +319,13 @@ def run_diagnostics(base_url=None, expected_mcp_py=None, local_appdata=None, app
                 client_inspect_err = f"inspect_client_configs 返回了非列表结构 ({type(raw_reports).__name__})"
             else:
                 for idx, entry in enumerate(raw_reports):
-                    if not isinstance(entry, dict) or not {"name", "configured", "path"}.issubset(entry.keys()):
+                    if (
+                        not isinstance(entry, dict)
+                        or not {"name", "configured", "path"}.issubset(entry.keys())
+                        or not isinstance(entry.get("configured"), bool)
+                        or not isinstance(entry.get("name"), str)
+                        or not isinstance(entry.get("path"), str)
+                    ):
                         malformed_client_count += 1
                         continue
                     raw_issues = entry.get("issues")
@@ -330,9 +336,9 @@ def run_diagnostics(base_url=None, expected_mcp_py=None, local_appdata=None, app
                     else:
                         norm_issues = [f"malformed issues field: {raw_issues}"]
                     client_reports.append({
-                        "name": str(entry.get("name") or f"client_{idx}"),
-                        "configured": bool(entry.get("configured")),
-                        "path": str(entry.get("path") or ""),
+                        "name": entry["name"] or f"client_{idx}",
+                        "configured": entry["configured"],
+                        "path": entry["path"],
                         "issues": norm_issues,
                     })
                 if malformed_client_count > 0 and not client_reports:

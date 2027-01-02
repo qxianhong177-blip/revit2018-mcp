@@ -50,19 +50,28 @@ namespace Revit2018Bridge
         private static List<string> GetStringList(Dictionary<string, object> payload, string key)
         {
             var res = new List<string>();
-            if (payload == null || !payload.ContainsKey(key) || payload[key] == null) return res;
-            if (payload[key] is string)
+            object raw;
+            if (payload == null || !payload.TryGetValue(key, out raw)) return res;
+            if (raw == null)
+                throw new ArgumentException("Parameter '" + key + "' cannot be null; omit the key or pass an array of strings.");
+            if (raw is string)
             {
-                string s = payload[key].ToString().Trim();
-                if (!string.IsNullOrEmpty(s)) res.Add(s);
+                string s = ((string)raw).Trim();
+                if (string.IsNullOrEmpty(s))
+                    throw new ArgumentException("Parameter '" + key + "' cannot be an empty string.");
+                res.Add(s);
                 return res;
             }
-            var en = payload[key] as IEnumerable;
-            if (en == null) return res;
+            var en = raw as IEnumerable;
+            if (en == null)
+                throw new ArgumentException(string.Format("Parameter '{0}' must be a string or array of strings, got {1}.", key, raw.GetType().Name));
+            int idx = 0;
             foreach (object item in en)
             {
-                if (item != null && !string.IsNullOrWhiteSpace(item.ToString()))
-                    res.Add(item.ToString().Trim());
+                if (!(item is string) || string.IsNullOrWhiteSpace((string)item))
+                    throw new ArgumentException(string.Format("Invalid item at {0}[{1}]: expected non-empty string.", key, idx));
+                res.Add(((string)item).Trim());
+                idx++;
             }
             return res;
         }
@@ -223,12 +232,13 @@ namespace Revit2018Bridge
                         ? string.Format(CultureInfo.InvariantCulture, "{0}_{1}x{2}", typeMark, Math.Round(wMm), Math.Round(hMm))
                         : string.Format(CultureInfo.InvariantCulture, "{0}x{1}", Math.Round(wMm), Math.Round(hMm));
                     bool beamDup;
+                    bool reusedInUseBeam;
                     Func<FamilySymbol, bool> matchBeam = (cand) =>
                     {
                         Parameter pw = cand.LookupParameter("b") ?? cand.LookupParameter("宽度") ?? cand.LookupParameter("截面宽度") ?? cand.LookupParameter("Width") ?? cand.LookupParameter("B") ?? cand.LookupParameter("bf");
                         Parameter ph = cand.LookupParameter("h") ?? cand.LookupParameter("高度") ?? cand.LookupParameter("截面高度") ?? cand.LookupParameter("Height") ?? cand.LookupParameter("Depth") ?? cand.LookupParameter("H") ?? cand.LookupParameter("d");
-                        if (pw != null && pw.StorageType == StorageType.Double && Math.Abs(RevitHelpers.ToMM(pw.AsDouble()) - wMm) > 0.5) return false;
-                        if (ph != null && ph.StorageType == StorageType.Double && Math.Abs(RevitHelpers.ToMM(ph.AsDouble()) - hMm) > 0.5) return false;
+                        if (pw != null && pw.StorageType == StorageType.Double && Math.Abs(RevitHelpers.ToMM(pw.AsDouble()) - wMm) > 0.01) return false;
+                        if (ph != null && ph.StorageType == StorageType.Double && Math.Abs(RevitHelpers.ToMM(ph.AsDouble()) - hMm) > 0.01) return false;
                         if (!string.IsNullOrEmpty(typeMark))
                         {
                             Parameter pt = cand.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
@@ -236,18 +246,21 @@ namespace Revit2018Bridge
                         }
                         return true;
                     };
-                    FamilySymbol dupBeamSym = RevitHelpers.DupOrGetForEdit(doc, sym.Id.IntegerValue, typeLabel, matchBeam, out beamDup);
+                    FamilySymbol dupBeamSym = RevitHelpers.DupOrGetForEdit(doc, sym.Id.IntegerValue, typeLabel, matchBeam, out beamDup, out reusedInUseBeam);
                     if (dupBeamSym == null)
                         throw new Exception("Failed to duplicate beam FamilySymbol '" + sym.Name + "' to '" + typeLabel + "' (refusing to mutate shared symbol).");
                     sym = dupBeamSym;
 
-                    SetFirstParamMM(sym, new string[] { "b", "宽度", "截面宽度", "Width", "B", "bf" }, wMm);
-                    SetFirstParamMM(sym, new string[] { "h", "高度", "截面高度", "Height", "Depth", "H", "d" }, hMm);
-
-                    if (!string.IsNullOrEmpty(typeMark))
+                    if (!reusedInUseBeam)
                     {
-                        Parameter ptm = sym.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
-                        if (ptm != null && !ptm.IsReadOnly) try { ptm.Set(typeMark); } catch { }
+                        SetFirstParamMM(sym, new string[] { "b", "宽度", "截面宽度", "Width", "B", "bf" }, wMm);
+                        SetFirstParamMM(sym, new string[] { "h", "高度", "截面高度", "Height", "Depth", "H", "d" }, hMm);
+
+                        if (!string.IsNullOrEmpty(typeMark))
+                        {
+                            Parameter ptm = sym.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
+                            if (ptm != null && !ptm.IsReadOnly) try { ptm.Set(typeMark); } catch { }
+                        }
                     }
                     if (!sym.IsActive) sym.Activate();
 
@@ -535,14 +548,15 @@ namespace Revit2018Bridge
                         string.IsNullOrEmpty(typeMark) ? "JC" : typeMark,
                         Math.Round(lenMm), Math.Round(widMm), Math.Round(thkMm));
                     bool fndDup;
+                    bool reusedInUseFnd;
                     Func<FamilySymbol, bool> matchFnd = (cand) =>
                     {
                         Parameter pl = cand.LookupParameter("长度") ?? cand.LookupParameter("Length") ?? cand.LookupParameter("基础长度") ?? cand.LookupParameter("承台长") ?? cand.LookupParameter("长") ?? cand.LookupParameter("L") ?? cand.LookupParameter("a") ?? cand.LookupParameter("A1");
                         Parameter pw = cand.LookupParameter("宽度") ?? cand.LookupParameter("Width") ?? cand.LookupParameter("基础宽度") ?? cand.LookupParameter("承台宽") ?? cand.LookupParameter("宽") ?? cand.LookupParameter("W") ?? cand.LookupParameter("B") ?? cand.LookupParameter("b") ?? cand.LookupParameter("B1");
                         Parameter pth = cand.LookupParameter("基础厚度") ?? cand.LookupParameter("厚度") ?? cand.LookupParameter("Foundation Thickness") ?? cand.LookupParameter("Thickness") ?? cand.LookupParameter("承台高") ?? cand.LookupParameter("高度") ?? cand.LookupParameter("Height") ?? cand.LookupParameter("H") ?? cand.LookupParameter("h") ?? cand.LookupParameter("h1");
-                        if (pl != null && pl.StorageType == StorageType.Double && Math.Abs(RevitHelpers.ToMM(pl.AsDouble()) - lenMm) > 0.5) return false;
-                        if (pw != null && pw.StorageType == StorageType.Double && Math.Abs(RevitHelpers.ToMM(pw.AsDouble()) - widMm) > 0.5) return false;
-                        if (pth != null && pth.StorageType == StorageType.Double && Math.Abs(RevitHelpers.ToMM(pth.AsDouble()) - thkMm) > 0.5) return false;
+                        if (pl != null && pl.StorageType == StorageType.Double && Math.Abs(RevitHelpers.ToMM(pl.AsDouble()) - lenMm) > 0.01) return false;
+                        if (pw != null && pw.StorageType == StorageType.Double && Math.Abs(RevitHelpers.ToMM(pw.AsDouble()) - widMm) > 0.01) return false;
+                        if (pth != null && pth.StorageType == StorageType.Double && Math.Abs(RevitHelpers.ToMM(pth.AsDouble()) - thkMm) > 0.01) return false;
                         if (!string.IsNullOrEmpty(typeMark))
                         {
                             Parameter ptm = cand.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
@@ -550,19 +564,22 @@ namespace Revit2018Bridge
                         }
                         return true;
                     };
-                    FamilySymbol dupFndSym = RevitHelpers.DupOrGetForEdit(doc, sym.Id.IntegerValue, newTName, matchFnd, out fndDup);
+                    FamilySymbol dupFndSym = RevitHelpers.DupOrGetForEdit(doc, sym.Id.IntegerValue, newTName, matchFnd, out fndDup, out reusedInUseFnd);
                     if (dupFndSym == null)
                         throw new Exception("Failed to duplicate foundation FamilySymbol '" + sym.Name + "' to '" + newTName + "' (refusing to mutate shared symbol).");
                     sym = dupFndSym;
 
-                    SetFirstParamMM(sym, new string[] { "长度", "Length", "基础长度", "承台长", "长", "L", "a", "A1" }, lenMm);
-                    SetFirstParamMM(sym, new string[] { "宽度", "Width", "基础宽度", "承台宽", "宽", "W", "B", "b", "B1" }, widMm);
-                    SetFirstParamMM(sym, new string[] { "基础厚度", "厚度", "Foundation Thickness", "Thickness", "承台高", "高度", "Height", "H", "h", "h1" }, thkMm);
-
-                    if (!string.IsNullOrEmpty(typeMark))
+                    if (!reusedInUseFnd)
                     {
-                        Parameter ptm = sym.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
-                        if (ptm != null && !ptm.IsReadOnly) try { ptm.Set(typeMark); } catch { }
+                        SetFirstParamMM(sym, new string[] { "长度", "Length", "基础长度", "承台长", "长", "L", "a", "A1" }, lenMm);
+                        SetFirstParamMM(sym, new string[] { "宽度", "Width", "基础宽度", "承台宽", "宽", "W", "B", "b", "B1" }, widMm);
+                        SetFirstParamMM(sym, new string[] { "基础厚度", "厚度", "Foundation Thickness", "Thickness", "承台高", "高度", "Height", "H", "h", "h1" }, thkMm);
+
+                        if (!string.IsNullOrEmpty(typeMark))
+                        {
+                            Parameter ptm = sym.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
+                            if (ptm != null && !ptm.IsReadOnly) try { ptm.Set(typeMark); } catch { }
+                        }
                     }
                     if (!sym.IsActive) sym.Activate();
 
@@ -618,6 +635,7 @@ namespace Revit2018Bridge
                 { "tx_status", txStatus.ToString() },
                 { "batch_id", batchId },
                 { "created_count", aliveFnds.Count },
+                { "succeeded_ids", aliveFnds.Select(x => x.IntegerValue).ToList() },
                 { "skipped_existing", skippedExisting },
                 { "foundations", fndOut },
                 { "warnings", pre.Warnings },
@@ -1107,6 +1125,7 @@ namespace Revit2018Bridge
                 { "source_level", srcLv.Name },
                 { "source_group_count", copyGroupIds.Count + srcBeams.Count },
                 { "total_created", aliveCopy.Count },
+                { "succeeded_ids", aliveCopy.Select(x => x.IntegerValue).ToList() },
                 { "target_results", perLevelStats },
                 { "warnings", pre.Warnings },
                 { "failure_errors", pre.Errors }

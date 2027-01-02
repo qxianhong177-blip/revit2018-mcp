@@ -1,11 +1,13 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Web.Script.Serialization;
 using Autodesk.Revit.DB;
 using Autodesk.Revit.DB.Architecture;
@@ -29,24 +31,83 @@ namespace Revit2018Bridge
 
         private static readonly object _batchLock = new object();
         private static int _batchSeq = 0;
-        private static readonly Dictionary<string, DocBatchLedger> _docLedgers = new Dictionary<string, DocBatchLedger>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, DocBatchLedger> _memOnlyLedgers = new Dictionary<string, DocBatchLedger>(StringComparer.OrdinalIgnoreCase);
+        private static List<string> _activeJobLedgerErrors = new List<string>();
 
+        private static void ResetJobLedgerErrors()
+        {
+            lock (_batchLock) { _activeJobLedgerErrors = new List<string>(); }
+        }
+
+        private static void AddJobLedgerError(string msg)
+        {
+            if (string.IsNullOrWhiteSpace(msg)) return;
+            lock (_batchLock) { _activeJobLedgerErrors.Add(msg); }
+            try { BridgeApp.WriteLog("[LedgerError] " + msg); } catch { }
+        }
+
+        private static List<string> TakeJobLedgerErrors()
+        {
+            lock (_batchLock)
+            {
+                var copy = new List<string>(_activeJobLedgerErrors);
+                _activeJobLedgerErrors.Clear();
+                return copy;
+            }
+        }
+
+        /// <summary>
+        /// Collision-free, bijective percent-encoding for batch IDs so "a b", "a|b", "a_b" NEVER collide!
+        /// </summary>
         private static string SanitizeBatchId(string raw)
         {
             if (string.IsNullOrWhiteSpace(raw)) return "";
-            return Regex.Replace(raw.Trim(), @"[\s|]+", "_");
+            string trimmed = raw.Trim();
+            var sb = new StringBuilder(trimmed.Length + 8);
+            for (int i = 0; i < trimmed.Length; i++)
+            {
+                char ch = trimmed[i];
+                if (ch == '%' || ch == '|' || ch == ';' || ch == ':' || char.IsWhiteSpace(ch) || char.IsControl(ch))
+                {
+                    sb.AppendFormat(CultureInfo.InvariantCulture, "%{0:X2}", (int)ch);
+                }
+                else
+                {
+                    sb.Append(ch);
+                }
+            }
+            return sb.ToString();
         }
 
+        /// <summary>
+        /// Document fingerprint combining ProjectInformation.UniqueId AND canonical file path hash
+        /// so two copies of the same .rvt file NEVER share/collide ledgers!
+        /// </summary>
         private static string GetDocFingerprint(Document doc)
         {
             if (doc == null) return "__null__";
+            string piUid = "";
             try
             {
                 if (doc.ProjectInformation != null && !string.IsNullOrEmpty(doc.ProjectInformation.UniqueId))
-                    return "pi_" + SanitizeFileName(doc.ProjectInformation.UniqueId);
+                    piUid = SanitizeFileName(doc.ProjectInformation.UniqueId);
             }
             catch { }
-            return "mem_" + doc.GetHashCode().ToString(CultureInfo.InvariantCulture) + "_" + SanitizeFileName(doc.Title ?? "doc");
+
+            string pathName = "";
+            try { pathName = doc.PathName ?? ""; } catch { }
+            if (!string.IsNullOrEmpty(piUid) && !string.IsNullOrEmpty(pathName))
+            {
+                string canon = RevitHelpers.TryGetCanonicalPath(pathName).ToLowerInvariant();
+                string pathHash = ComputeSha256(canon).Substring(0, 16);
+                return "pi_" + piUid + "_" + pathHash;
+            }
+            return "mem_" + doc.GetHashCode().ToString(CultureInfo.InvariantCulture) + "_" + (string.IsNullOrEmpty(piUid) ? SanitizeFileName(doc.Title ?? "doc") : piUid);
+        }
+
+        private static string GetDocShortTag(Document doc)
+        {
+            return ComputeSha256(GetDocFingerprint(doc)).Substring(0, 12);
         }
 
         private static string GetLedgerPath(string fingerprint)
@@ -55,81 +116,172 @@ namespace Revit2018Bridge
             return Path.Combine(dir, fingerprint + ".json");
         }
 
-        private static DocBatchLedger LoadOrCreateLedgerLocked(string fp)
+        private static bool IsPersistedFingerprint(string fp)
         {
-            DocBatchLedger ledger;
-            if (_docLedgers.TryGetValue(fp, out ledger)) return ledger;
-            ledger = new DocBatchLedger();
-            try
-            {
-                string path = GetLedgerPath(fp);
-                if (File.Exists(path))
-                {
-                    var ser = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
-                    var root = ser.DeserializeObject(File.ReadAllText(path, Encoding.UTF8)) as Dictionary<string, object>;
-                    if (root != null)
-                    {
-                        if (root.ContainsKey("order") && root["order"] is IEnumerable)
-                        {
-                            foreach (object o in (IEnumerable)root["order"])
-                            {
-                                string s = o == null ? "" : o.ToString();
-                                if (!string.IsNullOrEmpty(s)) ledger.Order.Add(s);
-                            }
-                        }
-                        if (root.ContainsKey("batches") && root["batches"] is Dictionary<string, object>)
-                        {
-                            var bDict = (Dictionary<string, object>)root["batches"];
-                            foreach (var kv in bDict)
-                            {
-                                var inner = kv.Value as Dictionary<string, object>;
-                                if (inner == null) continue;
-                                var elemMap = new Dictionary<int, string>();
-                                foreach (var ekv in inner)
-                                {
-                                    int eid;
-                                    if (int.TryParse(ekv.Key, NumberStyles.Integer, CultureInfo.InvariantCulture, out eid) && ekv.Value != null)
-                                        elemMap[eid] = ekv.Value.ToString();
-                                }
-                                if (elemMap.Count > 0) ledger.Batches[kv.Key] = elemMap;
-                            }
-                        }
-                    }
-                }
-            }
-            catch { }
-            _docLedgers[fp] = ledger;
-            return ledger;
+            return !string.IsNullOrEmpty(fp) && fp.StartsWith("pi_", StringComparison.Ordinal);
         }
 
-        private static void SaveLedgerLocked(string fp, DocBatchLedger ledger)
+        private static Mutex AcquireLedgerMutex(string fp, out bool acquired)
         {
-            if (string.IsNullOrEmpty(fp) || !fp.StartsWith("pi_", StringComparison.Ordinal)) return;
+            acquired = false;
+            string mutexName = @"Local\Revit2018Bridge_Ledger_" + ComputeSha256(fp).Substring(0, 24);
+            var mtx = new Mutex(false, mutexName);
             try
             {
-                string path = GetLedgerPath(fp);
+                acquired = mtx.WaitOne(5000);
+            }
+            catch (AbandonedMutexException)
+            {
+                acquired = true;
+            }
+            catch
+            {
+                acquired = false;
+            }
+            return mtx;
+        }
+
+        /// <summary>
+        /// Always re-reads from disk under cross-process mutex (zero stale cache lost updates).
+        /// On corruption, quarantines the corrupt file to .corrupt_TIMESTAMP and records an explicit ledger error!
+        /// </summary>
+        private static DocBatchLedger ReadLedgerUnderMutex(string fp, out bool okRead)
+        {
+            okRead = true;
+            if (!IsPersistedFingerprint(fp))
+            {
+                DocBatchLedger mem;
+                if (!_memOnlyLedgers.TryGetValue(fp, out mem))
+                {
+                    mem = new DocBatchLedger();
+                    _memOnlyLedgers[fp] = mem;
+                }
+                return mem;
+            }
+
+            var ledger = new DocBatchLedger();
+            string path = GetLedgerPath(fp);
+            if (!File.Exists(path)) return ledger;
+
+            try
+            {
+                string raw = File.ReadAllText(path, Encoding.UTF8);
+                var ser = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                var root = ser.DeserializeObject(raw) as Dictionary<string, object>;
+                if (root == null || !root.ContainsKey("order") || !root.ContainsKey("batches"))
+                    throw new InvalidDataException("Batch ledger JSON is missing required 'order' or 'batches' fields.");
+
+                if (root["order"] is IEnumerable && !(root["order"] is string))
+                {
+                    foreach (object o in (IEnumerable)root["order"])
+                    {
+                        string s = o == null ? "" : o.ToString();
+                        if (!string.IsNullOrEmpty(s)) ledger.Order.Add(s);
+                    }
+                }
+                else
+                {
+                    throw new InvalidDataException("Batch ledger 'order' field is not a JSON array.");
+                }
+
+                var bDict = root["batches"] as Dictionary<string, object>;
+                if (bDict == null)
+                    throw new InvalidDataException("Batch ledger 'batches' field is not a JSON object.");
+
+                foreach (var kv in bDict)
+                {
+                    var inner = kv.Value as Dictionary<string, object>;
+                    if (inner == null) continue;
+                    var elemMap = new Dictionary<int, string>();
+                    foreach (var ekv in inner)
+                    {
+                        int eid;
+                        if (int.TryParse(ekv.Key, NumberStyles.Integer, CultureInfo.InvariantCulture, out eid) && ekv.Value != null)
+                            elemMap[eid] = ekv.Value.ToString();
+                    }
+                    if (elemMap.Count > 0) ledger.Batches[kv.Key] = elemMap;
+                }
+                return ledger;
+            }
+            catch (Exception ex)
+            {
+                okRead = false;
+                string quarantine = path + ".corrupt_" + DateTime.UtcNow.ToString("yyyyMMdd_HHmmss_fff", CultureInfo.InvariantCulture);
+                try { File.Copy(path, quarantine, true); } catch { quarantine = "(backup failed)"; }
+                AddJobLedgerError(string.Format("Corrupt batch ledger '{0}' ({1}); preserved backup at '{2}' and refused to overwrite silently.", path, ex.Message, quarantine));
+                return new DocBatchLedger();
+            }
+        }
+
+        /// <summary>
+        /// Atomic cross-process-safe write: size-capped JSON -> unique .tmp -> FileStream.Flush(true) (fsync) -> File.Replace!
+        /// </summary>
+        private static void WriteLedgerUnderMutex(string fp, DocBatchLedger ledger)
+        {
+            if (!IsPersistedFingerprint(fp)) return;
+            string path = GetLedgerPath(fp);
+            string tmp = null;
+            try
+            {
                 string dir = Path.GetDirectoryName(path);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                var batchesOut = new Dictionary<string, object>();
-                foreach (var kv in ledger.Batches)
+
+                var ser = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                string json = null;
+                const int MaxLedgerBytes = 4 * 1024 * 1024;
+                while (true)
                 {
-                    var inner = new Dictionary<string, object>();
-                    foreach (var ekv in kv.Value) inner[ekv.Key.ToString(CultureInfo.InvariantCulture)] = ekv.Value;
-                    batchesOut[kv.Key] = inner;
+                    var batchesOut = new Dictionary<string, object>();
+                    foreach (var kv in ledger.Batches)
+                    {
+                        var inner = new Dictionary<string, object>();
+                        foreach (var ekv in kv.Value) inner[ekv.Key.ToString(CultureInfo.InvariantCulture)] = ekv.Value;
+                        batchesOut[kv.Key] = inner;
+                    }
+                    var payload = new Dictionary<string, object>
+                    {
+                        { "fingerprint", fp },
+                        { "order", ledger.Order },
+                        { "batches", batchesOut }
+                    };
+                    json = ser.Serialize(payload);
+                    if (Encoding.UTF8.GetByteCount(json) <= MaxLedgerBytes || ledger.Order.Count <= 1)
+                        break;
+                    string evicted = ledger.Order[0];
+                    ledger.Order.RemoveAt(0);
+                    ledger.Batches.Remove(evicted);
                 }
-                var payload = new Dictionary<string, object>
+
+                byte[] bytes = new UTF8Encoding(false).GetBytes(json);
+                tmp = string.Format(CultureInfo.InvariantCulture, "{0}.{1}.{2}.tmp", path, Process.GetCurrentProcess().Id, Guid.NewGuid().ToString("N"));
+                using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
-                    { "fingerprint", fp },
-                    { "order", ledger.Order },
-                    { "batches", batchesOut }
-                };
-                var ser = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
-                string tmp = path + ".tmp";
-                File.WriteAllText(tmp, ser.Serialize(payload), new UTF8Encoding(false));
-                if (File.Exists(path)) File.Delete(path);
-                File.Move(tmp, path);
+                    fs.Write(bytes, 0, bytes.Length);
+                    fs.Flush(true); // Win32 FlushFileBuffers (fsync) before atomic replace!
+                }
+
+                if (File.Exists(path))
+                {
+                    string bak = path + ".bak";
+                    File.Replace(tmp, path, bak, true);
+                }
+                else
+                {
+                    File.Move(tmp, path);
+                }
+                tmp = null;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                AddJobLedgerError(string.Format("Failed to persist batch ledger '{0}': {1}", path, ex.Message));
+            }
+            finally
+            {
+                if (!string.IsNullOrEmpty(tmp) && File.Exists(tmp))
+                {
+                    try { File.Delete(tmp); } catch { }
+                }
+            }
         }
 
         private static string MakeBatchId(Dictionary<string, object> payload, string prefix)
@@ -172,29 +324,46 @@ namespace Revit2018Bridge
             }
             lock (_batchLock)
             {
-                DocBatchLedger ledger = LoadOrCreateLedgerLocked(fp);
-                // Never reorder an existing batch ID to the end (preserves true creation recency for "latest")
-                if (!ledger.Order.Any(x => string.Equals(x, batchId, StringComparison.OrdinalIgnoreCase)))
+                bool acquired = false;
+                using (Mutex mtx = IsPersistedFingerprint(fp) ? AcquireLedgerMutex(fp, out acquired) : null)
                 {
-                    ledger.Order.Add(batchId);
-                    if (ledger.Order.Count > 256)
+                    if (IsPersistedFingerprint(fp) && !acquired)
                     {
-                        string evicted = ledger.Order[0];
-                        ledger.Order.RemoveAt(0);
-                        ledger.Batches.Remove(evicted);
+                        AddJobLedgerError("Timed out acquiring cross-process mutex for batch ledger '" + fp + "'.");
+                        return;
+                    }
+                    try
+                    {
+                        bool okRead;
+                        DocBatchLedger ledger = ReadLedgerUnderMutex(fp, out okRead);
+                        if (!okRead) return; // Refuse to overwrite a corrupt ledger!
+                        if (!ledger.Order.Any(x => string.Equals(x, batchId, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            ledger.Order.Add(batchId);
+                            while (ledger.Order.Count > 256)
+                            {
+                                string evicted = ledger.Order[0];
+                                ledger.Order.RemoveAt(0);
+                                ledger.Batches.Remove(evicted);
+                            }
+                        }
+                        if (idUniquePairs.Count > 0)
+                        {
+                            Dictionary<int, string> elemMap;
+                            if (!ledger.Batches.TryGetValue(batchId, out elemMap))
+                            {
+                                elemMap = new Dictionary<int, string>();
+                                ledger.Batches[batchId] = elemMap;
+                            }
+                            foreach (var pair in idUniquePairs) elemMap[pair.Key] = pair.Value;
+                        }
+                        WriteLedgerUnderMutex(fp, ledger);
+                    }
+                    finally
+                    {
+                        if (mtx != null && acquired) { try { mtx.ReleaseMutex(); } catch { } }
                     }
                 }
-                if (idUniquePairs.Count > 0)
-                {
-                    Dictionary<int, string> elemMap;
-                    if (!ledger.Batches.TryGetValue(batchId, out elemMap))
-                    {
-                        elemMap = new Dictionary<int, string>();
-                        ledger.Batches[batchId] = elemMap;
-                    }
-                    foreach (var pair in idUniquePairs) elemMap[pair.Key] = pair.Value;
-                }
-                SaveLedgerLocked(fp, ledger);
             }
         }
 
@@ -204,10 +373,28 @@ namespace Revit2018Bridge
             string fp = GetDocFingerprint(doc);
             lock (_batchLock)
             {
-                DocBatchLedger ledger = LoadOrCreateLedgerLocked(fp);
-                ledger.Order.RemoveAll(x => string.Equals(x, batchId, StringComparison.OrdinalIgnoreCase));
-                ledger.Batches.Remove(batchId);
-                SaveLedgerLocked(fp, ledger);
+                bool acquired = false;
+                using (Mutex mtx = IsPersistedFingerprint(fp) ? AcquireLedgerMutex(fp, out acquired) : null)
+                {
+                    if (IsPersistedFingerprint(fp) && !acquired)
+                    {
+                        AddJobLedgerError("Timed out acquiring cross-process mutex to forget batch '" + batchId + "'.");
+                        return;
+                    }
+                    try
+                    {
+                        bool okRead;
+                        DocBatchLedger ledger = ReadLedgerUnderMutex(fp, out okRead);
+                        if (!okRead) return;
+                        ledger.Order.RemoveAll(x => string.Equals(x, batchId, StringComparison.OrdinalIgnoreCase));
+                        ledger.Batches.Remove(batchId);
+                        WriteLedgerUnderMutex(fp, ledger);
+                    }
+                    finally
+                    {
+                        if (mtx != null && acquired) { try { mtx.ReleaseMutex(); } catch { } }
+                    }
+                }
             }
         }
 
@@ -234,29 +421,54 @@ namespace Revit2018Bridge
                 bucket.Add(el);
             };
 
+            // Only trust comment markers whose embedded document fingerprint matches THIS document (blocks foreign/copied-file deletions!)
+            string curDocTag = GetDocShortTag(doc);
             foreach (Element el in new FilteredElementCollector(doc).WhereElementIsNotElementType())
             {
                 Parameter p = el.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);
                 if (p == null) continue;
-                string bid = ExtractMcpBatchId(p.AsString());
-                if (!string.IsNullOrEmpty(bid)) addElem(bid, el);
+                string tag;
+                string bid = ExtractMcpBatchId(p.AsString(), out tag);
+                if (!string.IsNullOrEmpty(bid) && string.Equals(tag, curDocTag, StringComparison.OrdinalIgnoreCase))
+                    addElem(bid, el);
             }
 
-            // Merge disk-persisted, ProjectInfo-fingerprinted ledger with strict UniqueId verification!
+            // Merge disk-persisted, path+PI-fingerprinted ledger with strict UniqueId verification!
             string fp = GetDocFingerprint(doc);
             var snapshot = new List<KeyValuePair<string, List<KeyValuePair<int, string>>>>();
             lock (_batchLock)
             {
-                DocBatchLedger ledger = LoadOrCreateLedgerLocked(fp);
-                foreach (var kv in ledger.Batches)
-                    snapshot.Add(new KeyValuePair<string, List<KeyValuePair<int, string>>>(kv.Key, kv.Value.ToList()));
+                bool acquired = false;
+                using (Mutex mtx = IsPersistedFingerprint(fp) ? AcquireLedgerMutex(fp, out acquired) : null)
+                {
+                    if (IsPersistedFingerprint(fp) && !acquired)
+                    {
+                        AddJobLedgerError("Timed out acquiring cross-process mutex to read batch ledger '" + fp + "'.");
+                    }
+                    else
+                    {
+                        try
+                        {
+                            bool okRead;
+                            DocBatchLedger ledger = ReadLedgerUnderMutex(fp, out okRead);
+                            if (okRead)
+                            {
+                                foreach (var kv in ledger.Batches)
+                                    snapshot.Add(new KeyValuePair<string, List<KeyValuePair<int, string>>>(kv.Key, kv.Value.ToList()));
+                            }
+                        }
+                        finally
+                        {
+                            if (mtx != null && acquired) { try { mtx.ReleaseMutex(); } catch { } }
+                        }
+                    }
+                }
             }
             foreach (var kv in snapshot)
             {
                 foreach (var pair in kv.Value)
                 {
                     Element el = doc.GetElement(new ElementId(pair.Key));
-                    // Verify BOTH existence AND exact UniqueId match so stale ElementIds never touch unrelated elements!
                     if (el != null && string.Equals(el.UniqueId, pair.Value, StringComparison.Ordinal))
                         addElem(kv.Key, el);
                 }
@@ -264,17 +476,24 @@ namespace Revit2018Bridge
             return map;
         }
 
-        private static string ExtractMcpBatchId(string comment)
+        private static string ExtractMcpBatchId(string comment, out string docTag)
         {
+            docTag = null;
             if (string.IsNullOrEmpty(comment)) return null;
-            Match m = Regex.Match(comment, @"(?:^|\|\s*)MCP:([^\s|]+)");
-            return m.Success ? m.Groups[1].Value.Trim() : null;
+            // New fingerprinted marker format: MCP:<12-hex-tag>:<encoded_batch_id>
+            Match m = Regex.Match(comment, @"(?:^|\|\s*)MCP:([0-9a-fA-F]{12}):([^\s|]+)");
+            if (m.Success)
+            {
+                docTag = m.Groups[1].Value;
+                return m.Groups[2].Value.Trim();
+            }
+            return null;
         }
 
         private static int TagBatch(Document doc, IEnumerable<ElementId> ids, string batchId)
         {
-            if (string.IsNullOrEmpty(batchId) || ids == null) return 0;
-            string marker = "MCP:" + batchId;
+            if (doc == null || string.IsNullOrEmpty(batchId) || ids == null) return 0;
+            string marker = "MCP:" + GetDocShortTag(doc) + ":" + batchId;
             int tagged = 0;
             foreach (ElementId id in ids)
             {
@@ -409,13 +628,20 @@ namespace Revit2018Bridge
         private static List<Dictionary<string, object>> GetDictList(Dictionary<string, object> payload, string key)
         {
             var list = new List<Dictionary<string, object>>();
-            if (payload == null || !payload.ContainsKey(key) || payload[key] == null) return list;
-            var en = payload[key] as IEnumerable;
-            if (en == null) return list;
-            foreach (object item in en)
+            object raw;
+            if (payload == null || !payload.TryGetValue(key, out raw)) return list;
+            if (raw == null)
+                throw new ArgumentException(string.Format("Parameter '{0}' cannot be null; omit the key or pass a JSON array of objects.", key));
+            if (raw is string || !(raw is IEnumerable))
+                throw new ArgumentException(string.Format("Parameter '{0}' must be a JSON array of objects, got {1}.", key, raw.GetType().Name));
+            int idx = 0;
+            foreach (object item in (IEnumerable)raw)
             {
                 var d = item as Dictionary<string, object>;
-                if (d != null) list.Add(d);
+                if (d == null)
+                    throw new ArgumentException(string.Format("Invalid item at {0}[{1}]: expected JSON object, got {2}.", key, idx, item == null ? "null" : item.GetType().Name));
+                list.Add(d);
+                idx++;
             }
             return list;
         }
@@ -423,10 +649,13 @@ namespace Revit2018Bridge
         private static List<double[]> GetPoints2D(Dictionary<string, object> payload, string key)
         {
             var pts = new List<double[]>();
-            if (payload == null || !payload.ContainsKey(key) || payload[key] == null) return pts;
-            if (payload[key] is string || !(payload[key] is IEnumerable))
+            object raw;
+            if (payload == null || !payload.TryGetValue(key, out raw)) return pts;
+            if (raw == null)
+                throw new ArgumentException("Parameter '" + key + "' cannot be null; omit the key or pass an array of [x, y] pairs.");
+            if (raw is string || !(raw is IEnumerable))
                 throw new ArgumentException("Parameter '" + key + "' must be an array of [x, y] coordinate pairs.");
-            var en = (IEnumerable)payload[key];
+            var en = (IEnumerable)raw;
             int idx = 0;
             foreach (object item in en)
             {
@@ -452,12 +681,15 @@ namespace Revit2018Bridge
 
         private static double[] GetDoubleArray(Dictionary<string, object> payload, string key)
         {
-            if (payload == null || !payload.ContainsKey(key) || payload[key] == null) return new double[0];
-            if (payload[key] is string || !(payload[key] is IEnumerable))
+            object raw;
+            if (payload == null || !payload.TryGetValue(key, out raw)) return new double[0];
+            if (raw == null)
+                throw new ArgumentException("Parameter '" + key + "' cannot be null; omit the key or pass an array of finite numbers.");
+            if (raw is string || !(raw is IEnumerable))
                 throw new ArgumentException("Parameter '" + key + "' must be an array of finite numbers.");
             var vals = new List<double>();
             int idx = 0;
-            foreach (object v in (IEnumerable)payload[key])
+            foreach (object v in (IEnumerable)raw)
             {
                 double dv;
                 if (!RevitHelpers.TryParseFiniteDouble(v, out dv))
@@ -512,9 +744,11 @@ namespace Revit2018Bridge
 
         private Dictionary<string, object> HandleRollbackBatch(Document doc, Dictionary<string, object> payload)
         {
-            if (doc == null) return new Dictionary<string, object> { { "ok", false }, { "error", "No active document." } };
+            if (doc == null) return new Dictionary<string, object> { { "ok", false }, { "committed", false }, { "error", "No active document." } };
             string target = GetString(payload, "batch_id", "latest");
             bool dryRun = GetBool(payload, "dry_run", false);
+            bool allowCritical = GetBool(payload, "allow_critical", false);
+            bool forceBulk = GetBool(payload, "force", false);
             var rawMap = CollectBatchesForDoc(doc);
             var byBatch = new Dictionary<string, List<ElementId>>(StringComparer.OrdinalIgnoreCase);
             foreach (var kv in rawMap)
@@ -528,13 +762,31 @@ namespace Revit2018Bridge
                 string fp = GetDocFingerprint(doc);
                 lock (_batchLock)
                 {
-                    DocBatchLedger ledger = LoadOrCreateLedgerLocked(fp);
-                    for (int i = ledger.Order.Count - 1; i >= 0; i--)
+                    bool acquired = false;
+                    using (Mutex mtx = IsPersistedFingerprint(fp) ? AcquireLedgerMutex(fp, out acquired) : null)
                     {
-                        if (byBatch.ContainsKey(ledger.Order[i]))
+                        if (!IsPersistedFingerprint(fp) || acquired)
                         {
-                            picked = ledger.Order[i];
-                            break;
+                            try
+                            {
+                                bool okRead;
+                                DocBatchLedger ledger = ReadLedgerUnderMutex(fp, out okRead);
+                                if (okRead)
+                                {
+                                    for (int i = ledger.Order.Count - 1; i >= 0; i--)
+                                    {
+                                        if (byBatch.ContainsKey(ledger.Order[i]))
+                                        {
+                                            picked = ledger.Order[i];
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                if (mtx != null && acquired) { try { mtx.ReleaseMutex(); } catch { } }
+                            }
                         }
                     }
                 }
@@ -545,7 +797,6 @@ namespace Revit2018Bridge
             }
             else if (!byBatch.ContainsKey(target))
             {
-                // Normalize custom batch_id with whitespace/'|' the exact same way MakeBatchId did!
                 string normTarget = SanitizeBatchId(target);
                 if (!string.IsNullOrEmpty(normTarget) && byBatch.ContainsKey(normTarget))
                     target = normTarget;
@@ -562,6 +813,8 @@ namespace Revit2018Bridge
                 };
             }
 
+            var batchIdSet = new HashSet<int>(toDelete.Select(id => id.IntegerValue));
+
             if (dryRun)
             {
                 var catCounts = new Dictionary<string, int>();
@@ -574,22 +827,87 @@ namespace Revit2018Bridge
                     catCounts[cn] = catCounts.ContainsKey(cn) ? (catCounts[cn] + 1) : 1;
                     if (sampleIds.Count < 20) sampleIds.Add(id.IntegerValue);
                 }
-                return new Dictionary<string, object>
+
+                // Simulate rollback cascade inside rolled-back tx so dry_run previews real cascaded criticals & failures!
+                var dryTotalDeleted = new HashSet<int>();
+                var dryCascadedCritical = new List<string>();
+                var dryFailed = new List<string>();
+                BridgeFailurePreprocessor preDry;
+                using (var txDry = RevitHelpers.StartSafeTx(doc, "DryRun Rollback Cascade Preview", out preDry))
                 {
-                    { "ok", true },
+                    foreach (ElementId id in toDelete)
+                    {
+                        if (doc.GetElement(id) == null) continue;
+                        try
+                        {
+                            ICollection<ElementId> rem = doc.Delete(id);
+                            if (rem != null && rem.Count > 0)
+                            {
+                                foreach (ElementId rid in rem) dryTotalDeleted.Add(rid.IntegerValue);
+                            }
+                            else dryFailed.Add("#" + id.IntegerValue + ": doc.Delete returned 0 elements in dry-run");
+                        }
+                        catch (Exception exD) { dryFailed.Add("#" + id.IntegerValue + ": " + exD.Message); }
+                    }
+                    txDry.RollBack();
+                }
+                foreach (int cid in dryTotalDeleted)
+                {
+                    if (batchIdSet.Contains(cid)) continue;
+                    Element ce = doc.GetElement(new ElementId(cid));
+                    if (ce != null && IsCriticalElement(ce))
+                        dryCascadedCritical.Add(string.Format("#{0} ({1}: {2})", ce.Id.IntegerValue, ce.GetType().Name, ce.Name));
+                }
+                int dryCascadeCnt = Math.Max(0, dryTotalDeleted.Count - toDelete.Count);
+                var dryBlockReasons = new List<string>();
+                if (!allowCritical && dryCascadedCritical.Count > 0)
+                    dryBlockReasons.Add("rollback cascades into critical elements outside batch (allow_critical=false)");
+                if (!forceBulk && dryCascadeCnt > 0 && dryTotalDeleted.Count > 100)
+                    dryBlockReasons.Add("rollback cascade total exceeds 100 elements (force=false)");
+                if (dryFailed.Count > 0)
+                    dryBlockReasons.Add("one or more batch elements failed to delete in dry-run");
+
+                var dryRes = new Dictionary<string, object>
+                {
+                    { "ok", dryBlockReasons.Count == 0 },
                     { "dry_run", true },
                     { "committed", false },
                     { "target_batch", target },
                     { "would_delete_count", toDelete.Count },
+                    { "would_delete_total_count", dryTotalDeleted.Count },
+                    { "would_cascade_count", dryCascadeCnt },
+                    { "would_cascade_ids", dryTotalDeleted.Where(x => !batchIdSet.Contains(x)).Take(50).ToList() },
+                    { "would_cascade_critical", dryCascadedCritical },
+                    { "dry_run_failed", dryFailed },
                     { "by_category", catCounts },
                     { "sample_ids", sampleIds },
                     { "hint", "预览模式未删除任何构件。确认无误后请传 dry_run=false 执行撤回。" }
                 };
+                if (dryBlockReasons.Count > 0) dryRes["would_block_reasons"] = dryBlockReasons;
+                return dryRes;
+            }
+
+            // Snapshot critical elements BEFORE deleting so rollback NEVER silently cascade-deletes unrelated critical elements!
+            var criticalSnapshot = new Dictionary<int, string>();
+            if (!allowCritical)
+            {
+                foreach (Element ce in new FilteredElementCollector(doc).WhereElementIsNotElementType())
+                {
+                    if (IsCriticalElement(ce))
+                        criticalSnapshot[ce.Id.IntegerValue] = string.Format("#{0} ({1}: {2})", ce.Id.IntegerValue, ce.GetType().Name, ce.Name);
+                }
+                foreach (Element ce in new FilteredElementCollector(doc).WhereElementIsElementType())
+                {
+                    if (IsCriticalElement(ce))
+                        criticalSnapshot[ce.Id.IntegerValue] = string.Format("#{0} ({1}: {2})", ce.Id.IntegerValue, ce.GetType().Name, ce.Name);
+                }
             }
 
             BridgeFailurePreprocessor pre;
             var allDeleted = new HashSet<int>();
+            var cascadedCritical = new List<string>();
             var failed = new List<string>();
+            string abortReason = null;
             TransactionStatus txStatus = TransactionStatus.Uninitialized;
             using (var tx = RevitHelpers.StartSafeTx(doc, "Rollback MCP Batch " + target, out pre))
             {
@@ -610,8 +928,29 @@ namespace Revit2018Bridge
                     }
                     catch (Exception ex) { failed.Add("#" + id.IntegerValue + ": " + ex.Message); }
                 }
-                if (failed.Count > 0)
+                if (!allowCritical)
                 {
+                    foreach (int cid in allDeleted)
+                    {
+                        if (batchIdSet.Contains(cid)) continue;
+                        string desc;
+                        if (criticalSnapshot.TryGetValue(cid, out desc)) cascadedCritical.Add(desc);
+                    }
+                }
+                int cascadeCnt = Math.Max(0, allDeleted.Count - toDelete.Count);
+                if (!allowCritical && cascadedCritical.Count > 0)
+                {
+                    abortReason = string.Format("Safety guard: rollback of batch '{0}' cascaded into {1} critical element(s) outside the batch; rolled back cleanly. Preview with dry_run=true or pass allow_critical=true.", target, cascadedCritical.Count);
+                    tx.RollBack();
+                }
+                else if (!forceBulk && cascadeCnt > 0 && allDeleted.Count > 100)
+                {
+                    abortReason = string.Format("Safety guard: rollback of batch '{0}' cascaded to {1} total elements (>100) without force=true; rolled back cleanly.", target, allDeleted.Count);
+                    tx.RollBack();
+                }
+                else if (failed.Count > 0)
+                {
+                    abortReason = "One or more batch elements failed to delete; rolled back cleanly.";
                     tx.RollBack();
                 }
                 else
@@ -621,19 +960,27 @@ namespace Revit2018Bridge
                 }
             }
             bool committed = (txStatus == TransactionStatus.Committed);
+            var snapshotCascaded = allDeleted.Where(x => !batchIdSet.Contains(x)).Take(50).ToList();
+            var committedIds = committed ? allDeleted.ToList() : new List<int>();
             if (committed) ForgetBatch(doc, target);
             else allDeleted.Clear();
-            return new Dictionary<string, object>
+            var rbOut = new Dictionary<string, object>
             {
-                { "ok", committed && pre.Errors.Count == 0 && failed.Count == 0 && allDeleted.Count > 0 },
+                { "ok", committed && pre.Errors.Count == 0 && failed.Count == 0 && cascadedCritical.Count == 0 && allDeleted.Count > 0 },
                 { "committed", committed },
                 { "tx_status", txStatus.ToString() },
                 { "rolled_back_batch", target },
                 { "deleted_count", allDeleted.Count },
+                { "succeeded_ids", committedIds },
+                { "cascaded_deleted_ids", committed ? snapshotCascaded : new List<int>() },
+                { "cascaded_critical", cascadedCritical },
                 { "failed", failed },
                 { "warnings", pre.Warnings },
                 { "failure_errors", pre.Errors }
             };
+            if (!committed && snapshotCascaded.Count > 0) rbOut["would_cascade_ids"] = snapshotCascaded;
+            if (!string.IsNullOrEmpty(abortReason)) rbOut["error"] = abortReason;
+            return rbOut;
         }
 
         private Dictionary<string, object> HandleCheckpoint(Document doc, Dictionary<string, object> payload)
@@ -706,7 +1053,7 @@ namespace Revit2018Bridge
                 {
                     string name = GetString(item, "name", null);
                     double? elevOpt = GetNullableDouble(item, "elevation_mm");
-                    bool explicitCreatePlan = item.ContainsKey("create_plan") && item["create_plan"] != null;
+                    bool explicitCreatePlan = item.ContainsKey("create_plan");
                     bool createPlan = explicitCreatePlan ? GetBool(item, "create_plan", true) : true;
                     if (string.IsNullOrEmpty(name) || !elevOpt.HasValue)
                     {
@@ -750,19 +1097,37 @@ namespace Revit2018Bridge
                     }
                     // Auto-create FloorPlan for NEW levels, or for EXISTING levels ONLY when explicitly opted in!
                     bool shouldCreatePlan = createPlan && (isNew || explicitCreatePlan || createPlansForExisting);
-                    if (shouldCreatePlan && fpVft != null)
+                    if (shouldCreatePlan)
                     {
                         bool hasPlan = new FilteredElementCollector(doc).OfClass(typeof(ViewPlan)).Cast<ViewPlan>()
                             .Any(v => !v.IsTemplate && v.ViewType == ViewType.FloorPlan && v.GenLevel != null && v.GenLevel.Id == lv.Id);
                         if (!hasPlan)
                         {
-                            try
+                            if (fpVft == null)
                             {
-                                ViewPlan vp = ViewPlan.Create(doc, fpVft.Id, lv.Id);
-                                vp.Name = name;
-                                createdIds.Add(vp.Id);
+                                skippedMismatches.Add("Cannot create FloorPlan for level '" + lv.Name + "': no FloorPlan ViewFamilyType found in document.");
                             }
-                            catch { }
+                            else
+                            {
+                                try
+                                {
+                                    ViewPlan vp = ViewPlan.Create(doc, fpVft.Id, lv.Id);
+                                    if (vp == null)
+                                    {
+                                        skippedMismatches.Add("ViewPlan.Create returned null for level '" + lv.Name + "'.");
+                                    }
+                                    else
+                                    {
+                                        try { vp.Name = name; }
+                                        catch (Exception exNm) { sideWarnings.Add("Created FloorPlan for '" + lv.Name + "' but could not rename to '" + name + "': " + exNm.Message); }
+                                        createdIds.Add(vp.Id);
+                                    }
+                                }
+                                catch (Exception exPlan)
+                                {
+                                    skippedMismatches.Add("Failed to create FloorPlan for level '" + lv.Name + "': " + exPlan.Message);
+                                }
+                            }
                         }
                     }
                     var lvEntry = new Dictionary<string, object>
@@ -1096,12 +1461,14 @@ namespace Revit2018Bridge
             bool cleanOk = !cleanupRan || (cleanTxStatus == TransactionStatus.Committed && cleanErrors.Count == 0);
             bool mismatchOk = allowPartial || skippedMismatches.Count == 0;
 
+            var aliveCreatedLvGrids = committed ? createdIds.Where(id => doc.GetElement(id) != null).Select(id => id.IntegerValue).ToList() : new List<int>();
             var lvGridRes = new Dictionary<string, object>
             {
                 { "ok", committed && cleanOk && mismatchOk && allErrors.Count == 0 },
                 { "committed", committed },
                 { "tx_status", txStatus.ToString() },
                 { "batch_id", batchId },
+                { "succeeded_ids", aliveCreatedLvGrids },
                 { "levels", committed ? lvOut : new List<object>() },
                 { "cleaned_default_levels", cleanedDefaults },
                 { "deleted_default_views", deletedDefaultViews },
@@ -1208,13 +1575,20 @@ namespace Revit2018Bridge
                         Parameter topP = wall.get_Parameter(BuiltInParameter.WALL_HEIGHT_TYPE);
                         if (topP != null && !topP.IsReadOnly) topP.Set(lvTop.Id);
                     }
+                    WallLocationLine wll;
+                    if (string.Equals(locLine, "WallCenterline", StringComparison.OrdinalIgnoreCase)) wll = WallLocationLine.WallCenterline;
+                    else if (string.Equals(locLine, "CoreCenterline", StringComparison.OrdinalIgnoreCase)) wll = WallLocationLine.CoreCenterline;
+                    else if (string.Equals(locLine, "FinishFaceExterior", StringComparison.OrdinalIgnoreCase)) wll = WallLocationLine.FinishFaceExterior;
+                    else if (string.Equals(locLine, "FinishFaceInterior", StringComparison.OrdinalIgnoreCase)) wll = WallLocationLine.FinishFaceInterior;
+                    else
+                    {
+                        preErr = "Unsupported wall location_line '" + locLine + "'. Allowed: WallCenterline, CoreCenterline, FinishFaceExterior, FinishFaceInterior.";
+                        tx.RollBack();
+                        break;
+                    }
                     Parameter locP = wall.get_Parameter(BuiltInParameter.WALL_KEY_REF_PARAM);
                     if (locP != null && !locP.IsReadOnly)
                     {
-                        WallLocationLine wll = WallLocationLine.WallCenterline;
-                        if (string.Equals(locLine, "CoreCenterline", StringComparison.OrdinalIgnoreCase)) wll = WallLocationLine.CoreCenterline;
-                        else if (string.Equals(locLine, "FinishFaceExterior", StringComparison.OrdinalIgnoreCase)) wll = WallLocationLine.FinishFaceExterior;
-                        else if (string.Equals(locLine, "FinishFaceInterior", StringComparison.OrdinalIgnoreCase)) wll = WallLocationLine.FinishFaceInterior;
                         locP.Set((int)wll);
                     }
                     createdIds.Add(wall.Id);
@@ -1281,22 +1655,10 @@ namespace Revit2018Bridge
 
             string lvName = GetString(payload, "level", null);
             string ftName = GetString(payload, "floor_type", null);
-            double? offsetOpt = null;
-            if (payload.ContainsKey("offset_mm") && payload["offset_mm"] != null)
-            {
-                double ov;
-                if (!RevitHelpers.TryParseFiniteDouble(payload["offset_mm"], out ov))
-                    return new Dictionary<string, object> { { "ok", false }, { "committed", false }, { "error", "Invalid offset_mm: must be a finite number." } };
-                offsetOpt = ov;
-            }
-            double? thicknessOpt = null;
-            if (payload.ContainsKey("thickness_mm") && payload["thickness_mm"] != null)
-            {
-                double tv;
-                if (!RevitHelpers.TryParseFiniteDouble(payload["thickness_mm"], out tv) || tv <= 10.0)
-                    return new Dictionary<string, object> { { "ok", false }, { "committed", false }, { "error", "thickness_mm must be a finite number > 10mm (received " + payload["thickness_mm"] + ")." } };
-                thicknessOpt = tv;
-            }
+            double? offsetOpt = GetNullableDouble(payload, "offset_mm");
+            double? thicknessOpt = GetNullableDouble(payload, "thickness_mm");
+            if (thicknessOpt.HasValue && thicknessOpt.Value <= 10.0)
+                return new Dictionary<string, object> { { "ok", false }, { "committed", false }, { "error", string.Format(CultureInfo.InvariantCulture, "thickness_mm must be a finite number > 10mm (received {0}).", thicknessOpt.Value) } };
             bool structural = GetBool(payload, "structural", false);
 
             Level lv = !string.IsNullOrEmpty(lvName) ? RevitHelpers.GetLevel(doc, lvName)
@@ -1413,13 +1775,14 @@ namespace Revit2018Bridge
                     doc.Regenerate();
 
                     // Optional inline openings_mm: cut stairwell / shaft openings in the same atomic transaction (strictly validate all coordinates!)
-                    if (payload.ContainsKey("openings_mm") && payload["openings_mm"] != null)
+                    if (payload.ContainsKey("openings_mm"))
                     {
-                        if (!(payload["openings_mm"] is IEnumerable) || payload["openings_mm"] is string)
+                        object rawOpenings = payload["openings_mm"];
+                        if (rawOpenings == null || !(rawOpenings is IEnumerable) || rawOpenings is string)
                             throw new ArgumentException("openings_mm must be an array of {min_x_mm,max_x_mm,min_y_mm,max_y_mm} or [[x,y],...] polygons.");
                         double zMm = RevitHelpers.ToMM(lv.Elevation) + offsetMm;
                         int oIdx = 0;
-                        foreach (object oItem in (IEnumerable)payload["openings_mm"])
+                        foreach (object oItem in (IEnumerable)rawOpenings)
                         {
                             var oPts = new List<double[]>();
                             var oDict = oItem as Dictionary<string, object>;
@@ -1527,6 +1890,9 @@ namespace Revit2018Bridge
             }
             bool thickVerified = !thicknessOpt.HasValue || Math.Abs(actualThickMm - thicknessOpt.Value) <= 2.0;
 
+            var floorSuccIds = new List<int>();
+            if (flOut != null) floorSuccIds.Add(newId.IntegerValue);
+            if (committed) floorSuccIds.AddRange(openingIds);
             return new Dictionary<string, object>
             {
                 { "ok", committed && pre.Errors.Count == 0 && flOut != null && thickVerified },
@@ -1534,6 +1900,7 @@ namespace Revit2018Bridge
                 { "tx_status", txStatus.ToString() },
                 { "batch_id", batchId },
                 { "floor_id", flOut != null ? newId.IntegerValue : -1 },
+                { "succeeded_ids", floorSuccIds },
                 { "replaced_floor_id", replaceFloorId > 0 ? (object)replaceFloorId : null },
                 { "opening_ids", openingIds },
                 { "floor_type", flOut != null && flOut.FloorType != null ? flOut.FloorType.Name : ft.Name },
@@ -1638,6 +2005,7 @@ namespace Revit2018Bridge
                 { "tx_status", txStatus.ToString() },
                 { "batch_id", batchId },
                 { "roof_id", exists ? newId.IntegerValue : -1 },
+                { "succeeded_ids", exists ? new List<int> { newId.IntegerValue } : new List<int>() },
                 { "roof_type", rt.Name },
                 { "z_range_mm", new double[] { minZ, maxZ } },
                 { "warnings", pre.Warnings },
@@ -1735,20 +2103,29 @@ namespace Revit2018Bridge
                                     if (!string.IsNullOrEmpty(curTm) || RevitHelpers.IsSymbolInUse(doc, sym.Id))
                                     {
                                         bool dupCreated;
+                                        bool reusedInUseTm;
                                         Func<FamilySymbol, bool> matchTm = (cand) =>
                                         {
                                             Parameter cp = cand.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
                                             return cp != null && string.Equals(cp.AsString() ?? "", typeMark, StringComparison.OrdinalIgnoreCase);
                                         };
-                                        FamilySymbol nextSym = RevitHelpers.DupOrGetForEdit(doc, sym.Id.IntegerValue, sym.Name + "_" + typeMark, matchTm, out dupCreated);
+                                        FamilySymbol nextSym = RevitHelpers.DupOrGetForEdit(doc, sym.Id.IntegerValue, sym.Name + "_" + typeMark, matchTm, out dupCreated, out reusedInUseTm);
                                         if (nextSym == null)
                                             throw new Exception("Failed to duplicate shared opening FamilySymbol '" + sym.Name + "' before setting type_mark '" + typeMark + "'.");
                                         sym = nextSym;
                                         allSyms.Add(sym);
                                         tmP = sym.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
+                                        if (reusedInUseTm) tmP = null; // Already matched on in-use symbol; skip redundant Set!
                                     }
-                                    if (tmP == null || tmP.IsReadOnly || !tmP.Set(typeMark))
-                                        throw new Exception("Failed to set type_mark '" + typeMark + "' on opening symbol '" + sym.Name + "'.");
+                                    if (tmP != null)
+                                    {
+                                        if (tmP.IsReadOnly || !tmP.Set(typeMark))
+                                            throw new Exception("Failed to set type_mark '" + typeMark + "' on opening symbol '" + sym.Name + "'.");
+                                    }
+                                    else if (!string.Equals((sym.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK) != null ? sym.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK).AsString() : "") ?? "", typeMark, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        throw new Exception("Opening symbol '" + sym.Name + "' has no writable ALL_MODEL_TYPE_MARK parameter.");
+                                    }
                                 }
                             }
                             if (!sym.IsActive)
@@ -1981,12 +2358,10 @@ namespace Revit2018Bridge
 
             string baseLvName = GetString(payload, "base_level", "F1");
             string topLvName = GetString(payload, "top_level", "F2");
-            double widthMm = GetDouble(payload, "width_mm", double.NaN);
-            if (!payload.ContainsKey("width_mm") || payload["width_mm"] == null) widthMm = 1200.0;
-            bool explicitRisers = payload.ContainsKey("risers") && payload["risers"] != null;
+            double widthMm = GetDouble(payload, "width_mm", 1200.0);
+            bool explicitRisers = payload.ContainsKey("risers");
             int risers = GetInt(payload, "risers", 20);
-            double treadMm = GetDouble(payload, "tread_mm", double.NaN);
-            if (!payload.ContainsKey("tread_mm") || payload["tread_mm"] == null) treadMm = 280.0;
+            double treadMm = GetDouble(payload, "tread_mm", 280.0);
 
             if (double.IsNaN(widthMm) || widthMm < 500.0 || widthMm > 10000.0)
                 return new Dictionary<string, object> { { "ok", false }, { "committed", false }, { "error", "width_mm must be a finite number between 500 and 10000mm." } };
@@ -2231,18 +2606,33 @@ namespace Revit2018Bridge
                 }
             }
 
+            bool stairLedgerRecorded = false;
             if (sesCommitted && stairId != ElementId.InvalidElementId)
             {
                 BridgeFailurePreprocessor preTag;
+                int taggedCnt = 0;
+                TransactionStatus tagSt = TransactionStatus.Uninitialized;
                 using (var tx = RevitHelpers.StartSafeTx(doc, "Tag Stair Batch", out preTag))
                 {
-                    TagBatch(doc, new[] { stairId }, batchId);
-                    doc.Regenerate();
-                    TransactionStatus tagSt = tx.Commit();
-                    if (tagSt != TransactionStatus.Committed)
-                        stairErrors.Add("Stair committed (id=" + stairId.IntegerValue + "), but batch-tag transaction failed: " + tagSt);
+                    taggedCnt = TagBatch(doc, new[] { stairId }, batchId);
+                    if (taggedCnt <= 0)
+                    {
+                        tx.RollBack();
+                        stairErrors.Add("Stair committed (id=" + stairId.IntegerValue + "), but TagBatch returned 0 (could not write batch marker on Stairs).");
+                    }
+                    else
+                    {
+                        doc.Regenerate();
+                        tagSt = tx.Commit();
+                        if (tagSt != TransactionStatus.Committed)
+                            stairErrors.Add("Stair committed (id=" + stairId.IntegerValue + "), but batch-tag transaction failed: " + tagSt);
+                    }
                 }
-                RecordCommittedBatch(doc, batchId, new[] { stairId });
+                if (tagSt == TransactionStatus.Committed && taggedCnt > 0)
+                {
+                    RecordCommittedBatch(doc, batchId, new[] { stairId });
+                    stairLedgerRecorded = true;
+                }
             }
 
             Dictionary<string, object> bboxOut = null;
@@ -2280,7 +2670,9 @@ namespace Revit2018Bridge
                 { "ok", sesCommitted && runTxStatus == TransactionStatus.Committed && stFinal != null && risersOk && landingOk && allErrors.Count == 0 },
                 { "committed", sesCommitted },
                 { "batch_id", batchId },
+                { "ledger_recorded", stairLedgerRecorded },
                 { "stair_id", stFinal != null ? stairId.IntegerValue : -1 },
+                { "succeeded_ids", stFinal != null ? new List<int> { stairId.IntegerValue } : new List<int>() },
                 { "mode", mode },
                 { "requested_risers", risers },
                 { "actual_risers", actualRisers },
@@ -2319,16 +2711,21 @@ namespace Revit2018Bridge
             double widthMm = GetDouble(payload, "width_mm", 1800.0);
             double topZ = GetDouble(payload, "top_z_mm", 0.0);
             double botZ = GetDouble(payload, "bottom_z_mm", -450.0);
-            int stepCount = Math.Max(1, GetInt(payload, "step_count", 3));
-            double treadMm = Math.Max(150.0, GetDouble(payload, "tread_mm", 300.0));
+            int stepCount = GetInt(payload, "step_count", 3);
+            double treadMm = GetDouble(payload, "tread_mm", 300.0);
             double topLandingMm = GetDouble(payload, "top_landing_mm", treadMm);
-            if (topLandingMm < 150.0) topLandingMm = treadMm;
+            if (widthMm < 300.0 || widthMm > 20000.0)
+                return new Dictionary<string, object> { { "ok", false }, { "committed", false }, { "error", string.Format(CultureInfo.InvariantCulture, "width_mm={0} is out of range [300, 20000]mm.", widthMm) } };
+            if (stepCount < 1 || stepCount > 100)
+                return new Dictionary<string, object> { { "ok", false }, { "committed", false }, { "error", "step_count=" + stepCount + " is out of range [1, 100]." } };
+            if (treadMm < 150.0 || treadMm > 2000.0)
+                return new Dictionary<string, object> { { "ok", false }, { "committed", false }, { "error", string.Format(CultureInfo.InvariantCulture, "tread_mm={0} is out of range [150, 2000]mm.", treadMm) } };
+            if (topLandingMm < 150.0 || topLandingMm > 10000.0)
+                return new Dictionary<string, object> { { "ok", false }, { "committed", false }, { "error", string.Format(CultureInfo.InvariantCulture, "top_landing_mm={0} is out of range [150, 10000]mm.", topLandingMm) } };
             string lvName = GetString(payload, "level", "1F");
             string matName = GetString(payload, "material_name", "室外台阶石材");
-            double[] rgb = GetDoubleArray(payload, "rgb");
-            byte r = rgb.Length >= 3 ? (byte)rgb[0] : (byte)176;
-            byte g = rgb.Length >= 3 ? (byte)rgb[1] : (byte)173;
-            byte b = rgb.Length >= 3 ? (byte)rgb[2] : (byte)166;
+            byte r, g, b;
+            RevitHelpers.ParseRgb(GetDoubleArray(payload, "rgb"), "rgb", 176, 173, 166, out r, out g, out b);
 
             if (topZ <= botZ + 20.0)
                 return new Dictionary<string, object> { { "ok", false }, { "error", "top_z_mm must be greater than bottom_z_mm by at least 20mm." } };
@@ -2417,13 +2814,15 @@ namespace Revit2018Bridge
             var aliveSteps = committedSteps ? createdIds.Where(id => doc.GetElement(id) != null).ToList() : new List<ElementId>();
             if (committedSteps && aliveSteps.Count > 0) RecordCommittedBatch(doc, batchId, aliveSteps);
 
+            var stepIntIds = aliveSteps.Select(x => x.IntegerValue).ToList();
             return new Dictionary<string, object>
             {
-                { "ok", committedSteps && pre.Errors.Count == 0 && aliveSteps.Count > 0 },
+                { "ok", committedSteps && pre.Errors.Count == 0 && aliveSteps.Count == stepCount && aliveSteps.Count > 0 },
                 { "committed", committedSteps },
                 { "tx_status", txStatus.ToString() },
                 { "batch_id", batchId },
                 { "step_count", aliveSteps.Count },
+                { "succeeded_ids", stepIntIds },
                 { "riser_height_mm", Math.Round(stepH, 1) },
                 { "grounded_to_z_mm", botZ },
                 { "tiers", tiersOut },
@@ -2622,16 +3021,19 @@ namespace Revit2018Bridge
             var aliveTrees = committedTrees ? createdIds.Where(id => doc.GetElement(id) != null).ToList() : new List<ElementId>();
             if (committedTrees && aliveTrees.Count > 0) RecordCommittedBatch(doc, batchId, aliveTrees);
 
+            var treeIntIds = aliveTrees.Select(x => x.IntegerValue).ToList();
             return new Dictionary<string, object>
             {
-                { "ok", committedTrees && pre.Errors.Count == 0 && aliveTrees.Count > 0 },
+                { "ok", committedTrees && pre.Errors.Count == 0 && aliveTrees.Count == items.Count && aliveTrees.Count > 0 },
                 { "committed", committedTrees },
                 { "tx_status", txStatus.ToString() },
                 { "batch_id", batchId },
                 { "family_name", sym.FamilyName },
                 { "symbol_name", sym.Name },
                 { "placed_count", aliveTrees.Count },
-                { "tree_ids", aliveTrees.Select(x => x.IntegerValue).ToList() },
+                { "requested_count", items.Count },
+                { "tree_ids", treeIntIds },
+                { "succeeded_ids", treeIntIds },
                 { "ground_z_mm", Math.Round(fallbackZ, 1) },
                 { "warnings", pre.Warnings },
                 { "failure_errors", pre.Errors }
@@ -2694,9 +3096,9 @@ namespace Revit2018Bridge
                     doc.Regenerate();
                 }
 
-                if (payload.ContainsKey("snap") && payload["snap"] is Dictionary<string, object>)
+                Dictionary<string, object> sn = GetOptionalDict(payload, "snap");
+                if (sn != null)
                 {
-                    var sn = (Dictionary<string, object>)payload["snap"];
                     RevitHelpers.SnapBox3D(doc, el,
                         GetNullableDouble(sn, "min_x") ?? GetNullableDouble(sn, "min_x_mm"),
                         GetNullableDouble(sn, "max_x") ?? GetNullableDouble(sn, "max_x_mm"),
@@ -3553,6 +3955,7 @@ namespace Revit2018Bridge
                     return new Dictionary<string, object> { { "ok", false }, { "committed", false }, { "error", "No FamilySymbol found in " + famName } };
                 }
                 bool needMutate = wMm.HasValue || hMm.HasValue || !string.IsNullOrEmpty(typeMark);
+                bool reusedInUseArch = false;
                 if (!string.IsNullOrEmpty(newType) || needMutate)
                 {
                     string wantType = !string.IsNullOrEmpty(newType) ? newType : (sym.Name + (string.IsNullOrEmpty(typeMark) ? "" : ("_" + typeMark)));
@@ -3564,12 +3967,12 @@ namespace Revit2018Bridge
                             if (wMm.HasValue)
                             {
                                 Parameter pw = cand.LookupParameter("宽度") ?? cand.LookupParameter("Width");
-                                if (pw == null || pw.StorageType != StorageType.Double || Math.Abs(RevitHelpers.ToMM(pw.AsDouble()) - wMm.Value) > 0.5) return false;
+                                if (pw == null || pw.StorageType != StorageType.Double || Math.Abs(RevitHelpers.ToMM(pw.AsDouble()) - wMm.Value) > 0.01) return false;
                             }
                             if (hMm.HasValue)
                             {
                                 Parameter ph = cand.LookupParameter("高度") ?? cand.LookupParameter("Height");
-                                if (ph == null || ph.StorageType != StorageType.Double || Math.Abs(RevitHelpers.ToMM(ph.AsDouble()) - hMm.Value) > 0.5) return false;
+                                if (ph == null || ph.StorageType != StorageType.Double || Math.Abs(RevitHelpers.ToMM(ph.AsDouble()) - hMm.Value) > 0.01) return false;
                             }
                             if (!string.IsNullOrEmpty(typeMark))
                             {
@@ -3578,7 +3981,7 @@ namespace Revit2018Bridge
                             }
                             return true;
                         };
-                        FamilySymbol dupSym = RevitHelpers.DupOrGetForEdit(doc, sym.Id.IntegerValue, wantType, matchArch, out createdNewSym);
+                        FamilySymbol dupSym = RevitHelpers.DupOrGetForEdit(doc, sym.Id.IntegerValue, wantType, matchArch, out createdNewSym, out reusedInUseArch);
                         if (dupSym == null)
                             paramErrors.Add("Failed to duplicate FamilySymbol '" + sym.Name + "' to '" + wantType + "' (refusing to mutate shared symbol).");
                         else
@@ -3593,17 +3996,17 @@ namespace Revit2018Bridge
                             sym = roSym;
                     }
                 }
-                if (paramErrors.Count == 0 && wMm.HasValue)
+                if (paramErrors.Count == 0 && !reusedInUseArch && wMm.HasValue)
                 {
                     if (!RevitHelpers.SetMM(sym, "宽度", wMm.Value) && !RevitHelpers.SetMM(sym, "Width", wMm.Value))
                         paramErrors.Add("Failed to set width_mm on symbol '" + sym.Name + "'.");
                 }
-                if (paramErrors.Count == 0 && hMm.HasValue)
+                if (paramErrors.Count == 0 && !reusedInUseArch && hMm.HasValue)
                 {
                     if (!RevitHelpers.SetMM(sym, "高度", hMm.Value) && !RevitHelpers.SetMM(sym, "Height", hMm.Value))
                         paramErrors.Add("Failed to set height_mm on symbol '" + sym.Name + "'.");
                 }
-                if (paramErrors.Count == 0 && !string.IsNullOrEmpty(typeMark))
+                if (paramErrors.Count == 0 && !reusedInUseArch && !string.IsNullOrEmpty(typeMark))
                 {
                     Parameter tmP = sym.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
                     if (tmP == null || tmP.IsReadOnly || !tmP.Set(typeMark))
@@ -3647,10 +4050,8 @@ namespace Revit2018Bridge
             double extMm = GetDouble(payload, "exterior_finish_mm", 100.0);
             string coreMat = GetString(payload, "core_material", "加气混凝土砌块");
             string extMat = GetString(payload, "exterior_material", "米黄色涂料");
-            double[] rgb = GetDoubleArray(payload, "exterior_rgb");
-            byte r = rgb.Length >= 3 ? (byte)rgb[0] : (byte)235;
-            byte g = rgb.Length >= 3 ? (byte)rgb[1] : (byte)220;
-            byte b = rgb.Length >= 3 ? (byte)rgb[2] : (byte)185;
+            byte r, g, b;
+            RevitHelpers.ParseRgb(GetDoubleArray(payload, "exterior_rgb"), "exterior_rgb", 235, 220, 185, out r, out g, out b);
 
             WallType wt = null;
             BridgeFailurePreprocessor pre;
@@ -3820,12 +4221,10 @@ namespace Revit2018Bridge
             string batchId = MakeBatchId(doc, payload, "site");
             double elevMm = GetDouble(payload, "elevation_mm", -1200.0);
             string matName = GetString(payload, "material_name", "场地草坪");
-            double[] rgb = GetDoubleArray(payload, "rgb");
-            byte r = rgb.Length >= 3 ? (byte)rgb[0] : (byte)112;
-            byte g = rgb.Length >= 3 ? (byte)rgb[1] : (byte)158;
-            byte bv = rgb.Length >= 3 ? (byte)rgb[2] : (byte)86;
+            byte r, g, bv;
+            RevitHelpers.ParseRgb(GetDoubleArray(payload, "rgb"), "rgb", 112, 158, 86, out r, out g, out bv);
             string padLvName = GetString(payload, "pad_level", null);
-            bool hasPadPolyKey = payload.ContainsKey("pad_polygon_mm") && payload["pad_polygon_mm"] != null;
+            bool hasPadPolyKey = payload.ContainsKey("pad_polygon_mm");
             var padPoly = GetPoints2D(payload, "pad_polygon_mm");
             bool padRequested = !string.IsNullOrEmpty(padLvName) || hasPadPolyKey;
             if (padRequested)
@@ -3907,12 +4306,16 @@ namespace Revit2018Bridge
             bool topoAlive = committedSite && topoId > 0 && doc.GetElement(new ElementId(topoId)) != null;
             bool padAlive = committedSite && padId > 0 && doc.GetElement(new ElementId(padId)) != null;
             if (committedSite && createdIds.Count > 0) RecordCommittedBatch(doc, batchId, createdIds);
+            var siteSuccIds = new List<int>();
+            if (topoAlive) siteSuccIds.Add(topoId);
+            if (padAlive) siteSuccIds.Add(padId);
             return new Dictionary<string, object>
             {
                 { "ok", topoAlive && (!padRequested || padAlive) && pre.Errors.Count == 0 },
                 { "committed", committedSite },
                 { "tx_status", txStatus.ToString() },
                 { "batch_id", batchId },
+                { "succeeded_ids", siteSuccIds },
                 { "topography_id", topoAlive ? topoId : -1 },
                 { "building_pad_id", padAlive ? padId : -1 },
                 { "elevation_mm", elevMm },
@@ -3924,14 +4327,14 @@ namespace Revit2018Bridge
         private Dictionary<string, object> HandleInspectRvtReadonly(UIApplication uiapp, Dictionary<string, object> payload)
         {
             string path = GetString(payload, "path", null);
-            Document bg;
-            bool openedByUs;
+            RevitHelpers.ReadonlyDocHandle roHandle;
             string openErr;
-            if (!RevitHelpers.TryOpenReadonlyDocument(uiapp, path, true, out bg, out openedByUs, out openErr))
-                return new Dictionary<string, object> { { "ok", false }, { "error", openErr } };
+            if (!RevitHelpers.TryOpenReadonlyDocument(uiapp, path, true, out roHandle, out openErr))
+                return new Dictionary<string, object> { { "ok", false }, { "committed", false }, { "error", openErr } };
 
-            try
+            using (roHandle)
             {
+                Document bg = roHandle.Doc;
                 var levels = new FilteredElementCollector(bg).OfClass(typeof(Level)).Cast<Level>()
                     .OrderBy(l => l.Elevation).Select(l => l.Name + "=" + Math.Round(RevitHelpers.ToMM(l.Elevation))).ToList();
                 BuiltInCategory[] cats = new BuiltInCategory[]
@@ -3955,16 +4358,14 @@ namespace Revit2018Bridge
                 return new Dictionary<string, object>
                 {
                     { "ok", true },
+                    { "committed", false },
                     { "title", bg.Title },
-                    { "already_open", !openedByUs },
+                    { "already_open", !roHandle.OpenedByUs },
+                    { "readonly_isolated", roHandle.ReadonlyIsolated },
                     { "levels", levels },
                     { "counts", counts },
                     { "families", fams }
                 };
-            }
-            finally
-            {
-                if (openedByUs && bg != null) bg.Close(false);
             }
         }
 
@@ -4191,12 +4592,10 @@ namespace Revit2018Bridge
                 if (!outPath.EndsWith(".rfa", StringComparison.OrdinalIgnoreCase)) outPath += ".rfa";
             }
 
-            int fR = 62, fG = 66, fB = 72;
-            double[] rgbList = GetDoubleArray(payload, "frame_rgb");
-            if (rgbList != null && rgbList.Length >= 3)
-            {
-                fR = (int)rgbList[0]; fG = (int)rgbList[1]; fB = (int)rgbList[2];
-            }
+            byte fRb, fGb, fBb;
+            RevitHelpers.ParseRgb(GetDoubleArray(payload, "frame_rgb"), "frame_rgb", 62, 66, 72, out fRb, out fGb, out fBb);
+            int fR = fRb, fG = fGb, fB = fBb;
+            bool explicitSill = payload.ContainsKey("sill_height_mm");
 
             var warnings = new List<string>();
             var errors = new List<string>();
@@ -4204,6 +4603,7 @@ namespace Revit2018Bridge
             int baselineExtrusions = 0;
             int aliveExtrusions = 0;
             int createdExtrusions = 0;
+            int validNewSolids = 0;
             int expectedMinSolids = (style == "bay_3sided" || style == "bay_rect") ? 10 : 5;
             bool openedArched = false;
             bool sillParamWritten = false;
@@ -4230,8 +4630,10 @@ namespace Revit2018Bridge
                     };
                 }
 
-                // Snapshot pre-existing template Extrusions so they never mask failed geometry creation!
-                baselineExtrusions = new FilteredElementCollector(fdoc).OfClass(typeof(Extrusion)).GetElementCount();
+                // Snapshot pre-existing template Extrusion IDs so only newly created solids with positive Volume count!
+                var baselineExtrusionIds = new HashSet<int>(
+                    new FilteredElementCollector(fdoc).OfClass(typeof(Extrusion)).ToElementIds().Select(x => x.IntegerValue));
+                baselineExtrusions = baselineExtrusionIds.Count;
 
                 BridgeFailurePreprocessor pre;
                 using (var tx = RevitHelpers.StartSafeTx(fdoc, "Build Native OST_Windows Custom Family", out pre))
@@ -4252,7 +4654,13 @@ namespace Revit2018Bridge
                     sillParamWritten = sSet;
                     if (!wSet || fpW == null) errors.Add("Failed to set family opening Width parameter on template.");
                     if (!hSet || fpH == null) errors.Add("Failed to set family opening Height parameter on template.");
-                    if (!sSet) warnings.Add("Template has no writable Default Sill Height parameter; sill offset applied only on geometry (sill_param_written=false).");
+                    if (!sSet)
+                    {
+                        if (explicitSill)
+                            errors.Add("Template has no writable Default Sill Height parameter for explicitly requested sill_height_mm=" + sillMm + "mm.");
+                        else
+                            warnings.Add("Template has no writable Default Sill Height parameter; sill offset applied only on geometry (sill_param_written=false).");
+                    }
                     fdoc.Regenerate();
 
                     // Read back the EXACT FamilyParameters that were written (never silently pass if unreadable!)
@@ -4477,20 +4885,44 @@ namespace Revit2018Bridge
                     if (pre.Errors.Count > 0) errors.AddRange(pre.Errors);
                 }
 
-                aliveExtrusions = new FilteredElementCollector(fdoc).OfClass(typeof(Extrusion)).GetElementCount();
-                createdExtrusions = aliveExtrusions - baselineExtrusions;
-                if (famTxStatus != TransactionStatus.Committed || createdExtrusions < expectedMinSolids)
+                var allExts = new FilteredElementCollector(fdoc).OfClass(typeof(Extrusion)).Cast<Extrusion>().ToList();
+                aliveExtrusions = allExts.Count;
+                createdExtrusions = 0;
+                validNewSolids = 0;
+                Options geomOpt = new Options { DetailLevel = ViewDetailLevel.Fine, IncludeNonVisibleObjects = false };
+                foreach (Extrusion extEl in allExts)
+                {
+                    if (baselineExtrusionIds.Contains(extEl.Id.IntegerValue)) continue;
+                    createdExtrusions++;
+                    try
+                    {
+                        GeometryElement ge = extEl.get_Geometry(geomOpt);
+                        if (ge != null)
+                        {
+                            bool hasPositiveVol = false;
+                            foreach (GeometryObject go in ge)
+                            {
+                                Solid s = go as Solid;
+                                if (s != null && s.Volume > 1e-6) { hasPositiveVol = true; break; }
+                            }
+                            if (hasPositiveVol) validNewSolids++;
+                        }
+                    }
+                    catch { }
+                }
+                if (famTxStatus != TransactionStatus.Committed || validNewSolids < expectedMinSolids)
                 {
                     return new Dictionary<string, object>
                     {
                         { "ok", false },
                         { "committed", false },
-                        { "error", createdExtrusions < expectedMinSolids
-                            ? string.Format("Custom window '{0}' produced only {1} new extrusions (total={2}, template_baseline={3}, expected_new >= {4}).", style, createdExtrusions, aliveExtrusions, baselineExtrusions, expectedMinSolids)
+                        { "error", validNewSolids < expectedMinSolids
+                            ? string.Format("Custom window '{0}' produced only {1} valid positive-volume solids out of {2} new extrusions (template_baseline={3}, expected >= {4}).", style, validNewSolids, createdExtrusions, baselineExtrusions, expectedMinSolids)
                             : ("Family transaction failed: " + famTxStatus) },
                         { "solids_created", solidCount },
                         { "baseline_extrusions", baselineExtrusions },
                         { "created_extrusions", createdExtrusions },
+                        { "valid_new_solids", validNewSolids },
                         { "committed_extrusions", aliveExtrusions },
                         { "warnings", warnings },
                         { "failure_errors", errors }
@@ -4574,7 +5006,7 @@ namespace Revit2018Bridge
             }
 
             bool loadCommitted = !loadIntoProject || (loadTxStatus == TransactionStatus.Committed && loaded && symbolId > 0);
-            bool overallOk = (famTxStatus == TransactionStatus.Committed) && createdExtrusions >= expectedMinSolids && File.Exists(outPath)
+            bool overallOk = (famTxStatus == TransactionStatus.Committed) && validNewSolids >= expectedMinSolids && File.Exists(outPath)
                 && errors.Count == 0 && loadCommitted;
 
             return new Dictionary<string, object>
@@ -4589,6 +5021,7 @@ namespace Revit2018Bridge
                 { "template_used", Path.GetFileName(tplPath) },
                 { "family_name", loadedFamilyName },
                 { "symbol_id", loaded ? symbolId : -1 },
+                { "succeeded_ids", loaded && symbolId > 0 ? new List<int> { symbolId } : new List<int>() },
                 { "symbol_name", loaded ? symbolName : null },
                 { "type_mark", typeMark },
                 { "loaded", loaded },
@@ -4602,6 +5035,7 @@ namespace Revit2018Bridge
                 { "solids_created", solidCount },
                 { "baseline_extrusions", baselineExtrusions },
                 { "created_extrusions", createdExtrusions },
+                { "valid_new_solids", validNewSolids },
                 { "committed_extrusions", aliveExtrusions },
                 { "warnings", warnings },
                 { "failure_errors", errors }

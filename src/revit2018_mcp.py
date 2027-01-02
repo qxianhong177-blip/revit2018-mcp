@@ -938,7 +938,9 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "batch_id": {"type": "string", "default": "latest"},
-                "dry_run": {"type": "boolean", "default": False}
+                "dry_run": {"type": "boolean", "default": False},
+                "allow_critical": {"type": "boolean", "default": False, "description": "Allow rollback when deletion cascades into critical elements outside the batch."},
+                "force": {"type": "boolean", "default": False, "description": "Allow rollback when cascaded total deletion exceeds 100 elements."}
             }
         }
     },

@@ -631,27 +631,27 @@ class TestMockBridgeDispatch(unittest.TestCase):
                 env["REVIT_BRIDGE_URL"] = srv.url
                 env["REVIT_BRIDGE_TOKEN"] = tok
 
-                # Subprocess CLI roundtrip across ALL subcommands
-                for cli_args, expected_route in [
-                    (["ping"], "/ping"),
-                    (["health"], "/health"),
-                    (["spatial"], "/spatial_summary"),
-                    (["clash"], "/clash_check"),
-                    (["audit"], "/audit_model"),
-                    (["bom", "--out", "C:/mock/bom.csv"], "/export_bom_csv"),
-                    (["rebar", "--category", "beams", "--dry-run"], "/create_rebar"),
-                    (["new_doc", "--path", "C:/mock/new.rvt"], "/new_doc"),
-                    (["open_doc", "--path", "C:/mock/existing.rvt"], "/open_doc"),
-                    (["inspect_rfa", "--path", "C:/mock/win.rfa"], "/inspect_rfa"),
-                    (["load_family", "--path", "C:/mock/win.rfa", "--symbol", "1200x1500"], "/load_family"),
-                    (["query", "--level", "1F", "--cats", "Walls"], "/query_elements"),
-                    (["delete", "101", "102", "--dry-run"], "/delete_elements"),
-                    (["rollback", "--batch", "latest", "--dry-run"], "/rollback_batch"),
-                    (["checkpoint", "--label", "snap1"], "/checkpoint"),
-                    (["export_view", "--view", "1F"], "/export_view"),
-                    (["switch_view", "--view", "1F"], "/switch_view"),
-                    (["save"], "/save"),
-                    (["exec", "--code", "return 1;"], "/exec"),
+                # Subprocess CLI roundtrip across ALL subcommands (asserting both route AND exact forwarded payload!)
+                for cli_args, expected_route, expected_payload in [
+                    (["ping"], "/ping", None),
+                    (["health"], "/health", None),
+                    (["spatial"], "/spatial_summary", {}),
+                    (["clash"], "/clash_check", {}),
+                    (["audit"], "/audit_model", {}),
+                    (["bom", "--out", "C:/mock/bom.csv"], "/export_bom_csv", {"out_path": "C:/mock/bom.csv"}),
+                    (["rebar", "--category", "beams", "--dry-run"], "/create_rebar", {"target_category": "beams", "dry_run": True}),
+                    (["new_doc", "--path", "C:/mock/new.rvt"], "/new_doc", {"path": "C:/mock/new.rvt"}),
+                    (["open_doc", "--path", "C:/mock/existing.rvt"], "/open_doc", {"path": "C:/mock/existing.rvt"}),
+                    (["inspect_rfa", "--path", "C:/mock/win.rfa"], "/inspect_rfa", {"path": "C:/mock/win.rfa"}),
+                    (["load_family", "--path", "C:/mock/win.rfa", "--symbol", "1200x1500", "--overwrite"], "/load_family", {"path": "C:/mock/win.rfa", "symbol_name": "1200x1500", "overwrite": True}),
+                    (["query", "--level", "1F", "--cats", "Walls"], "/query_elements", {"level": "1F", "categories": ["Walls"]}),
+                    (["delete", "101", "102", "--dry-run"], "/delete_elements", {"element_ids": [101, 102], "dry_run": True}),
+                    (["rollback", "--batch", "latest", "--dry-run"], "/rollback_batch", {"batch_id": "latest", "dry_run": True}),
+                    (["checkpoint", "--label", "snap1"], "/checkpoint", {"label": "snap1"}),
+                    (["export_view", "--view", "1F"], "/export_view", {"view_name": "1F", "width_px": 1600}),
+                    (["switch_view", "--view", "1F"], "/switch_view", {"view_name": "1F"}),
+                    (["save"], "/save", {}),
+                    (["exec", "--code", "return 1;"], "/exec", {"code": "return 1;", "transaction": "none", "transaction_name": "Revit2018Bridge Exec"}),
                 ]:
                     p_run = subprocess.run([sys.executable, os.path.join(SRC_DIR, "revit_cli.py")] + cli_args,
                                            capture_output=True, text=True, encoding="utf-8", env=env, timeout=10)
@@ -660,14 +660,41 @@ class TestMockBridgeDispatch(unittest.TestCase):
                     self.assertTrue(body["ok"], f"{cli_args} not ok: {body}")
                     if expected_route not in ("/ping", "/health"):
                         self.assertEqual(body["route"], expected_route)
+                        for pk, pv in expected_payload.items():
+                            self.assertEqual(body["echo"].get(pk), pv, f"{cli_args} payload mismatch on '{pk}': {body['echo']}")
 
-                # Subprocess CLI `doctor --json` outputs valid structured diagnostic JSON
-                p_doc = subprocess.run([sys.executable, os.path.join(SRC_DIR, "revit_cli.py"), "doctor", "--json"],
-                                       capture_output=True, text=True, encoding="utf-8", env=env, timeout=15)
-                doc_json = json.loads(p_doc.stdout)
-                self.assertIn("overall", doc_json)
-                self.assertIn("checks", doc_json)
-                self.assertEqual(doc_json["bridge_url"], srv.url)
+                # Subprocess CLI `doctor --json` exit code assertions (0 when healthy, 1 when failing)
+                with tempfile.TemporaryDirectory() as doc_tmp:
+                    lapp = os.path.join(doc_tmp, "local")
+                    rapp = os.path.join(doc_tmp, "roam")
+                    bdir = os.path.join(lapp, "Revit2018Bridge")
+                    adir = os.path.join(rapp, "Autodesk", "Revit", "Addins", "2018")
+                    os.makedirs(bdir)
+                    os.makedirs(adir)
+                    fdll = os.path.join(bdir, "Revit2018Bridge_v2.dll")
+                    with open(fdll, "wb") as f:
+                        f.write(b"MZ" + b"\x00" * 64)
+                    with open(os.path.join(bdir, "bridge.token"), "w", encoding="utf-8") as f:
+                        f.write(tok)
+                    with open(os.path.join(adir, "Revit2018Bridge.addin"), "w", encoding="utf-8") as f:
+                        f.write(f"<RevitAddIns><AddIn><Assembly>{fdll}</Assembly></AddIn></RevitAddIns>")
+                    doc_env = dict(env)
+                    doc_env["LOCALAPPDATA"] = lapp
+                    doc_env["APPDATA"] = rapp
+                    doc_env["USERPROFILE"] = doc_tmp
+                    p_doc_ok = subprocess.run([sys.executable, os.path.join(SRC_DIR, "revit_cli.py"), "doctor", "--json"],
+                                              capture_output=True, text=True, encoding="utf-8", env=doc_env, timeout=15)
+                    doc_json = json.loads(p_doc_ok.stdout)
+                    self.assertEqual(p_doc_ok.returncode, 0, f"doctor --json failed unexpectedly: {doc_json}")
+                    self.assertTrue(doc_json["ok"])
+                    self.assertEqual(doc_json["bridge_url"], srv.url)
+
+                    doc_env_bad = dict(doc_env)
+                    doc_env_bad["REVIT_BRIDGE_URL"] = "http://127.0.0.1:notaport"
+                    p_doc_fail = subprocess.run([sys.executable, os.path.join(SRC_DIR, "revit_cli.py"), "doctor", "--json"],
+                                                capture_output=True, text=True, encoding="utf-8", env=doc_env_bad, timeout=15)
+                    self.assertEqual(p_doc_fail.returncode, 1)
+                    self.assertFalse(json.loads(p_doc_fail.stdout)["ok"])
 
                 # HTTP 500 even with ok:true MUST exit non-zero in CLI!
                 p_500 = subprocess.run([sys.executable, os.path.join(SRC_DIR, "revit_cli.py"), "batches"],
@@ -899,6 +926,7 @@ class TestClientConfiguratorAndDoctor(unittest.TestCase):
                         "not-a-list",
                         [123, None],
                         [{"missing_required_keys": True}],
+                        [{"name": "Cursor", "configured": "false", "path": "/tmp/mcp.json", "issues": []}],
                         [{"name": "Cursor", "configured": True, "path": "/tmp/mcp.json", "issues": "non-list-issue"}, 999],
                     ]:
                         doc_mod.cfg_mod.inspect_client_configs = lambda *a, _r=bad_ret, **kw: _r
@@ -911,6 +939,9 @@ class TestClientConfiguratorAndDoctor(unittest.TestCase):
                         )
                         by_id_mal = {c["id"]: c for c in rep_mal["checks"]}
                         self.assertEqual(by_id_mal["clients"]["status"], "WARN")
+                        if bad_ret == [{"name": "Cursor", "configured": "false", "path": "/tmp/mcp.json", "issues": []}]:
+                            # String "false" MUST be rejected as malformed, NEVER coerced to configured=True!
+                            self.assertEqual(rep_mal["clients"], [])
                         # format_report_text must also render without raising!
                         rendered = doc_mod.format_report_text(rep_mal)
                         self.assertIn("Revit 2018 Bridge MCP Doctor", rendered)

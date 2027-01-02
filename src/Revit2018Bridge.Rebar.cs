@@ -1071,6 +1071,7 @@ namespace Revit2018Bridge
                 { "pingfa_input", pingfa },
                 { "hosts_reinforced", committedRebar ? hostResults.Count : 0 },
                 { "total_rebar_sets", aliveRebar.Count },
+                { "succeeded_ids", aliveRebar.Select(x => x.IntegerValue).ToList() },
                 { "total_bars", committedRebar ? totalBars : 0 },
                 { "total_length_m", committedRebar ? Math.Round(totalLenM, 2) : 0.0 },
                 { "total_steel_weight_kg", committedRebar ? Math.Round(totalKg, 2) : 0.0 },
