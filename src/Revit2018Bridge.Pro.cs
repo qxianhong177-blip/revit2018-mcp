@@ -513,17 +513,17 @@ namespace Revit2018Bridge
                     if (!linked || linkId == null || linkId == ElementId.InvalidElementId)
                     {
                         tx.RollBack();
-                        return new Dictionary<string, object> { { "ok", false }, { "error", "Failed to link CAD file: " + dwgPath }, { "warnings", pre.Warnings }, { "failure_errors", pre.Errors } };
+                        return new Dictionary<string, object> { { "ok", false }, { "committed", false }, { "error", "Failed to link CAD file: " + dwgPath }, { "warnings", pre.Warnings }, { "failure_errors", pre.Errors } };
                     }
                     doc.Regenerate();
                     linkTxStatus = tx.Commit();
                 }
                 warnings.AddRange(pre.Warnings);
                 if (linkTxStatus != TransactionStatus.Committed)
-                    return new Dictionary<string, object> { { "ok", false }, { "error", "Link CAD transaction failed: " + linkTxStatus }, { "warnings", warnings }, { "failure_errors", pre.Errors } };
+                    return new Dictionary<string, object> { { "ok", false }, { "committed", false }, { "tx_status", linkTxStatus.ToString() }, { "error", "Link CAD transaction failed: " + linkTxStatus }, { "warnings", warnings }, { "failure_errors", pre.Errors } };
                 cadInst = doc.GetElement(linkId) as ImportInstance;
                 if (cadInst == null)
-                    return new Dictionary<string, object> { { "ok", false }, { "error", "Linked CAD ImportInstance could not be read back after commit (id=" + linkId.IntegerValue + ")." }, { "warnings", warnings } };
+                    return new Dictionary<string, object> { { "ok", false }, { "committed", true }, { "linked_element_id", linkId.IntegerValue }, { "error", "Linked CAD transaction committed, but ImportInstance could not be read back (id=" + linkId.IntegerValue + ")." }, { "warnings", warnings } };
                 newlyLinked = true;
             }
             else
@@ -1006,7 +1006,10 @@ namespace Revit2018Bridge
                                             Parameter cp = cand.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
                                             return cp != null && string.Equals(cp.AsString() ?? "", typeMark, StringComparison.OrdinalIgnoreCase);
                                         };
-                                        sym = RevitHelpers.DupOrGetForEdit(doc, sym.Id.IntegerValue, sym.Name + "_" + typeMark, matchTm, out tmDup) ?? sym;
+                                        FamilySymbol tmSym = RevitHelpers.DupOrGetForEdit(doc, sym.Id.IntegerValue, sym.Name + "_" + typeMark, matchTm, out tmDup);
+                                        if (tmSym == null)
+                                            throw new Exception("Failed to duplicate shared column symbol '" + sym.Name + "' before setting type_mark '" + typeMark + "'.");
+                                        sym = tmSym;
                                         ptm = sym.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
                                     }
                                     if (ptm == null || ptm.IsReadOnly || !ptm.Set(typeMark))
@@ -1087,6 +1090,7 @@ namespace Revit2018Bridge
                 { "batch_id", batchId },
                 { "created_count", aliveColIds.Count },
                 { "failed_count", failedCols.Count },
+                { "succeeded_ids", aliveColIds.Select(x => x.IntegerValue).ToList() },
                 { "columns", colsOut },
                 { "failed_columns", failedCols },
                 { "warnings", pre.Warnings },
@@ -1138,11 +1142,16 @@ namespace Revit2018Bridge
                 railWarns.Add("railing_type was not specified; defaulted to '" + rType.Name + "'. Pass railing_type explicitly to choose from available_railing_types.");
             }
 
+            RailingPlacementPosition stairRailPos = RailingPlacementPosition.Treads;
             if (stairIdInt > 0)
             {
                 Stairs hostStair = doc.GetElement(new ElementId(stairIdInt)) as Stairs;
                 if (hostStair == null)
-                    return new Dictionary<string, object> { { "ok", false }, { "error", "stair_id " + stairIdInt + " is not an existing Stairs element." } };
+                    return new Dictionary<string, object> { { "ok", false }, { "committed", false }, { "error", "stair_id " + stairIdInt + " is not an existing Stairs element." } };
+                string posStr = (GetString(payload, "position", "treads") ?? "treads").Trim().ToLowerInvariant();
+                if (posStr == "treads") stairRailPos = RailingPlacementPosition.Treads;
+                else if (posStr == "stringer") stairRailPos = RailingPlacementPosition.Stringer;
+                else return new Dictionary<string, object> { { "ok", false }, { "committed", false }, { "error", "Invalid railing position '" + posStr + "'. Allowed: treads, stringer." } };
             }
 
             var createdIds = new List<ElementId>();
@@ -1154,11 +1163,7 @@ namespace Revit2018Bridge
             {
                 if (stairIdInt > 0)
                 {
-                    string posStr = GetString(payload, "position", "treads");
-                    RailingPlacementPosition pos = string.Equals(posStr, "stringer", StringComparison.OrdinalIgnoreCase)
-                        ? RailingPlacementPosition.Stringer
-                        : RailingPlacementPosition.Treads;
-                    ICollection<ElementId> rIds = Railing.Create(doc, new ElementId(stairIdInt), rType.Id, pos);
+                    ICollection<ElementId> rIds = Railing.Create(doc, new ElementId(stairIdInt), rType.Id, stairRailPos);
                     if (rIds != null) createdIds.AddRange(rIds);
                 }
                 else
@@ -1212,6 +1217,33 @@ namespace Revit2018Bridge
 
             bool committedRail = (txStatus == TransactionStatus.Committed);
             var aliveRails = committedRail ? createdIds.Where(x => doc.GetElement(x) != null).ToList() : new List<ElementId>();
+            if (committedRail && stairIdInt > 0 && aliveRails.Count > 0)
+            {
+                double stairRailLenFt = 0.0;
+                foreach (ElementId rid in aliveRails)
+                {
+                    Railing rEl = doc.GetElement(rid) as Railing;
+                    if (rEl == null) continue;
+                    double thisLenFt = 0.0;
+                    try
+                    {
+                        IList<Curve> pathCurves = rEl.GetPath();
+                        if (pathCurves != null)
+                        {
+                            foreach (Curve cv in pathCurves)
+                                if (cv != null) thisLenFt += cv.Length;
+                        }
+                    }
+                    catch { }
+                    if (thisLenFt <= 1e-6)
+                    {
+                        Parameter lp = rEl.get_Parameter(BuiltInParameter.CURVE_ELEM_LENGTH);
+                        if (lp != null && lp.StorageType == StorageType.Double) thisLenFt = lp.AsDouble();
+                    }
+                    stairRailLenFt += thisLenFt;
+                }
+                if (stairRailLenFt > 1e-6) totalLenMm = RevitHelpers.ToMM(stairRailLenFt);
+            }
             if (committedRail && aliveRails.Count > 0) RecordCommittedBatch(doc, batchId, aliveRails);
             railWarns.AddRange(pre.Warnings);
             var railOut = new Dictionary<string, object>
@@ -1600,6 +1632,7 @@ namespace Revit2018Bridge
                 { "level", lv.Name },
                 { "created_count", aliveRooms },
                 { "failed_count", failedRooms.Count },
+                { "succeeded_ids", aliveRoomIds.Select(x => x.IntegerValue).ToList() },
                 { "tags_created", tagsCreated },
                 { "rooms", roomsOut },
                 { "failed_rooms", failedRooms },
@@ -1710,7 +1743,7 @@ namespace Revit2018Bridge
                     BuiltInParameter.HOST_VOLUME_COMPUTED
                 };
             }
-            else
+            else if (catKey == "doors" || catKey == "door" || catKey == "门")
             {
                 bic = BuiltInCategory.OST_Doors;
                 defaultName = "门明细表";
@@ -1724,6 +1757,15 @@ namespace Revit2018Bridge
                     BuiltInParameter.FAMILY_WIDTH_PARAM,
                     BuiltInParameter.FAMILY_HEIGHT_PARAM,
                     BuiltInParameter.SCHEDULE_LEVEL_PARAM
+                };
+            }
+            else
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "committed", false },
+                    { "error", "Unsupported schedule category '" + catKey + "'. Allowed: doors, windows, rooms, walls, columns, beams, foundations." }
                 };
             }
 
@@ -1802,8 +1844,19 @@ namespace Revit2018Bridge
             bool schedCommitted = (schedTxStatus == TransactionStatus.Committed && vs != null && doc.GetElement(vs.Id) != null);
             var rows = new List<object>();
             int dataRowCount = 0;
+            int scheduledElemCount = 0;
             if (schedCommitted)
             {
+                // Ground-truth scheduled element count directly from Revit's ViewSchedule collector (zero fragile text heuristics!)
+                try
+                {
+                    scheduledElemCount = new FilteredElementCollector(doc, vs.Id).WhereElementIsNotElementType().GetElementCount();
+                }
+                catch
+                {
+                    scheduledElemCount = new FilteredElementCollector(doc).OfCategory(bic).WhereElementIsNotElementType().GetElementCount();
+                }
+
                 TableSectionData body = vs.GetTableData().GetSectionData(SectionType.Body);
                 ScheduleDefinition sdef = vs.Definition;
                 if (body != null)
@@ -1825,30 +1878,25 @@ namespace Revit2018Bridge
                             if (rows.Count < 60) rows.Add(rowVals);
                         }
                     }
-                    // Locale-independent data row count: exclude header row (first non-empty when ShowHeaders)
-                    // and grand-total row (last non-empty when ShowGrandTotal, regardless of Revit UI language!)
-                    int startIdx = (sdef != null && sdef.ShowHeaders && allNonEmptyRows.Count > 0) ? 1 : 0;
-                    int endExclusive = allNonEmptyRows.Count;
-                    if (sdef != null && sdef.ShowGrandTotal && endExclusive > startIdx)
+                    if (scheduledElemCount == 0)
                     {
-                        List<string> lastRow = allNonEmptyRows[endExclusive - 1];
-                        string gtTitle = (sdef.GrandTotalTitle ?? "").Trim();
-                        bool looksGrandTotal = (!string.IsNullOrEmpty(gtTitle) && lastRow.Any(s => s.IndexOf(gtTitle, StringComparison.OrdinalIgnoreCase) >= 0))
-                            || lastRow.Any(s =>
-                                s.IndexOf("总计", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                s.IndexOf("Grand total", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                s.IndexOf("Total", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                s.IndexOf("合計", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                s.IndexOf("Gesamt", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                Regex.IsMatch(s.Trim(), @"[:：]\s*\d+$"));
-                        if (looksGrandTotal) endExclusive--;
+                        dataRowCount = 0;
                     }
-                    dataRowCount = Math.Max(0, endExclusive - startIdx);
+                    else
+                    {
+                        int headerRows = (sdef != null && sdef.ShowHeaders && allNonEmptyRows.Count > 0) ? 1 : 0;
+                        int grandTotalRows = (sdef != null && sdef.ShowGrandTotal && allNonEmptyRows.Count > headerRows + 1) ? 1 : 0;
+                        dataRowCount = Math.Max(1, allNonEmptyRows.Count - headerRows - grandTotalRows);
+                    }
+                }
+                else
+                {
+                    dataRowCount = scheduledElemCount > 0 ? 1 : 0;
                 }
             }
 
             int elemCount = new FilteredElementCollector(doc).OfCategory(bic).WhereElementIsNotElementType().GetElementCount();
-            bool isEmpty = (dataRowCount == 0);
+            bool isEmpty = (scheduledElemCount == 0);
             bool deleteIfEmpty = GetBool(payload, "delete_if_empty", false);
             bool deletedEmpty = false;
             var emptyHints = new List<string>();
@@ -1858,7 +1906,7 @@ namespace Revit2018Bridge
                 string extra = "";
                 if (bic == BuiltInCategory.OST_Doors || bic == BuiltInCategory.OST_Windows)
                     extra = "（请检查是否误用常规模型 OST_GenericModel 代替了原生门窗族！）";
-                emptyHints.Add(string.Format("当前明细表无有效数据行（类别 '{0}' 实例数={1}，数据行={2}）{3}。", catKey, elemCount, dataRowCount, extra));
+                emptyHints.Add(string.Format("当前明细表无有效数据行（类别 '{0}' 文档实例数={1}，入表实例数={2}）{3}。", catKey, elemCount, scheduledElemCount, extra));
                 if (deleteIfEmpty)
                 {
                     ElementId vsId = vs.Id;
@@ -1884,13 +1932,15 @@ namespace Revit2018Bridge
             return new Dictionary<string, object>
             {
                 { "ok", schedCommitted && allErrors.Count == 0 && (!deleteIfEmpty || !isEmpty || deletedEmpty) },
-                { "committed", schedCommitted && !deletedEmpty },
+                { "committed", schedCommitted },
+                { "schedule_kept", schedCommitted && !deletedEmpty },
                 { "tx_status", schedTxStatus.ToString() },
                 { "batch_id", schedBatchId },
                 { "schedule_id", (schedCommitted && !deletedEmpty) ? vs.Id.IntegerValue : -1 },
                 { "schedule_name", (schedCommitted && !deletedEmpty) ? vs.Name : null },
                 { "category", catKey },
                 { "element_count", elemCount },
+                { "scheduled_element_count", scheduledElemCount },
                 { "data_row_count", dataRowCount },
                 { "is_empty", isEmpty },
                 { "deleted_empty", deletedEmpty },
@@ -1927,33 +1977,73 @@ namespace Revit2018Bridge
             bool stealViewports = GetBool(payload, "steal_viewports", false);
             bool allowProjectInfo = GetBool(payload, "allow_project_info", false);
             bool allowPartial = GetBool(payload, "allow_partial", false);
+            bool allowNoTitleblock = GetBool(payload, "allow_no_titleblock", false);
             Dictionary<string, object> tbParams = payload.ContainsKey("titleblock_params") && payload["titleblock_params"] is Dictionary<string, object>
                 ? (Dictionary<string, object>)payload["titleblock_params"]
                 : null;
 
+            var skipped = new List<string>();
             var reqViews = new List<Dictionary<string, object>>();
-            if (payload.ContainsKey("views") && payload["views"] is IEnumerable)
+            int totalRequestedViews = 0;
+            if (payload.ContainsKey("views") && payload["views"] != null)
             {
+                if (!(payload["views"] is IEnumerable) || payload["views"] is string)
+                    return new Dictionary<string, object> { { "ok", false }, { "committed", false }, { "error", "views must be an array of view names or {view_name, view_id, view_type, scale} objects." } };
+                int vIdx = 0;
                 foreach (object item in (IEnumerable)payload["views"])
                 {
-                    if (item is string) reqViews.Add(new Dictionary<string, object> { { "view_name", item.ToString() } });
-                    else if (item is Dictionary<string, object>) reqViews.Add((Dictionary<string, object>)item);
+                    totalRequestedViews++;
+                    if (item is string)
+                    {
+                        string sv = item.ToString().Trim();
+                        if (string.IsNullOrEmpty(sv))
+                            skipped.Add("views[" + vIdx + "] is an empty string.");
+                        else
+                            reqViews.Add(new Dictionary<string, object> { { "view_name", sv } });
+                    }
+                    else if (item is Dictionary<string, object>)
+                    {
+                        var vd = (Dictionary<string, object>)item;
+                        string vn0 = GetString(vd, "view_name", null);
+                        int vid0 = GetInt(vd, "view_id", -1);
+                        if (string.IsNullOrWhiteSpace(vn0) && vid0 <= 0)
+                            skipped.Add("views[" + vIdx + "] object has neither view_name nor positive view_id.");
+                        else
+                            reqViews.Add(vd);
+                    }
+                    else
+                    {
+                        skipped.Add("views[" + vIdx + "] is malformed (expected string or object, got " + (item == null ? "null" : item.GetType().Name) + ").");
+                    }
+                    vIdx++;
                 }
             }
             var reqScheds = new List<string>();
-            if (payload.ContainsKey("schedules") && payload["schedules"] is IEnumerable)
+            int totalRequestedScheds = 0;
+            if (payload.ContainsKey("schedules") && payload["schedules"] != null)
             {
+                if (!(payload["schedules"] is IEnumerable) || payload["schedules"] is string)
+                    return new Dictionary<string, object> { { "ok", false }, { "committed", false }, { "error", "schedules must be an array of schedule names." } };
+                int sIdx = 0;
                 foreach (object item in (IEnumerable)payload["schedules"])
-                    if (item != null && !string.IsNullOrWhiteSpace(item.ToString())) reqScheds.Add(item.ToString().Trim());
+                {
+                    totalRequestedScheds++;
+                    if (item is string && !string.IsNullOrWhiteSpace(item.ToString()))
+                        reqScheds.Add(item.ToString().Trim());
+                    else
+                        skipped.Add("schedules[" + sIdx + "] is empty or malformed.");
+                    sIdx++;
+                }
             }
 
             ViewSheet sheet = null;
             string tbUsed = "(none)";
+            bool tbSizeMatched = false;
             var placedViews = new List<object>();
             var placedScheds = new List<object>();
-            var skipped = new List<string>();
             var projectInfoUpdated = new List<string>();
             var tbTypeUpdated = new List<string>();
+            var sheetWarns = new List<string>();
             string abortError = null;
             string finalNum = sheetNum;
 
@@ -1963,21 +2053,44 @@ namespace Revit2018Bridge
             {
                 var allTbs = new FilteredElementCollector(doc).OfCategory(BuiltInCategory.OST_TitleBlocks)
                     .OfClass(typeof(FamilySymbol)).Cast<FamilySymbol>().ToList();
-                FamilySymbol tbSym = allTbs.FirstOrDefault(s => s.FamilyName.IndexOf(paperSize, StringComparison.OrdinalIgnoreCase) >= 0 || s.Name.IndexOf(paperSize, StringComparison.OrdinalIgnoreCase) >= 0);
+                // Token-boundary match so "A1" NEVER matches "A10" or "AA1"!
+                Regex paperRe = new Regex(@"(?<![A-Za-z0-9])" + Regex.Escape(paperSize) + @"(?![A-Za-z0-9])", RegexOptions.IgnoreCase);
+                FamilySymbol tbSym = allTbs.FirstOrDefault(s => paperRe.IsMatch(s.FamilyName ?? "") || paperRe.IsMatch(s.Name ?? ""));
+                if (tbSym != null) tbSizeMatched = true;
 
                 if (tbSym == null && !string.IsNullOrEmpty(tbRfa) && File.Exists(tbRfa))
                 {
                     Family fam = RevitHelpers.SafeLoadFamily(doc, tbRfa, null, false);
                     if (fam != null)
                     {
+                        var loadedTbs = new List<FamilySymbol>();
                         foreach (ElementId sid in fam.GetFamilySymbolIds())
                         {
-                            tbSym = doc.GetElement(sid) as FamilySymbol;
-                            if (tbSym != null) break;
+                            FamilySymbol cand = doc.GetElement(sid) as FamilySymbol;
+                            if (cand != null) loadedTbs.Add(cand);
                         }
+                        tbSym = loadedTbs.FirstOrDefault(s => paperRe.IsMatch(s.FamilyName ?? "") || paperRe.IsMatch(s.Name ?? "")) ?? loadedTbs.FirstOrDefault();
+                        if (tbSym != null) tbSizeMatched = paperRe.IsMatch(tbSym.FamilyName ?? "") || paperRe.IsMatch(tbSym.Name ?? "");
                     }
                 }
-                if (tbSym == null) tbSym = allTbs.FirstOrDefault();
+                if (tbSym == null && allTbs.Count > 0)
+                {
+                    bool explicitPaperSize = payload.ContainsKey("paper_size") && payload["paper_size"] != null;
+                    if (explicitPaperSize && !allowPartial)
+                    {
+                        abortError = string.Format("No TitleBlock matching paper_size '{0}' found (available: {1}). Load matching TitleBlock .rfa or pass allow_partial=true to fall back.",
+                            paperSize, string.Join(", ", allTbs.Select(s => s.FamilyName + "::" + s.Name)));
+                    }
+                    else
+                    {
+                        tbSym = allTbs.FirstOrDefault();
+                        sheetWarns.Add(string.Format("No TitleBlock matched paper_size '{0}'; fell back to '{1} :: {2}'.", paperSize, tbSym.FamilyName, tbSym.Name));
+                    }
+                }
+                if (string.IsNullOrEmpty(abortError) && tbSym == null && !allowNoTitleblock)
+                {
+                    abortError = "No TitleBlock family is loaded in document (refusing to silently create a borderless sheet without allow_no_titleblock=true).";
+                }
                 if (tbSym != null && !tbSym.IsActive) { tbSym.Activate(); doc.Regenerate(); }
 
                 ElementId tbId = tbSym != null ? tbSym.Id : ElementId.InvalidElementId;
@@ -2038,86 +2151,86 @@ namespace Revit2018Bridge
                         double minY = RevitHelpers.MM(30.0), maxY = RevitHelpers.MM(565.0);
                         Element tbInst = new FilteredElementCollector(doc, sheet.Id).OfCategory(BuiltInCategory.OST_TitleBlocks).WhereElementIsNotElementType().FirstOrDefault();
 
-                        // Hit-and-stop precedence: sheet -> tbInst -> tbSym (type) -> ProjectInformation (ONLY with allow_project_info=true!)
+                        // Strict hit-and-stop precedence: sheet -> tbInst -> tbSym (type) -> ProjectInformation (ONLY with allow_project_info=true!)
+                        // Once a key exists on a higher-precedence target (even if read-only), STOP immediately instead of falling through to shared targets!
                         if (tbParams != null && tbParams.Count > 0)
                         {
                             ProjectInfo pInfo = doc.ProjectInformation;
                             foreach (var kv in tbParams)
                             {
                                 string val = kv.Value == null ? "" : kv.Value.ToString();
-                                bool setOk = false;
-                                bool sheetReadOnlyHit = false;
 
                                 Parameter sp = sheet.LookupParameter(kv.Key);
                                 if (sp != null)
                                 {
                                     if (!sp.IsReadOnly && sp.StorageType == StorageType.String)
                                     {
-                                        try { if (sp.Set(val)) setOk = true; } catch { }
+                                        bool okS = false;
+                                        try { okS = sp.Set(val); } catch { }
+                                        if (!okS) skipped.Add("Failed to set sheet parameter: " + kv.Key);
                                     }
-                                    else if (sp.IsReadOnly)
+                                    else
                                     {
-                                        sheetReadOnlyHit = true;
+                                        skipped.Add("titleblock_param read-only or non-string on sheet (stopped before falling through): " + kv.Key);
                                     }
+                                    continue;
                                 }
 
-                                if (!setOk && tbInst != null)
+                                Parameter tp = tbInst != null ? tbInst.LookupParameter(kv.Key) : null;
+                                if (tp != null)
                                 {
-                                    Parameter tp = tbInst.LookupParameter(kv.Key);
-                                    if (tp != null && !tp.IsReadOnly && tp.StorageType == StorageType.String)
+                                    if (!tp.IsReadOnly && tp.StorageType == StorageType.String)
                                     {
-                                        try { if (tp.Set(val)) setOk = true; } catch { }
+                                        bool okT = false;
+                                        try { okT = tp.Set(val); } catch { }
+                                        if (!okT) skipped.Add("Failed to set TitleBlock instance parameter: " + kv.Key);
                                     }
+                                    else
+                                    {
+                                        skipped.Add("titleblock_param read-only or non-string on TitleBlock instance (stopped before falling through): " + kv.Key);
+                                    }
+                                    continue;
                                 }
 
-                                if (!setOk && tbSym != null)
+                                Parameter symP = tbSym != null ? tbSym.LookupParameter(kv.Key) : null;
+                                if (symP != null)
                                 {
-                                    Parameter symP = tbSym.LookupParameter(kv.Key);
-                                    if (symP != null && !symP.IsReadOnly && symP.StorageType == StorageType.String)
+                                    if (!symP.IsReadOnly && symP.StorageType == StorageType.String)
                                     {
-                                        try
-                                        {
-                                            if (symP.Set(val))
-                                            {
-                                                setOk = true;
-                                                tbTypeUpdated.Add(kv.Key);
-                                            }
-                                        }
-                                        catch { }
+                                        bool okSym = false;
+                                        try { okSym = symP.Set(val); } catch { }
+                                        if (okSym) tbTypeUpdated.Add(kv.Key);
+                                        else skipped.Add("Failed to set TitleBlock type parameter: " + kv.Key);
                                     }
+                                    else
+                                    {
+                                        skipped.Add("titleblock_param read-only or non-string on TitleBlock type (stopped before falling through): " + kv.Key);
+                                    }
+                                    continue;
                                 }
 
-                                if (!setOk && pInfo != null)
+                                Parameter piP = pInfo != null ? pInfo.LookupParameter(kv.Key) : null;
+                                if (piP != null)
                                 {
-                                    Parameter piP = pInfo.LookupParameter(kv.Key);
-                                    if (piP != null && !piP.IsReadOnly && piP.StorageType == StorageType.String)
+                                    if (piP.IsReadOnly || piP.StorageType != StorageType.String)
                                     {
-                                        if (allowProjectInfo)
-                                        {
-                                            try
-                                            {
-                                                if (piP.Set(val))
-                                                {
-                                                    setOk = true;
-                                                    projectInfoUpdated.Add(kv.Key);
-                                                }
-                                            }
-                                            catch { }
-                                        }
-                                        else
-                                        {
-                                            skipped.Add(string.Format("titleblock_param '{0}' is a document-wide ProjectInformation parameter (refusing to overwrite project-wide info without allow_project_info=true).", kv.Key));
-                                            continue;
-                                        }
+                                        skipped.Add("titleblock_param read-only or non-string on ProjectInformation: " + kv.Key);
                                     }
+                                    else if (!allowProjectInfo)
+                                    {
+                                        skipped.Add(string.Format("titleblock_param '{0}' is a document-wide ProjectInformation parameter (refusing to overwrite project-wide info without allow_project_info=true).", kv.Key));
+                                    }
+                                    else
+                                    {
+                                        bool okPi = false;
+                                        try { okPi = piP.Set(val); } catch { }
+                                        if (okPi) projectInfoUpdated.Add(kv.Key);
+                                        else skipped.Add("Failed to set ProjectInformation parameter: " + kv.Key);
+                                    }
+                                    continue;
                                 }
 
-                                if (!setOk)
-                                {
-                                    skipped.Add(sheetReadOnlyHit
-                                        ? ("titleblock_param read-only on sheet: " + kv.Key)
-                                        : ("titleblock_param not writable/found on sheet/titleblock: " + kv.Key));
-                                }
+                                skipped.Add("titleblock_param not found on sheet/titleblock/ProjectInformation: " + kv.Key);
                             }
                             doc.Regenerate();
                         }
@@ -2348,7 +2461,7 @@ namespace Revit2018Bridge
                             }
                         }
 
-                        bool preAllPlaced = (placedViews.Count == reqViews.Count) && (placedScheds.Count == reqScheds.Count) && (skipped.Count == 0);
+                        bool preAllPlaced = (placedViews.Count == totalRequestedViews) && (placedScheds.Count == totalRequestedScheds) && (skipped.Count == 0);
                         if (!preAllPlaced && !allowPartial)
                         {
                             abortError = "Sheet creation rolled back because some requested views/schedules/titleblock_params failed (pass allow_partial=true to keep partial sheets).";
@@ -2365,8 +2478,9 @@ namespace Revit2018Bridge
 
             bool sheetCommitted = (sheetTxStatus == TransactionStatus.Committed && sheet != null && doc.GetElement(sheet.Id) != null);
             bool numOk = sheetCommitted && (allowRenameOnConflict || string.Equals(sheet.SheetNumber, sheetNum, StringComparison.OrdinalIgnoreCase));
-            bool contentOk = (placedViews.Count == reqViews.Count) && (placedScheds.Count == reqScheds.Count) && (skipped.Count == 0);
-            var allSheetWarns = new List<string>(pre.Warnings);
+            bool contentOk = (placedViews.Count == totalRequestedViews) && (placedScheds.Count == totalRequestedScheds) && (skipped.Count == 0);
+            var allSheetWarns = new List<string>(sheetWarns);
+            allSheetWarns.AddRange(pre.Warnings);
             if (projectInfoUpdated.Count > 0)
                 allSheetWarns.Add("Updated document-wide ProjectInformation fields (shared across all sheets): " + string.Join(", ", projectInfoUpdated));
             if (tbTypeUpdated.Count > 0)
@@ -2397,6 +2511,7 @@ namespace Revit2018Bridge
                 { "sheet_number", sheetCommitted ? sheet.SheetNumber : null },
                 { "sheet_name", sheetCommitted ? sheet.Name : null },
                 { "titleblock", tbUsed },
+                { "titleblock_size_matched", tbSizeMatched },
                 { "placed_views", sheetCommitted ? placedViews : new List<object>() },
                 { "placed_schedules", sheetCommitted ? placedScheds : new List<object>() },
                 { "project_info_updated", projectInfoUpdated },

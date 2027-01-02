@@ -377,10 +377,13 @@ TOOLS = [
                 },
                 "grid_extension_mm": {"type": "number", "default": 3000},
                 "cleanup_default_levels": {"type": "boolean", "default": False},
+                "delete_empty_default_views": {"type": "boolean", "default": False, "description": "Opt-in: allow cleanup_default_levels to also cascade-delete empty unannotated default plan views (标高 1 / Level 1)."},
                 "update_existing_levels": {"type": "boolean", "default": False},
                 "update_existing_grids": {"type": "boolean", "default": False},
                 "stretch_existing_grids": {"type": "boolean", "default": False},
                 "stretch_level_datums": {"type": "boolean", "default": False},
+                "create_plans_for_existing": {"type": "boolean", "default": False},
+                "allow_partial": {"type": "boolean", "default": False},
                 "batch_id": {"type": "string"}
             }
         }
@@ -416,6 +419,7 @@ TOOLS = [
                 "wall_type": {"type": "string"},
                 "height_mm": {"type": "number", "default": 3600},
                 "location_line": {"type": "string", "enum": ["WallCenterline", "CoreCenterline", "FinishFaceExterior", "FinishFaceInterior"], "default": "WallCenterline"},
+                "allow_partial": {"type": "boolean", "default": False},
                 "batch_id": {"type": "string"}
             },
             "required": ["walls"]
@@ -853,6 +857,7 @@ TOOLS = [
                 "steal_viewports": {"type": "boolean", "default": False, "description": "Move views already placed on another sheet onto this sheet."},
                 "allow_project_info": {"type": "boolean", "default": False, "description": "Allow titleblock_params to update document-wide ProjectInformation fields (default false)."},
                 "allow_partial": {"type": "boolean", "default": False, "description": "Keep created sheet even if some requested views/schedules/titleblock_params were skipped (default false: roll back atomically)."},
+                "allow_no_titleblock": {"type": "boolean", "default": False, "description": "Allow creating a borderless sheet when no TitleBlock family is loaded (default false)."},
                 "titleblock_params": {"type": "object", "description": "Optional dict of TitleBlock/Sheet fields to fill (pass allow_project_info=true for ProjectInformation fields)."}
             }
         }
@@ -1148,6 +1153,7 @@ TOOLS = [
                     }
                 },
                 "replace_existing_type": {"type": "boolean", "default": False},
+                "allow_partial": {"type": "boolean", "default": False},
                 "batch_id": {"type": "string"}
             },
             "required": ["quads_mm"]
@@ -1683,14 +1689,31 @@ def validate_tool_args(name, args):
                 errors.append("revit_switch_view 必须提供 view_name 或正整数 view_id。")
 
         elif name == "revit_export_view":
+            views_arg = args.get("views")
             has_target = (
                 bool((args.get("view_name") or "").strip())
                 or (args.get("view_id") is not None and args.get("view_id", 0) > 0)
-                or bool(args.get("views"))
+                or bool(views_arg)
                 or bool((args.get("out_path") or "").strip())
             )
             if not has_target:
                 errors.append("revit_export_view 不能空调用：请提供 view_name、view_id、views 列表或 out_path。")
+            if isinstance(views_arg, list):
+                for vidx, vitem in enumerate(views_arg[:10]):
+                    if isinstance(vitem, str):
+                        if not vitem.strip():
+                            errors.append(f"'views[{vidx}]' 视图名称不能为空字符串。")
+                            break
+                    elif isinstance(vitem, dict):
+                        has_vn = isinstance(vitem.get("view_name"), str) and bool(vitem["view_name"].strip())
+                        vid_val = vitem.get("view_id")
+                        has_vid = isinstance(vid_val, int) and not isinstance(vid_val, bool) and vid_val > 0
+                        if not has_vn and not has_vid:
+                            errors.append(f"'views[{vidx}]' 对象必须提供非空 view_name 或正整数 view_id。")
+                            break
+                    else:
+                        errors.append(f"'views[{vidx}]' 必须是视图名字符串或 {{view_name/view_id}} 对象。")
+                        break
 
         elif name == "revit_read_linked_cad":
             has_dwg = bool((args.get("dwg_path") or "").strip())

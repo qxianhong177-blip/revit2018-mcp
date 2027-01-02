@@ -308,6 +308,11 @@ class TestValidationAndProfiles(unittest.TestCase):
         self.assertIsNotNone(mcp_mod.validate_tool_args("revit_export_view", {
             "views": ["v1", "v2", "v3", "v4", "v5"]
         }))
+        self.assertIsNotNone(mcp_mod.validate_tool_args("revit_export_view", {"views": [""]}))
+        self.assertIsNotNone(mcp_mod.validate_tool_args("revit_export_view", {"views": ["   "]}))
+        self.assertIsNotNone(mcp_mod.validate_tool_args("revit_export_view", {"views": [{}]}))
+        self.assertIsNotNone(mcp_mod.validate_tool_args("revit_export_view", {"views": [{"view_type": "FloorPlan"}]}))
+        self.assertIsNotNone(mcp_mod.validate_tool_args("revit_export_view", {"views": [{"view_id": 0}]}))
         self.assertIsNone(mcp_mod.validate_tool_args("revit_export_view", {
             "views": ["1F", {"view_name": "2F"}, {"view_id": 123}, "3F"]
         }))
@@ -626,13 +631,19 @@ class TestMockBridgeDispatch(unittest.TestCase):
                 env["REVIT_BRIDGE_URL"] = srv.url
                 env["REVIT_BRIDGE_TOKEN"] = tok
 
-                # Subprocess CLI roundtrip across subcommands
+                # Subprocess CLI roundtrip across ALL subcommands
                 for cli_args, expected_route in [
                     (["ping"], "/ping"),
                     (["health"], "/health"),
                     (["spatial"], "/spatial_summary"),
                     (["clash"], "/clash_check"),
                     (["audit"], "/audit_model"),
+                    (["bom", "--out", "C:/mock/bom.csv"], "/export_bom_csv"),
+                    (["rebar", "--category", "beams", "--dry-run"], "/create_rebar"),
+                    (["new_doc", "--path", "C:/mock/new.rvt"], "/new_doc"),
+                    (["open_doc", "--path", "C:/mock/existing.rvt"], "/open_doc"),
+                    (["inspect_rfa", "--path", "C:/mock/win.rfa"], "/inspect_rfa"),
+                    (["load_family", "--path", "C:/mock/win.rfa", "--symbol", "1200x1500"], "/load_family"),
                     (["query", "--level", "1F", "--cats", "Walls"], "/query_elements"),
                     (["delete", "101", "102", "--dry-run"], "/delete_elements"),
                     (["rollback", "--batch", "latest", "--dry-run"], "/rollback_batch"),
@@ -649,6 +660,14 @@ class TestMockBridgeDispatch(unittest.TestCase):
                     self.assertTrue(body["ok"], f"{cli_args} not ok: {body}")
                     if expected_route not in ("/ping", "/health"):
                         self.assertEqual(body["route"], expected_route)
+
+                # Subprocess CLI `doctor --json` outputs valid structured diagnostic JSON
+                p_doc = subprocess.run([sys.executable, os.path.join(SRC_DIR, "revit_cli.py"), "doctor", "--json"],
+                                       capture_output=True, text=True, encoding="utf-8", env=env, timeout=15)
+                doc_json = json.loads(p_doc.stdout)
+                self.assertIn("overall", doc_json)
+                self.assertIn("checks", doc_json)
+                self.assertEqual(doc_json["bridge_url"], srv.url)
 
                 # HTTP 500 even with ok:true MUST exit non-zero in CLI!
                 p_500 = subprocess.run([sys.executable, os.path.join(SRC_DIR, "revit_cli.py"), "batches"],
@@ -859,7 +878,7 @@ class TestClientConfiguratorAndDoctor(unittest.TestCase):
                 by_id_p80 = {c["id"]: c for c in rep_p80["checks"]}
                 self.assertIn(":80)", by_id_p80["bridge_port"]["title"])
 
-                # inspect_client_configs exception is caught cleanly as WARN without crashing doctor
+                # inspect_client_configs exception AND malformed return structures are handled cleanly without crashing
                 orig_inspect = doc_mod.cfg_mod.inspect_client_configs
                 try:
                     def _boom(*a, **kw):
@@ -875,6 +894,26 @@ class TestClientConfiguratorAndDoctor(unittest.TestCase):
                     by_id_err = {c["id"]: c for c in rep_err["checks"]}
                     self.assertEqual(by_id_err["clients"]["status"], "WARN")
                     self.assertIn("simulated unreadable config", by_id_err["clients"]["detail"])
+
+                    for bad_ret in [
+                        "not-a-list",
+                        [123, None],
+                        [{"missing_required_keys": True}],
+                        [{"name": "Cursor", "configured": True, "path": "/tmp/mcp.json", "issues": "non-list-issue"}, 999],
+                    ]:
+                        doc_mod.cfg_mod.inspect_client_configs = lambda *a, _r=bad_ret, **kw: _r
+                        rep_mal = doc_mod.run_diagnostics(
+                            base_url="http://127.0.0.1:notaport",
+                            expected_mcp_py=os.path.join(SRC_DIR, "revit2018_mcp.py"),
+                            local_appdata=local_app,
+                            appdata=roam_app,
+                            home=tmp,
+                        )
+                        by_id_mal = {c["id"]: c for c in rep_mal["checks"]}
+                        self.assertEqual(by_id_mal["clients"]["status"], "WARN")
+                        # format_report_text must also render without raising!
+                        rendered = doc_mod.format_report_text(rep_mal)
+                        self.assertIn("Revit 2018 Bridge MCP Doctor", rendered)
                 finally:
                     doc_mod.cfg_mod.inspect_client_configs = orig_inspect
             finally:

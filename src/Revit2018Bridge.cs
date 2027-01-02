@@ -9,7 +9,9 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using Microsoft.Win32.SafeHandles;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -153,6 +155,141 @@ namespace Revit2018Bridge
             return false;
         }
 
+        public static bool TryParseStrictInt(object val, out int res)
+        {
+            res = 0;
+            if (val == null || val is bool) return false;
+            if (val is int) { res = (int)val; return true; }
+            if (val is long)
+            {
+                long l = (long)val;
+                if (l < int.MinValue || l > int.MaxValue) return false;
+                res = (int)l;
+                return true;
+            }
+            if (val is double)
+            {
+                double d = (double)val;
+                if (double.IsNaN(d) || double.IsInfinity(d) || Math.Abs(d - Math.Truncate(d)) > 1e-9 || d < int.MinValue || d > int.MaxValue) return false;
+                res = (int)Math.Truncate(d);
+                return true;
+            }
+            if (val is float)
+            {
+                float f = (float)val;
+                if (float.IsNaN(f) || float.IsInfinity(f) || Math.Abs(f - Math.Truncate(f)) > 1e-6f) return false;
+                res = (int)Math.Truncate(f);
+                return true;
+            }
+            if (val is decimal)
+            {
+                decimal m = (decimal)val;
+                if (m != Math.Truncate(m) || m < int.MinValue || m > int.MaxValue) return false;
+                res = (int)m;
+                return true;
+            }
+            string s = val.ToString().Trim();
+            if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out res)) return true;
+            return false;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFinalPathNameByHandleW(SafeFileHandle hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);
+
+        public static string TryGetCanonicalPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return "";
+            string full;
+            try { full = Path.GetFullPath(path); }
+            catch { full = path; }
+            try
+            {
+                if (File.Exists(full))
+                {
+                    using (var fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    {
+                        var sb = new StringBuilder(1024);
+                        uint len = GetFinalPathNameByHandleW(fs.SafeFileHandle, sb, (uint)sb.Capacity, 0);
+                        if (len > 0 && len < (uint)sb.Capacity)
+                        {
+                            string canon = sb.ToString();
+                            if (canon.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+                                canon = @"\\" + canon.Substring(8);
+                            else if (canon.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase))
+                                canon = canon.Substring(4);
+                            return canon;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return full;
+        }
+
+        public static bool TryDismissModalDialogSafely(DialogBoxShowingEventArgs e, out string note)
+        {
+            string dlgId = (e != null && !string.IsNullOrEmpty(e.DialogId)) ? e.DialogId : "(unknown_dialog)";
+            string dlgMsg = "";
+            TaskDialogShowingEventArgs td = e as TaskDialogShowingEventArgs;
+            if (td != null && !string.IsNullOrEmpty(td.Message)) dlgMsg = " — " + td.Message;
+            MessageBoxShowingEventArgs mb = e as MessageBoxShowingEventArgs;
+
+            // Detect destructive prompts so we NEVER confirm them with Ok/Yes!
+            string combined = (dlgId + " " + dlgMsg).ToLowerInvariant();
+            bool looksDestructive = combined.Contains("delete") || combined.Contains("remove") || combined.Contains("overwrite")
+                || combined.Contains("discard") || combined.Contains("purge") || combined.Contains("lose")
+                || combined.Contains("删除") || combined.Contains("覆盖") || combined.Contains("放弃") || combined.Contains("丢失");
+
+            var tryResults = new List<int>();
+            if (td != null)
+            {
+                // Always prefer non-destructive Cancel / No / Close first!
+                tryResults.Add((int)TaskDialogResult.Cancel);
+                tryResults.Add((int)TaskDialogResult.No);
+                tryResults.Add((int)TaskDialogResult.Close);
+                // Only fall back to Ok on strictly non-cancellable, non-destructive informational dialogs
+                if (!e.Cancellable && !looksDestructive)
+                    tryResults.Add((int)TaskDialogResult.Ok);
+            }
+            else if (mb != null)
+            {
+                // Win32 MessageBox IDs: 2=IDCANCEL, 7=IDNO, 1=IDOK
+                tryResults.Add(2);
+                tryResults.Add(7);
+                if (!e.Cancellable && !looksDestructive)
+                    tryResults.Add(1);
+            }
+            else
+            {
+                tryResults.Add((int)TaskDialogResult.Cancel);
+                tryResults.Add((int)TaskDialogResult.No);
+                tryResults.Add((int)TaskDialogResult.Close);
+                if (!e.Cancellable && !looksDestructive)
+                    tryResults.Add(1);
+            }
+
+            string lastErr = null;
+            for (int ri = 0; ri < tryResults.Count; ri++)
+            {
+                try
+                {
+                    if (e.OverrideResult(tryResults[ri]))
+                    {
+                        note = string.Format("Auto-dismissed Revit modal dialog [{0}] (result={1}, cancellable={2}, destructive_guard={3}){4}",
+                            dlgId, tryResults[ri], e.Cancellable, looksDestructive, dlgMsg);
+                        return true;
+                    }
+                }
+                catch (Exception exDlg)
+                {
+                    lastErr = exDlg.Message;
+                }
+            }
+            note = string.Format("Revit modal dialog [{0}] could not be safely dismissed without destructive confirmation (cancellable={1}, destructive_guard={2}{3}){4}",
+                dlgId, e.Cancellable, looksDestructive, lastErr != null ? (", err=" + lastErr) : "", dlgMsg);
+            return false;
+        }
+
         public static bool IsSymbolInUse(Document doc, ElementId symbolId)
         {
             if (doc == null || symbolId == null || symbolId == ElementId.InvalidElementId) return false;
@@ -171,13 +308,22 @@ namespace Revit2018Bridge
                 return false;
             }
             string fullTarget = Path.GetFullPath(path);
+            string canonTarget = TryGetCanonicalPath(fullTarget);
+
+            // Snapshot ALL currently open Document handles BEFORE opening (defends against symlinks, junctions, SUBST, 8.3 & UNC aliases!)
+            var beforeDocs = new List<Document>();
             foreach (Document openDoc in uiapp.Application.Documents)
             {
-                if (openDoc != null && !string.IsNullOrEmpty(openDoc.PathName))
+                if (openDoc == null) continue;
+                beforeDocs.Add(openDoc);
+                if (!string.IsNullOrEmpty(openDoc.PathName))
                 {
                     try
                     {
-                        if (string.Equals(Path.GetFullPath(openDoc.PathName), fullTarget, StringComparison.OrdinalIgnoreCase))
+                        string openFull = Path.GetFullPath(openDoc.PathName);
+                        string openCanon = TryGetCanonicalPath(openFull);
+                        if (string.Equals(openFull, fullTarget, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(openCanon, canonTarget, StringComparison.OrdinalIgnoreCase))
                         {
                             openedDoc = openDoc;
                             openedByUs = false;
@@ -189,26 +335,40 @@ namespace Revit2018Bridge
             }
             try
             {
-                ModelPath mp = ModelPathUtils.ConvertUserVisiblePathToModelPath(fullTarget);
+                ModelPath mp = ModelPathUtils.ConvertUserVisiblePathToModelPath(canonTarget);
                 OpenOptions opts = new OpenOptions();
                 opts.Audit = false;
                 if (isRvt)
                 {
+                    // NEVER swallow BasicFileInfo failures — could accidentally open a workshared Central file attached!
+                    BasicFileInfo bfi;
                     try
                     {
-                        BasicFileInfo bfi = BasicFileInfo.Extract(fullTarget);
-                        if (bfi != null && bfi.IsWorkshared)
-                            opts.DetachFromCentralOption = DetachFromCentralOption.DetachAndPreserveWorksets;
+                        bfi = BasicFileInfo.Extract(canonTarget);
                     }
-                    catch { }
+                    catch (Exception exBfi)
+                    {
+                        error = "Refusing to open RVT read-only because BasicFileInfo.Extract failed (cannot verify worksharing/detach safety): " + exBfi.Message;
+                        return false;
+                    }
+                    if (bfi == null)
+                    {
+                        error = "Refusing to open RVT read-only because BasicFileInfo.Extract returned null (cannot verify worksharing/detach safety).";
+                        return false;
+                    }
+                    if (bfi.IsWorkshared)
+                        opts.DetachFromCentralOption = DetachFromCentralOption.DetachAndPreserveWorksets;
                 }
                 openedDoc = uiapp.Application.OpenDocumentFile(mp, opts);
                 if (openedDoc == null)
                 {
-                    error = "Revit returned null when opening document: " + fullTarget;
+                    error = "Revit returned null when opening document: " + canonTarget;
                     return false;
                 }
-                openedByUs = true;
+                // Final identity check: if Revit returned a Document already open via any alias, NEVER mark openedByUs=true!
+                Document docRef = openedDoc;
+                bool wasAlreadyOpen = beforeDocs.Any(d => d != null && d.Equals(docRef));
+                openedByUs = !wasAlreadyOpen;
                 return true;
             }
             catch (Exception ex)
@@ -372,11 +532,15 @@ namespace Revit2018Bridge
             return null;
         }
 
-        public static FamilySymbol DupOrGet(Document doc, int baseSymbolId, string newName)
+        /// <summary>
+        /// Non-mutating lookup/duplication ONLY for callers that will NOT modify parameters on the returned symbol.
+        /// Returns null if baseSymbolId does not exist or Duplicate() fails (never falls back to baseSym on duplicate failure).
+        /// </summary>
+        public static FamilySymbol GetOrDupReadOnly(Document doc, int baseSymbolId, string newName)
         {
             var baseSym = doc.GetElement(new ElementId(baseSymbolId)) as FamilySymbol;
             if (baseSym == null) return null;
-            if (string.IsNullOrEmpty(newName) || baseSym.Name == newName)
+            if (string.IsNullOrEmpty(newName) || string.Equals(baseSym.Name, newName, StringComparison.OrdinalIgnoreCase))
             {
                 if (!baseSym.IsActive) baseSym.Activate();
                 return baseSym;
@@ -384,7 +548,7 @@ namespace Revit2018Bridge
             foreach (ElementId sid in baseSym.Family.GetFamilySymbolIds())
             {
                 var s = doc.GetElement(sid) as FamilySymbol;
-                if (s != null && s.Name == newName)
+                if (s != null && string.Equals(s.Name, newName, StringComparison.OrdinalIgnoreCase))
                 {
                     if (!s.IsActive) s.Activate();
                     return s;
@@ -393,6 +557,19 @@ namespace Revit2018Bridge
             var ns = baseSym.Duplicate(newName) as FamilySymbol;
             if (ns != null && !ns.IsActive) ns.Activate();
             return ns;
+        }
+
+        /// <summary>
+        /// Safe duplicate-or-get for editing: NEVER returns an in-use shared FamilySymbol.
+        /// If the target symbol name is already used by existing instances in the document, duplicates to a unique name.
+        /// </summary>
+        public static FamilySymbol DupOrGet(Document doc, int baseSymbolId, string newName)
+        {
+            var baseSym = doc.GetElement(new ElementId(baseSymbolId)) as FamilySymbol;
+            if (baseSym == null) return null;
+            string wantName = string.IsNullOrWhiteSpace(newName) ? (baseSym.Name + "_edit") : newName.Trim();
+            bool createdNew;
+            return DupOrGetForEdit(doc, baseSymbolId, wantName, null, out createdNew);
         }
 
         public static FamilySymbol DupOrGetForEdit(Document doc, int baseSymbolId, string desiredName, Func<FamilySymbol, bool> matchesDesired, out bool createdNew)
@@ -864,12 +1041,59 @@ namespace Revit2018Bridge
                 if (!job.TryBeginExecute()) continue;
                 var sw = Stopwatch.StartNew();
                 Document doc = (uiapp != null && uiapp.ActiveUIDocument != null) ? uiapp.ActiveUIDocument.Document : null;
+                bool docCommittedDuringJob = false;
+                var globalDlgWarnings = new List<string>();
+                bool isExecRoute = string.Equals(job.Route, "/exec", StringComparison.OrdinalIgnoreCase);
+
+                EventHandler<DocumentChangedEventArgs> commitTracker = (s, e) => { docCommittedDuringJob = true; };
+                EventHandler<DialogBoxShowingEventArgs> globalShield = (s, e) =>
+                {
+                    string note;
+                    RevitHelpers.TryDismissModalDialogSafely(e, out note);
+                    globalDlgWarnings.Add(note);
+                };
+
+                bool commitSub = false;
+                bool dlgSub = false;
                 try
                 {
+                    if (uiapp != null && uiapp.Application != null)
+                    {
+                        uiapp.Application.DocumentChanged += commitTracker;
+                        commitSub = true;
+                    }
+                    // Apply non-destructive modal dialog shield across ALL routes (exec installs its own per-call shield)
+                    if (uiapp != null && !isExecRoute)
+                    {
+                        uiapp.DialogBoxShowing += globalShield;
+                        dlgSub = true;
+                    }
+
                     job.Result = Dispatch(uiapp, job.Route, job.Payload ?? new Dictionary<string, object>());
                     if (job.Result == null) job.Result = new Dictionary<string, object>();
+                    if (globalDlgWarnings.Count > 0)
+                    {
+                        object existingW;
+                        if (job.Result.TryGetValue("warnings", out existingW) && existingW is List<string>)
+                            ((List<string>)existingW).AddRange(globalDlgWarnings);
+                        else
+                            job.Result["dialog_warnings"] = globalDlgWarnings;
+                    }
                     EnrichErrorResult(doc, job.Route, job.Result);
                     job.Result["duration_ms"] = Math.Round(sw.Elapsed.TotalMilliseconds, 1);
+                }
+                catch (ArgumentException aex)
+                {
+                    job.StatusCode = 400;
+                    job.Result = new Dictionary<string, object>
+                    {
+                        { "ok", false },
+                        { "committed", docCommittedDuringJob },
+                        { "error", aex.Message },
+                        { "duration_ms", Math.Round(sw.Elapsed.TotalMilliseconds, 1) }
+                    };
+                    if (globalDlgWarnings.Count > 0) job.Result["warnings"] = globalDlgWarnings;
+                    EnrichErrorResult(doc, job.Route, job.Result);
                 }
                 catch (Exception ex)
                 {
@@ -877,14 +1101,18 @@ namespace Revit2018Bridge
                     job.Result = new Dictionary<string, object>
                     {
                         { "ok", false },
+                        { "committed", docCommittedDuringJob },
                         { "error", ex.Message },
                         { "traceback", ex.ToString() },
                         { "duration_ms", Math.Round(sw.Elapsed.TotalMilliseconds, 1) }
                     };
+                    if (globalDlgWarnings.Count > 0) job.Result["warnings"] = globalDlgWarnings;
                     EnrichErrorResult(doc, job.Route, job.Result);
                 }
                 finally
                 {
+                    if (dlgSub) { try { uiapp.DialogBoxShowing -= globalShield; } catch { } }
+                    if (commitSub) { try { uiapp.Application.DocumentChanged -= commitTracker; } catch { } }
                     try { job.Done.Set(); } catch { }
                     job.ReleaseDone();
                 }
@@ -1506,12 +1734,12 @@ namespace Revit2018Bridge
                 }
                 else
                 {
-                    sym = RevitHelpers.DupOrGet(doc, symId, newTypeName);
+                    sym = RevitHelpers.GetOrDupReadOnly(doc, symId, newTypeName);
                 }
                 if (sym == null)
                 {
                     tx.RollBack();
-                    return new Dictionary<string, object> { { "ok", false }, { "committed", false }, { "error", "Symbol not found: " + symId } };
+                    return new Dictionary<string, object> { { "ok", false }, { "committed", false }, { "error", "Failed to resolve or duplicate FamilySymbol for symbol_id: " + symId } };
                 }
 
                 foreach (var kv in parsedParamsMm)
@@ -1556,13 +1784,15 @@ namespace Revit2018Bridge
                     if (pe != null && !pe.IsReadOnly) pe.Set(RevitHelpers.MM(elevMm));
                 }
 
-                if (payload.ContainsKey("facing") && payload["facing"] is System.Collections.IEnumerable)
+                if (payload.ContainsKey("facing") && payload["facing"] is System.Collections.IEnumerable && !(payload["facing"] is string))
                 {
                     var arr = new List<double>();
                     foreach (var x in (System.Collections.IEnumerable)payload["facing"])
                     {
                         double v;
-                        if (RevitHelpers.TryParseFiniteDouble(x, out v)) arr.Add(v);
+                        if (!RevitHelpers.TryParseFiniteDouble(x, out v))
+                            throw new ArgumentException("Invalid non-finite number inside 'facing' array: '" + (x == null ? "null" : x.ToString()) + "'");
+                        arr.Add(v);
                     }
                     if (arr.Count >= 2 && hostWallId <= 0)
                         RevitHelpers.RotateToFacing(doc, fi, arr[0], arr[1]);
@@ -1868,13 +2098,19 @@ namespace Revit2018Bridge
             var ids = new List<ElementId>();
             int singleId = GetInt(payload, "element_id", -1);
             if (singleId > 0) ids.Add(new ElementId(singleId));
-            if (payload.ContainsKey("element_ids") && payload["element_ids"] is System.Collections.IEnumerable && !(payload["element_ids"] is string))
+            if (payload.ContainsKey("element_ids") && payload["element_ids"] != null)
             {
+                if (!(payload["element_ids"] is System.Collections.IEnumerable) || payload["element_ids"] is string)
+                    throw new ArgumentException("element_ids must be an array of positive integer ElementIds.");
+                int idx = 0;
                 foreach (object it in (System.Collections.IEnumerable)payload["element_ids"])
                 {
                     int v;
-                    if (it != null && int.TryParse(it.ToString(), out v) && v > 0 && !ids.Any(x => x.IntegerValue == v))
+                    if (!RevitHelpers.TryParseStrictInt(it, out v) || v <= 0)
+                        throw new ArgumentException(string.Format("element_ids[{0}] must be a positive integer ElementId (got '{1}').", idx, it ?? "null"));
+                    if (!ids.Any(x => x.IntegerValue == v))
                         ids.Add(new ElementId(v));
+                    idx++;
                 }
             }
             if (ids.Count == 0)
@@ -1936,8 +2172,13 @@ namespace Revit2018Bridge
                     }
                 }
                 var dryCascadedIds = dryTotalDeleted.Where(idInt => !dryRequestedSet.Contains(idInt)).Take(50).ToList();
-                bool dryOk = blockedCritical.Count == 0 && (ignoreMissing || missing.Count == 0);
-                return new Dictionary<string, object>
+                var dryBlockReasons = new List<string>();
+                if (blockedCritical.Count > 0) dryBlockReasons.Add("requested critical elements blocked (allow_critical=false)");
+                if (!allowCritical && dryCascadedCritical.Count > 0) dryBlockReasons.Add("cascaded deletion includes critical elements (allow_critical=false)");
+                if (!forceBulk && dryTotalDeleted.Count > 100) dryBlockReasons.Add("total deletion including cascade exceeds 100 (force=false)");
+                if (!ignoreMissing && missing.Count > 0) dryBlockReasons.Add("some requested element_ids do not exist (ignore_missing=false)");
+                bool dryOk = dryBlockReasons.Count == 0;
+                var dryRes = new Dictionary<string, object>
                 {
                     { "ok", dryOk }, { "dry_run", true }, { "committed", false },
                     { "would_delete_count", valid.Count },
@@ -1950,6 +2191,8 @@ namespace Revit2018Bridge
                     { "blocked_critical", blockedCritical },
                     { "preview", preview }
                 };
+                if (dryBlockReasons.Count > 0) dryRes["would_block_reasons"] = dryBlockReasons;
+                return dryRes;
             }
             if (blockedCritical.Count > 0)
             {
@@ -1981,10 +2224,27 @@ namespace Revit2018Bridge
                 };
             }
 
+            // Snapshot critical elements BEFORE deleting so we catch cascaded critical deletions even when total <= 100!
+            var criticalSnapshot = new Dictionary<int, string>();
+            if (!allowCritical)
+            {
+                foreach (Element ce in new FilteredElementCollector(doc).WhereElementIsNotElementType())
+                {
+                    if (IsCriticalElement(ce))
+                        criticalSnapshot[ce.Id.IntegerValue] = string.Format("#{0} ({1}: {2})", ce.Id.IntegerValue, ce.GetType().Name, ce.Name);
+                }
+                foreach (Element ce in new FilteredElementCollector(doc).WhereElementIsElementType())
+                {
+                    if (IsCriticalElement(ce))
+                        criticalSnapshot[ce.Id.IntegerValue] = string.Format("#{0} ({1}: {2})", ce.Id.IntegerValue, ce.GetType().Name, ce.Name);
+                }
+            }
+
             BridgeFailurePreprocessor pre;
             int deletedRequested = 0;
             var allDeletedIds = new HashSet<int>();
             var requestedSet = new HashSet<int>(valid.Select(e => e.Id.IntegerValue));
+            var cascadedCritical = new List<string>();
             var failed = new List<string>();
             string abortReason = null;
             TransactionStatus txStatus = TransactionStatus.Uninitialized;
@@ -2011,7 +2271,22 @@ namespace Revit2018Bridge
                         failed.Add(string.Format("#{0}: {1}", e.Id.IntegerValue, ex.Message));
                     }
                 }
-                if (allDeletedIds.Count > 100 && !forceBulk)
+                if (!allowCritical)
+                {
+                    foreach (int cid in allDeletedIds)
+                    {
+                        if (requestedSet.Contains(cid)) continue;
+                        string desc;
+                        if (criticalSnapshot.TryGetValue(cid, out desc)) cascadedCritical.Add(desc);
+                    }
+                }
+
+                if (!allowCritical && cascadedCritical.Count > 0)
+                {
+                    abortReason = string.Format("Safety guard: deletion cascaded into {0} critical element(s) without allow_critical=true; rolled back cleanly. Preview with dry_run=true or pass allow_critical=true.", cascadedCritical.Count);
+                    tx.RollBack();
+                }
+                else if (allDeletedIds.Count > 100 && !forceBulk)
                 {
                     abortReason = string.Format("Safety guard: deletion cascaded to {0} total elements (>100) without force=true; rolled back cleanly. Preview with dry_run=true or pass force=true.", allDeletedIds.Count);
                     tx.RollBack();
@@ -2037,13 +2312,14 @@ namespace Revit2018Bridge
             }
             var delOut = new Dictionary<string, object>
             {
-                { "ok", committed && pre.Errors.Count == 0 && failed.Count == 0 && deletedRequested > 0 && (ignoreMissing || missing.Count == 0) },
+                { "ok", committed && pre.Errors.Count == 0 && failed.Count == 0 && cascadedCritical.Count == 0 && deletedRequested > 0 && (ignoreMissing || missing.Count == 0) },
                 { "committed", committed },
                 { "tx_status", txStatus.ToString() },
                 { "requested_deleted_count", deletedRequested },
                 { "deleted_count", allDeletedIds.Count },
                 { "cascaded_deleted_count", committed ? Math.Max(0, allDeletedIds.Count - deletedRequested) : Math.Max(0, totalCascadeSnapshot - valid.Count) },
                 { "cascaded_deleted_ids", cascadedIds },
+                { "cascaded_critical", cascadedCritical },
                 { "missing_ids", missing },
                 { "failed", failed },
                 { "warnings", pre.Warnings },
@@ -2063,6 +2339,12 @@ namespace Revit2018Bridge
 
             Element elType = (el.GetTypeId() != null && el.GetTypeId() != ElementId.InvalidElementId) ? doc.GetElement(el.GetTypeId()) : null;
             bool applyToSharedType = GetBool(payload, "apply_to_shared_type", false);
+            var instParams = payload.ContainsKey("params") && payload["params"] is Dictionary<string, object> ? (Dictionary<string, object>)payload["params"] : null;
+            var instParamsMm = payload.ContainsKey("params_mm") && payload["params_mm"] is Dictionary<string, object> ? (Dictionary<string, object>)payload["params_mm"] : null;
+            var typeParams = payload.ContainsKey("type_params") && payload["type_params"] is Dictionary<string, object> ? (Dictionary<string, object>)payload["type_params"] : null;
+            var typeParamsMm = payload.ContainsKey("type_params_mm") && payload["type_params_mm"] is Dictionary<string, object> ? (Dictionary<string, object>)payload["type_params_mm"] : null;
+            bool hasTypeParams = (typeParams != null && typeParams.Count > 0) || (typeParamsMm != null && typeParamsMm.Count > 0);
+
             double? thicknessOpt = null;
             if (payload.ContainsKey("thickness_mm") && payload["thickness_mm"] != null)
             {
@@ -2107,7 +2389,16 @@ namespace Revit2018Bridge
                         else if (p.StorageType == StorageType.Integer)
                         {
                             if (kv.Value is bool) setOk = p.Set((bool)kv.Value ? 1 : 0);
-                            else setOk = p.Set(Convert.ToInt32(kv.Value, CultureInfo.InvariantCulture));
+                            else
+                            {
+                                int iv;
+                                if (!RevitHelpers.TryParseStrictInt(kv.Value, out iv))
+                                {
+                                    skipped.Add(scope + "." + kv.Key + " (must be an integer, got '" + (kv.Value == null ? "null" : kv.Value.ToString()) + "')");
+                                    continue;
+                                }
+                                setOk = p.Set(iv);
+                            }
                         }
                         else if (p.StorageType == StorageType.String)
                         {
@@ -2115,7 +2406,12 @@ namespace Revit2018Bridge
                         }
                         else if (p.StorageType == StorageType.ElementId)
                         {
-                            int eid = Convert.ToInt32(kv.Value, CultureInfo.InvariantCulture);
+                            int eid;
+                            if (!RevitHelpers.TryParseStrictInt(kv.Value, out eid))
+                            {
+                                skipped.Add(scope + "." + kv.Key + " (must be an integer ElementId)");
+                                continue;
+                            }
                             if (eid != -1 && doc.GetElement(new ElementId(eid)) == null)
                             {
                                 skipped.Add(scope + "." + kv.Key + " (target ElementId " + eid + " does not exist)");
@@ -2139,9 +2435,9 @@ namespace Revit2018Bridge
             TransactionStatus txStatus = TransactionStatus.Uninitialized;
             using (var tx = RevitHelpers.StartSafeTx(doc, "Bridge SetParameters", out pre))
             {
-                // Run thickness_mm & shared-FloorType duplication FIRST inside an atomic SubTransaction,
-                // so type_params / type_params_mm apply to the duplicated FloorType (NOT the original shared FloorType)
-                // and a thickness failure cleanly rolls back without switching the floor's type!
+                bool typeAlreadyIsolated = false;
+
+                // 1. Run thickness_mm & shared-FloorType duplication FIRST inside an atomic SubTransaction
                 if (thicknessOpt.HasValue)
                 {
                     Floor fl = el as Floor;
@@ -2167,19 +2463,20 @@ namespace Revit2018Bridge
                             FloorType targetFt = ft;
                             if (fl != null && !applyToSharedType)
                             {
-                                int sharedCount = new FilteredElementCollector(doc).OfClass(typeof(Floor)).Cast<Floor>()
-                                    .Count(f => f.FloorType != null && f.FloorType.Id.IntegerValue == ft.Id.IntegerValue);
+                                var allFloors = new FilteredElementCollector(doc).OfClass(typeof(Floor)).Cast<Floor>().ToList();
+                                int sharedCount = allFloors.Count(f => f.FloorType != null && f.FloorType.Id.IntegerValue == ft.Id.IntegerValue);
                                 if (sharedCount > 1)
                                 {
-                                    // Scan ALL FloorTypes in document (including foundation slabs) to avoid Duplicate() name collision!
                                     var allDocFts = new FilteredElementCollector(doc).OfClass(typeof(FloorType)).Cast<FloorType>().ToList();
                                     string baseName = Regex.Replace(ft.Name, @"_\d+(?:\.\d+)?mm$", "", RegexOptions.IgnoreCase);
                                     string candName = string.Format(CultureInfo.InvariantCulture, "{0}_{1:0.##}mm", baseName, thicknessOpt.Value);
+                                    // Reuse matching-thickness FloorType ONLY if no type_params are also being mutated OR nobody else uses reuseFt!
                                     FloorType reuseFt = allDocFts.FirstOrDefault(x =>
                                         !x.IsFoundationSlab &&
                                         string.Equals(x.Name, candName, StringComparison.OrdinalIgnoreCase) &&
                                         x.GetCompoundStructure() != null &&
-                                        Math.Abs(RevitHelpers.ToMM(x.GetCompoundStructure().GetWidth()) - thicknessOpt.Value) <= 0.5);
+                                        Math.Abs(RevitHelpers.ToMM(x.GetCompoundStructure().GetWidth()) - thicknessOpt.Value) <= 0.5 &&
+                                        (!hasTypeParams || allFloors.Count(f => f.Id != fl.Id && f.FloorType != null && f.FloorType.Id.IntegerValue == x.Id.IntegerValue) == 0));
                                     if (reuseFt != null)
                                     {
                                         fl.FloorType = reuseFt;
@@ -2217,7 +2514,8 @@ namespace Revit2018Bridge
                                     CompoundStructure csOut = targetFt.GetCompoundStructure();
                                     if (csOut != null) actualThicknessMm = Math.Round(RevitHelpers.ToMM(csOut.GetWidth()), 2);
                                     finalFloorTypeName = targetFt.Name;
-                                    elType = targetFt; // Subsequent type_params target the duplicated type, NOT the original shared type!
+                                    elType = targetFt;
+                                    if (fl != null && !applyToSharedType) typeAlreadyIsolated = true;
                                     updated.Add(string.Format(CultureInfo.InvariantCulture, "FloorType[{0}].thickness_mm={1}", targetFt.Name, actualThicknessMm ?? thicknessOpt.Value));
                                 }
                                 else
@@ -2235,23 +2533,52 @@ namespace Revit2018Bridge
                     }
                 }
 
-                if (payload.ContainsKey("params") && payload["params"] is Dictionary<string, object>)
-                    applyMap(el, (Dictionary<string, object>)payload["params"], false, "instance");
-                if (payload.ContainsKey("params_mm") && payload["params_mm"] is Dictionary<string, object>)
-                    applyMap(el, (Dictionary<string, object>)payload["params_mm"], true, "instance");
-                if (payload.ContainsKey("type_params") && payload["type_params"] is Dictionary<string, object>)
+                // 2. Guard type_params-only calls on shared ElementTypes when apply_to_shared_type=false!
+                if (hasTypeParams && !applyToSharedType && !typeAlreadyIsolated && !(el is ElementType) && elType is ElementType)
                 {
-                    if (el is FloorType)
+                    ElementType et = (ElementType)elType;
+                    int otherUsers = new FilteredElementCollector(doc).WhereElementIsNotElementType()
+                        .Count(other => other.Id.IntegerValue != el.Id.IntegerValue && other.GetTypeId() != null && other.GetTypeId().IntegerValue == et.Id.IntegerValue);
+                    if (otherUsers > 0)
                     {
-                        int directShared = new FilteredElementCollector(doc).OfClass(typeof(Floor)).Cast<Floor>()
-                            .Count(f => f.FloorType != null && f.FloorType.Id.IntegerValue == el.Id.IntegerValue);
-                        if (directShared > 0 && !thicknessOpt.HasValue)
-                            warnings.Add(string.Format("Direct edit on FloorType '{0}' affects {1} floor instance(s).", el.Name, directShared));
+                        var sameClassNames = new HashSet<string>(
+                            new FilteredElementCollector(doc).OfClass(et.GetType()).Cast<ElementType>().Select(x => x.Name),
+                            StringComparer.OrdinalIgnoreCase);
+                        string baseNm = et.Name + "_el" + el.Id.IntegerValue;
+                        string uniqNm = baseNm;
+                        int sfx = 2;
+                        while (sameClassNames.Contains(uniqNm)) { uniqNm = baseNm + "_" + sfx; sfx++; }
+                        ElementType dupEt = null;
+                        try { dupEt = et.Duplicate(uniqNm); } catch { dupEt = null; }
+                        if (dupEt != null && el.IsValidType(dupEt.Id))
+                        {
+                            el.ChangeTypeId(dupEt.Id);
+                            elType = dupEt;
+                            warnings.Add(string.Format("ElementType '{0}' was shared with {1} other instance(s); duplicated to '{2}' before applying type_params (pass apply_to_shared_type=true to edit shared type).", et.Name, otherUsers, dupEt.Name));
+                        }
+                        else
+                        {
+                            skipped.Add(string.Format("type_params refused: ElementType '{0}' is shared with {1} other instance(s) and could not be safely duplicated (pass apply_to_shared_type=true to confirm shared edit).", et.Name, otherUsers));
+                            typeParams = null;
+                            typeParamsMm = null;
+                        }
                     }
-                    applyMap(elType, (Dictionary<string, object>)payload["type_params"], false, "type");
                 }
-                if (payload.ContainsKey("type_params_mm") && payload["type_params_mm"] is Dictionary<string, object>)
-                    applyMap(elType, (Dictionary<string, object>)payload["type_params_mm"], true, "type");
+
+                if (el is ElementType && ((instParams != null && instParams.Count > 0) || (instParamsMm != null && instParamsMm.Count > 0)))
+                {
+                    int directUsers = new FilteredElementCollector(doc).WhereElementIsNotElementType()
+                        .Count(other => other.GetTypeId() != null && other.GetTypeId().IntegerValue == el.Id.IntegerValue);
+                    if (directUsers > 0)
+                        warnings.Add(string.Format("Direct parameter edit on ElementType '{0}' affects all {1} instance(s) using this type.", el.Name, directUsers));
+                }
+                if (instParams != null) applyMap(el, instParams, false, "instance");
+                if (instParamsMm != null) applyMap(el, instParamsMm, true, "instance");
+                if (typeParams != null || typeParamsMm != null)
+                {
+                    if (typeParams != null) applyMap(elType, typeParams, false, "type");
+                    if (typeParamsMm != null) applyMap(elType, typeParamsMm, true, "type");
+                }
 
                 // Roll back cleanly if any parameter failed or nothing was updated so ok:false never leaves partial side effects!
                 if (skipped.Count > 0 || updated.Count == 0)
@@ -2289,12 +2616,13 @@ namespace Revit2018Bridge
                 { "committed", committed },
                 { "tx_status", txStatus.ToString() },
                 { "element_id", elemId },
-                { "updated", updated },
+                { "updated", committed ? updated : new List<string>() },
                 { "skipped", skipped },
                 { "bbox_mm", bboxDict },
                 { "warnings", warnings },
                 { "failure_errors", pre.Errors }
             };
+            if (!committed && updated.Count > 0) resOut["rolled_back_updates"] = updated;
             if (committed && actualThicknessMm.HasValue) resOut["actual_thickness_mm"] = actualThicknessMm.Value;
             if (committed && !string.IsNullOrEmpty(finalFloorTypeName)) resOut["floor_type"] = finalFloorTypeName;
             return resOut;
@@ -2359,6 +2687,7 @@ namespace Revit2018Bridge
             sb.AppendLine("    public Level GetLevel(string name) { return RevitHelpers.GetLevel(_doc, name); }");
             sb.AppendLine("    public View GetView(string name, string viewType = null) { return RevitHelpers.FindView(_doc, name, viewType, -1); }");
             sb.AppendLine("    public FamilySymbol DupOrGet(int baseId, string newName) { return RevitHelpers.DupOrGet(_doc, baseId, newName); }");
+            sb.AppendLine("    public FamilySymbol DupOrGetForEdit(int baseId, string newName, Func<FamilySymbol, bool> match, out bool created) { return RevitHelpers.DupOrGetForEdit(_doc, baseId, newName, match, out created); }");
             sb.AppendLine("    public bool SetMM(Element e, string p, double mm) { return RevitHelpers.SetMM(e, p, mm); }");
             sb.AppendLine("    public bool SetFloorTypeThicknessMM(FloorType ft, double mm) { return RevitHelpers.SetFloorTypeThicknessMM(ft, mm); }");
             sb.AppendLine("    public Transaction StartSafeTx(Document targetDoc, string name) { BridgeFailurePreprocessor _p; return RevitHelpers.StartSafeTx(targetDoc, name, out _p); }");
@@ -2455,58 +2784,22 @@ namespace Revit2018Bridge
 
                 EventHandler<DialogBoxShowingEventArgs> globalDialogShield = (sender, e) =>
                 {
-                    string dlgId = e.DialogId ?? "(unknown_dialog)";
-                    string dlgMsg = "";
-                    TaskDialogShowingEventArgs td = e as TaskDialogShowingEventArgs;
-                    if (td != null && !string.IsNullOrEmpty(td.Message)) dlgMsg = " — " + td.Message;
-                    MessageBoxShowingEventArgs mb = e as MessageBoxShowingEventArgs;
-                    int[] tryResults;
-                    if (td != null)
-                    {
-                        tryResults = e.Cancellable
-                            ? new int[] { (int)TaskDialogResult.Cancel, (int)TaskDialogResult.Close, (int)TaskDialogResult.Ok }
-                            : new int[] { (int)TaskDialogResult.Close, (int)TaskDialogResult.Ok, (int)TaskDialogResult.Cancel };
-                    }
-                    else if (mb != null)
-                    {
-                        // Win32 MessageBox IDs: 2=IDCANCEL, 1=IDOK
-                        tryResults = e.Cancellable ? new int[] { 2, 1 } : new int[] { 1, 2 };
-                    }
-                    else
-                    {
-                        tryResults = e.Cancellable ? new int[] { (int)TaskDialogResult.Cancel, 1 } : new int[] { 1, (int)TaskDialogResult.Close };
-                    }
-                    bool overridden = false;
-                    string lastErr = null;
-                    int chosen = 0;
-                    for (int ri = 0; ri < tryResults.Length; ri++)
-                    {
-                        try
-                        {
-                            if (e.OverrideResult(tryResults[ri]))
-                            {
-                                overridden = true;
-                                chosen = tryResults[ri];
-                                break;
-                            }
-                        }
-                        catch (Exception exDlg)
-                        {
-                            lastErr = exDlg.Message;
-                        }
-                    }
-                    if (overridden)
-                        warnings.Add(string.Format("Auto-dismissed Revit modal dialog [{0}] (result={1}, cancellable={2}){3}", dlgId, chosen, e.Cancellable, dlgMsg));
-                    else
-                        warnings.Add(string.Format("Revit modal dialog [{0}] could not be overridden (cancellable={1}{2}){3}", dlgId, e.Cancellable, lastErr != null ? (", err=" + lastErr) : "", dlgMsg));
+                    string note;
+                    RevitHelpers.TryDismissModalDialogSafely(e, out note);
+                    warnings.Add(note);
                 };
 
-                bool autoTxCommitted = true;
                 bool isAutoTx = string.Equals(txMode, "auto", StringComparison.OrdinalIgnoreCase) && doc != null;
+                bool autoTxCommitted = !isAutoTx; // Must become true ONLY when auto transaction actually commits!
+                bool execDocChanged = false;
+                EventHandler<DocumentChangedEventArgs> execCommitTracker = (s, e) => { execDocChanged = true; };
                 bool failSub = false;
                 bool dlgSub = false;
+                bool chgSub = false;
                 try
                 {
+                    uiapp.Application.DocumentChanged += execCommitTracker;
+                    chgSub = true;
                     uiapp.Application.FailuresProcessing += globalFailShield;
                     failSub = true;
                     uiapp.DialogBoxShowing += globalDialogShield;
@@ -2520,10 +2813,20 @@ namespace Revit2018Bridge
                             try
                             {
                                 retVal = runMethod.Invoke(runner, new object[] { uiapp, uidoc, doc, args });
-                                if (tx.GetStatus() == TransactionStatus.Started)
+                                TransactionStatus curSt = tx.GetStatus();
+                                if (curSt == TransactionStatus.Started)
                                 {
                                     doc.Regenerate();
                                     autoTxCommitted = (tx.Commit() == TransactionStatus.Committed);
+                                }
+                                else if (curSt == TransactionStatus.Committed)
+                                {
+                                    autoTxCommitted = true;
+                                }
+                                else
+                                {
+                                    autoTxCommitted = false;
+                                    failureErrors.Add("Auto transaction was not committed (final status=" + curSt + ").");
                                 }
                                 warnings.AddRange(pre.Warnings);
                                 failureErrors.AddRange(pre.Errors);
@@ -2537,7 +2840,7 @@ namespace Revit2018Bridge
                                 return new Dictionary<string, object>
                                 {
                                     { "ok", false },
-                                    { "committed", false },
+                                    { "committed", execDocChanged },
                                     { "error", inner.Message },
                                     { "traceback", inner.ToString() },
                                     { "logs", logsField.GetValue(runner) },
@@ -2559,6 +2862,7 @@ namespace Revit2018Bridge
                             return new Dictionary<string, object>
                             {
                                 { "ok", false },
+                                { "committed", execDocChanged },
                                 { "error", inner.Message },
                                 { "traceback", inner.ToString() },
                                 { "logs", logsField.GetValue(runner) },
@@ -2572,6 +2876,7 @@ namespace Revit2018Bridge
                 {
                     if (dlgSub) uiapp.DialogBoxShowing -= globalDialogShield;
                     if (failSub) uiapp.Application.FailuresProcessing -= globalFailShield;
+                    if (chgSub) uiapp.Application.DocumentChanged -= execCommitTracker;
                 }
 
                 // v5.2.0 Post-exec anti-lazy family template check
@@ -2585,6 +2890,7 @@ namespace Revit2018Bridge
                 return new Dictionary<string, object>
                 {
                     { "ok", autoTxCommitted && failureErrors.Count == 0 },
+                    { "committed", isAutoTx ? autoTxCommitted : execDocChanged },
                     { "cache_hit", cacheHit },
                     { "result", SanitizeForJson(retVal) },
                     { "logs", logsField.GetValue(runner) },
@@ -2651,33 +2957,38 @@ namespace Revit2018Bridge
         private static int GetInt(Dictionary<string, object> d, string key, int def)
         {
             object val;
+            if (d == null || !d.TryGetValue(key, out val) || val == null) return def;
             int res;
-            if (d != null && d.TryGetValue(key, out val) && val != null && int.TryParse(val.ToString(), out res)) return res;
-            return def;
+            if (RevitHelpers.TryParseStrictInt(val, out res)) return res;
+            throw new ArgumentException(string.Format("Invalid integer value for parameter '{0}': '{1}'", key, val));
         }
 
         private static double GetDouble(Dictionary<string, object> d, string key, double def)
         {
             object val;
+            if (d == null || !d.TryGetValue(key, out val) || val == null) return def;
             double res;
-            if (d != null && d.TryGetValue(key, out val) && RevitHelpers.TryParseFiniteDouble(val, out res)) return res;
-            return def;
+            if (RevitHelpers.TryParseFiniteDouble(val, out res)) return res;
+            throw new ArgumentException(string.Format("Invalid finite number for parameter '{0}': '{1}'", key, val));
         }
 
         private static double? GetNullableDouble(Dictionary<string, object> d, string key)
         {
             object val;
+            if (d == null || !d.TryGetValue(key, out val) || val == null) return null;
             double res;
-            if (d != null && d.TryGetValue(key, out val) && RevitHelpers.TryParseFiniteDouble(val, out res)) return res;
-            return null;
+            if (RevitHelpers.TryParseFiniteDouble(val, out res)) return res;
+            throw new ArgumentException(string.Format("Invalid finite number for parameter '{0}': '{1}'", key, val));
         }
 
         private static bool GetBool(Dictionary<string, object> d, string key, bool def)
         {
             object val;
+            if (d == null || !d.TryGetValue(key, out val) || val == null) return def;
+            if (val is bool) return (bool)val;
             bool res;
-            if (d != null && d.TryGetValue(key, out val) && val != null && bool.TryParse(val.ToString(), out res)) return res;
-            return def;
+            if (bool.TryParse(val.ToString(), out res)) return res;
+            throw new ArgumentException(string.Format("Invalid boolean value for parameter '{0}': '{1}'", key, val));
         }
 
         private static string SanitizeFileName(string name)

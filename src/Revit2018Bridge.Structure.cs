@@ -236,7 +236,10 @@ namespace Revit2018Bridge
                         }
                         return true;
                     };
-                    sym = RevitHelpers.DupOrGetForEdit(doc, sym.Id.IntegerValue, typeLabel, matchBeam, out beamDup) ?? sym;
+                    FamilySymbol dupBeamSym = RevitHelpers.DupOrGetForEdit(doc, sym.Id.IntegerValue, typeLabel, matchBeam, out beamDup);
+                    if (dupBeamSym == null)
+                        throw new Exception("Failed to duplicate beam FamilySymbol '" + sym.Name + "' to '" + typeLabel + "' (refusing to mutate shared symbol).");
+                    sym = dupBeamSym;
 
                     SetFirstParamMM(sym, new string[] { "b", "宽度", "截面宽度", "Width", "B", "bf" }, wMm);
                     SetFirstParamMM(sym, new string[] { "h", "高度", "截面高度", "Height", "Depth", "H", "d" }, hMm);
@@ -324,6 +327,7 @@ namespace Revit2018Bridge
                 { "tx_status", txStatus.ToString() },
                 { "batch_id", batchId },
                 { "created_count", aliveBeams.Count },
+                { "succeeded_ids", aliveBeams.Select(x => x.IntegerValue).ToList() },
                 { "beams", beamsOut },
                 { "warnings", pre.Warnings },
                 { "failure_errors", pre.Errors }
@@ -533,9 +537,9 @@ namespace Revit2018Bridge
                     bool fndDup;
                     Func<FamilySymbol, bool> matchFnd = (cand) =>
                     {
-                        Parameter pl = cand.LookupParameter("长度") ?? cand.LookupParameter("Length") ?? cand.LookupParameter("基础长度") ?? cand.LookupParameter("承台长") ?? cand.LookupParameter("长") ?? cand.LookupParameter("L");
-                        Parameter pw = cand.LookupParameter("宽度") ?? cand.LookupParameter("Width") ?? cand.LookupParameter("基础宽度") ?? cand.LookupParameter("承台宽") ?? cand.LookupParameter("宽") ?? cand.LookupParameter("W");
-                        Parameter pth = cand.LookupParameter("基础厚度") ?? cand.LookupParameter("厚度") ?? cand.LookupParameter("Foundation Thickness") ?? cand.LookupParameter("Thickness") ?? cand.LookupParameter("承台高") ?? cand.LookupParameter("高度") ?? cand.LookupParameter("Height");
+                        Parameter pl = cand.LookupParameter("长度") ?? cand.LookupParameter("Length") ?? cand.LookupParameter("基础长度") ?? cand.LookupParameter("承台长") ?? cand.LookupParameter("长") ?? cand.LookupParameter("L") ?? cand.LookupParameter("a") ?? cand.LookupParameter("A1");
+                        Parameter pw = cand.LookupParameter("宽度") ?? cand.LookupParameter("Width") ?? cand.LookupParameter("基础宽度") ?? cand.LookupParameter("承台宽") ?? cand.LookupParameter("宽") ?? cand.LookupParameter("W") ?? cand.LookupParameter("B") ?? cand.LookupParameter("b") ?? cand.LookupParameter("B1");
+                        Parameter pth = cand.LookupParameter("基础厚度") ?? cand.LookupParameter("厚度") ?? cand.LookupParameter("Foundation Thickness") ?? cand.LookupParameter("Thickness") ?? cand.LookupParameter("承台高") ?? cand.LookupParameter("高度") ?? cand.LookupParameter("Height") ?? cand.LookupParameter("H") ?? cand.LookupParameter("h") ?? cand.LookupParameter("h1");
                         if (pl != null && pl.StorageType == StorageType.Double && Math.Abs(RevitHelpers.ToMM(pl.AsDouble()) - lenMm) > 0.5) return false;
                         if (pw != null && pw.StorageType == StorageType.Double && Math.Abs(RevitHelpers.ToMM(pw.AsDouble()) - widMm) > 0.5) return false;
                         if (pth != null && pth.StorageType == StorageType.Double && Math.Abs(RevitHelpers.ToMM(pth.AsDouble()) - thkMm) > 0.5) return false;
@@ -546,7 +550,10 @@ namespace Revit2018Bridge
                         }
                         return true;
                     };
-                    sym = RevitHelpers.DupOrGetForEdit(doc, sym.Id.IntegerValue, newTName, matchFnd, out fndDup) ?? sym;
+                    FamilySymbol dupFndSym = RevitHelpers.DupOrGetForEdit(doc, sym.Id.IntegerValue, newTName, matchFnd, out fndDup);
+                    if (dupFndSym == null)
+                        throw new Exception("Failed to duplicate foundation FamilySymbol '" + sym.Name + "' to '" + newTName + "' (refusing to mutate shared symbol).");
+                    sym = dupFndSym;
 
                     SetFirstParamMM(sym, new string[] { "长度", "Length", "基础长度", "承台长", "长", "L", "a", "A1" }, lenMm);
                     SetFirstParamMM(sym, new string[] { "宽度", "Width", "基础宽度", "承台宽", "宽", "W", "B", "b", "B1" }, widMm);

@@ -306,12 +306,37 @@ def run_diagnostics(base_url=None, expected_mcp_py=None, local_appdata=None, app
         except Exception as e:
             add("bridge_log", "WARN", "插件日志 (bridge.log)", f"无法读取: {e}")
 
-    # 7. AI client MCP configs (forward explicit appdata/home & guard against corrupt configs!)
+    # 7. AI client MCP configs (forward explicit appdata/home & guard against corrupt configs / malformed shapes!)
     client_reports = []
     client_inspect_err = None
+    malformed_client_count = 0
     if cfg_mod is not None:
         try:
-            client_reports = cfg_mod.inspect_client_configs(expected_mcp_py=expected_mcp, home=home, appdata=roaming_app)
+            raw_reports = cfg_mod.inspect_client_configs(expected_mcp_py=expected_mcp, home=home, appdata=roaming_app)
+            if raw_reports is None:
+                raw_reports = []
+            if not isinstance(raw_reports, list):
+                client_inspect_err = f"inspect_client_configs 返回了非列表结构 ({type(raw_reports).__name__})"
+            else:
+                for idx, entry in enumerate(raw_reports):
+                    if not isinstance(entry, dict) or not {"name", "configured", "path"}.issubset(entry.keys()):
+                        malformed_client_count += 1
+                        continue
+                    raw_issues = entry.get("issues")
+                    if raw_issues is None:
+                        norm_issues = []
+                    elif isinstance(raw_issues, list):
+                        norm_issues = [str(x) for x in raw_issues]
+                    else:
+                        norm_issues = [f"malformed issues field: {raw_issues}"]
+                    client_reports.append({
+                        "name": str(entry.get("name") or f"client_{idx}"),
+                        "configured": bool(entry.get("configured")),
+                        "path": str(entry.get("path") or ""),
+                        "issues": norm_issues,
+                    })
+                if malformed_client_count > 0 and not client_reports:
+                    client_inspect_err = f"inspect_client_configs 返回了 {malformed_client_count} 条结构异常的客户端记录"
         except Exception as e:
             client_inspect_err = str(e)
     if client_inspect_err is not None:
@@ -319,14 +344,16 @@ def run_diagnostics(base_url=None, expected_mcp_py=None, local_appdata=None, app
     elif not client_reports:
         add("clients", "WARN", "AI 客户端 MCP 配置", "未探测到常见客户端配置目录（DSH/Cursor/Claude/Cline/Trae/Cherry Studio）", "若使用其他客户端，请按 README 手动粘贴 MCP JSON 配置。")
     else:
-        configured = [c for c in client_reports if c["configured"]]
+        configured = [c for c in client_reports if c.get("configured")]
         stale = [c for c in configured if c.get("issues")]
+        extra_malformed = f"（另有 {malformed_client_count} 条结构异常记录已跳过）" if malformed_client_count > 0 else ""
         if not configured:
             names = ", ".join(c["name"] for c in client_reports)
-            add("clients", "WARN", "AI 客户端 MCP 配置", f"检测到客户端 [{names}]，但尚未写入 revit2018-bridge", "运行 install.bat 并在最后一步按 Y 自动写入配置。")
-        elif stale:
+            add("clients", "WARN", "AI 客户端 MCP 配置", f"检测到客户端 [{names}]，但尚未写入 revit2018-bridge{extra_malformed}", "运行 install.bat 并在最后一步按 Y 自动写入配置。")
+        elif stale or malformed_client_count > 0:
             details = "; ".join(f"{c['name']}: {', '.join(c['issues'])}" for c in stale)
-            add("clients", "WARN", "AI 客户端 MCP 配置", f"已配置 {len(configured)} 个客户端，但发现隐患 -> {details}", "运行 install.bat (或 configure_clients.py) 自动刷新客户端配置并重启客户端。")
+            detail_msg = f"已配置 {len(configured)} 个客户端，但发现隐患 -> {details}{extra_malformed}" if stale else f"已配置 {len(configured)} 个客户端{extra_malformed}"
+            add("clients", "WARN", "AI 客户端 MCP 配置", detail_msg, "运行 install.bat (或 configure_clients.py) 自动刷新客户端配置并重启客户端。")
         else:
             names = ", ".join(c["name"] for c in configured)
             add("clients", "PASS", "AI 客户端 MCP 配置", f"已正确接入 {len(configured)} 个客户端: {names}")
@@ -362,13 +389,18 @@ def format_report_text(report):
         lines.append(f"{tag} {c['title']}: {c['detail']}")
         if c["fix"]:
             lines.append(f"       -> 建议: {c['fix']}")
-    if report["clients"]:
+    if isinstance(report.get("clients"), list) and report["clients"]:
         lines.append("")
         lines.append("--- 检测到的 AI 客户端配置明细 ---")
         for cl in report["clients"]:
-            st = "已配置" if cl["configured"] else "未配置"
-            extra = f" | 问题: {'; '.join(cl['issues'])}" if cl.get("issues") else ""
-            lines.append(f"  * {cl['name']} [{st}]: {cl['path']}{extra}")
+            if not isinstance(cl, dict):
+                lines.append(f"  * (malformed entry: {cl!r})")
+                continue
+            st = "已配置" if cl.get("configured") else "未配置"
+            raw_iss = cl.get("issues")
+            iss_list = [str(x) for x in raw_iss] if isinstance(raw_iss, list) else ([str(raw_iss)] if raw_iss else [])
+            extra = f" | 问题: {'; '.join(iss_list)}" if iss_list else ""
+            lines.append(f"  * {cl.get('name', '(unknown)')} [{st}]: {cl.get('path', '')}{extra}")
     lines.append("==================================================================")
     return "\n".join(lines)
 
