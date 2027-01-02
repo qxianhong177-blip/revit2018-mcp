@@ -17,6 +17,20 @@
 
 ---
 
+## 最新更新：v5.2.1 生产级健壮性全面加固（4 轮严格代码审查）
+
+> 在 `v5.2.0` 补齐 52 个原生工具后，`v5.2.1` 围绕**“杜绝嘴硬报成功、杜绝静默兜底改坏模型、防误删与防丢修改”**完成了 4 轮逐行 C# + Python 深度审查与全量回归测试（本地 `csc.exe /warn:4` 0 错误 0 警告，CI 5/5 全绿）：
+
+| 加固维度 | `v5.2.1` 已落地的核心改进 |
+|---|---|
+| **1. 状态诚实度 & 零静默兜底** | 100% 检查全部 `Transaction.Commit()` / `SubTransaction.Commit()` / `StairsEditScope.Commit()` 返回值；全路由回传文档级真实 `committed` 与 `succeeded_ids`；畸形数组/错类型对象/显式 `null`/`NaN`/越界 RGB 与尺寸一律 HTTP 400 拒绝或原子回滚；超时/被拒任务立即出队作废，绝不事后偷跑 |
+| **2. 防误伤共享族与级联删除** | 修改楼板 `thickness_mm` 或柱/梁/基础/门窗等共享 `ElementType` 参数时自动隔离复制，绝不牵连全楼同类型构件；`revit_delete_elements` 与 `revit_rollback_batch` 内置关键基础设施级联拦截（标高/轴网/视图/族类型/材质/参照平面/尺寸标注/组/链接）及 `dry_run` 真实级联预览 |
+| **3. 防丢更改弹窗盾 & 原子回滚账本** | 全路由挂接模态弹窗盾，遇到删除/覆盖/保存更改类弹窗**仅试 `Cancel`，绝不误点 `No`/`Ok`** 防丢未保存改动；回滚账本按文档路径+项目指纹跨进程加锁、`fsync` + `File.Replace` 原子落盘且损坏自动备份隔离，重启或另存为不丢不串账 |
+| **4. 出图、明细表与只读检查精准化** | `revit_export_view` 找不到指定视图直接报错且用唯一临时前缀防旧 PNG 冒充新图；`revit_create_sheet` 视口搬移原子化、标题栏严格 hit-and-stop 防误改全局项目信息；`revit_create_schedule` 改用 Revit 收集器精确判空；`revit_inspect_rvt_readonly`/`revit_inspect_rfa` 改为只读临时副本隔离打开 |
+| **5. Python / CLI / Doctor 加固** | 防畸形 JSON-RPC 崩溃，强化 `oneOf` 与 `export_view.views` 形状校验；`doctor` 严格校验客户端配置字段与布尔类型；自动化测试补齐全部 CLI 子命令 payload 与退出码双向断言（20/20 全过） |
+
+---
+
 ## 实测效果展示
 
 ### 1. v5.2.0 真实实测复盘：DeepSeek Harness (`dsh` / `deepseek-flash`) 挑战第 26 期 BIM 二级别墅真题 → 成果展示与全量修复
