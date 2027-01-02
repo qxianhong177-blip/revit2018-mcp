@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Zero-dependency stdio MCP Server v5.2.2 wrapping Revit2018Bridge (http://127.0.0.1:48884)."""
+"""Zero-dependency stdio MCP Server v5.2.3 wrapping Revit2018Bridge (http://127.0.0.1:48884)."""
 import argparse
 import base64
 import difflib
@@ -50,7 +50,7 @@ def _load_bridge_token():
 
 BASE_URL = (os.environ.get("REVIT_BRIDGE_URL") or "http://127.0.0.1:48884").rstrip("/")
 LIBRARY_ROOT = _detect_library_root()
-SERVER_INFO = {"name": "revit2018-bridge", "version": "5.2.2"}
+SERVER_INFO = {"name": "revit2018-bridge", "version": "5.2.3"}
 
 MCP_INSTRUCTIONS = (
     "Revit 2018 Bridge v5.2 Engineering Rules (52 Native Tools, Compact JSON, Auto Failure Shield):\n"
@@ -1737,6 +1737,52 @@ def validate_tool_args(name, args):
     return None
 
 
+def _diagnose_connection_failure(err):
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    install_bat = os.path.join(repo_root, "install.bat")
+    install_ps1 = os.path.join(repo_root, "install.ps1")
+    doctor_bat = os.path.join(repo_root, "doctor.bat")
+    res = {
+        "ok": False,
+        "error": f"Bridge unreachable at {BASE_URL}: {err}",
+    }
+    if os.name != "nt":
+        res["setup_required"] = True
+        res["hint"] = (
+            "Autodesk Revit 2018 Bridge only runs on Windows x64 with Autodesk Revit 2018 installed "
+            "(detected non-Windows OS)."
+        )
+        return res
+    roam_app = (os.environ.get("APPDATA") or "").strip()
+    if not roam_app:
+        home = os.path.expanduser("~")
+        if home and home != "~":
+            roam_app = os.path.join(home, "AppData", "Roaming")
+    addin_xml = os.path.join(roam_app, "Autodesk", "Revit", "Addins", "2018", "Revit2018Bridge.addin") if roam_app else ""
+    if addin_xml and not os.path.isfile(addin_xml):
+        res["setup_required"] = True
+        res["missing_addin"] = addin_xml
+        res["install_bat"] = install_bat
+        res["install_ps1"] = install_ps1
+        res["doctor_bat"] = doctor_bat
+        res["install_command"] = f'powershell -ExecutionPolicy Bypass -File "{install_ps1}"'
+        res["hint"] = (
+            "Revit 2018 C# Add-in 尚未安装注册（缺少 Revit2018Bridge.addin）。"
+            f"请先关闭 Revit 2018，运行 {install_bat}（或命令: powershell -ExecutionPolicy Bypass -File \"{install_ps1}\"）"
+            "编译注册本地插件，随后重启 Revit 2018 并在首次弹窗点击「总是加载 (Always Load)」。"
+        )
+        return res
+    res["setup_required"] = False
+    if addin_xml:
+        res["addin_manifest"] = addin_xml
+    res["doctor_bat"] = doctor_bat
+    res["hint"] = (
+        "Revit2018Bridge.addin 已注册，但本地桥接端口未监听。"
+        f"请确认 Autodesk Revit 2018 已启动（首次弹窗点击「总是加载」）；若仍无法连接，请运行 {doctor_bat} 一键诊断。"
+    )
+    return res
+
+
 def call_bridge(route, payload=None, timeout=65):
     url = BASE_URL + route
     headers = {"Accept": "application/json"}
@@ -1774,11 +1820,7 @@ def call_bridge(route, payload=None, timeout=65):
             parsed["hint"] = "本地 Token 校验失败。请核对 REVIT_BRIDGE_TOKEN 与 %LOCALAPPDATA%\\Revit2018Bridge\\bridge.token，或运行 doctor.bat 排查。"
         return parsed
     except Exception as e:
-        return {
-            "ok": False,
-            "error": f"Bridge unreachable at {BASE_URL} (is Revit 2018 running with Revit2018Bridge loaded?): {e}",
-            "hint": "请确认 Revit 2018 已启动并在插件提示中点击「总是加载」；若仍无法连接，请运行仓库根目录 doctor.bat 一键诊断。",
-        }
+        return _diagnose_connection_failure(e)
 
 
 def get_workflow(args):
@@ -2280,7 +2322,7 @@ def main(argv=None):
     env_profile = (os.environ.get("REVIT_MCP_PROFILE") or "all").strip().lower()
     if env_profile not in PROFILE_EXCLUDES:
         env_profile = "all"
-    parser = argparse.ArgumentParser(description="Revit 2018 Bridge stdio MCP Server v5.2.2")
+    parser = argparse.ArgumentParser(description="Revit 2018 Bridge stdio MCP Server v5.2.3")
     parser.add_argument(
         "--profile",
         choices=["all", "arch", "civil"],

@@ -3400,7 +3400,7 @@ namespace Revit2018Bridge
         private BridgeEventHandler _handler;
         private ExternalEvent _externalEvent;
         private string _authToken;
-        public const string BridgeVersion = "5.2.2";
+        public const string BridgeVersion = "5.2.3";
         private const int Port = 48884;
 
         private static string LoadOrCreateAuthToken()

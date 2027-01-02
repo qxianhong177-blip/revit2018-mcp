@@ -19,7 +19,8 @@ param(
     [string]$InstallDir = "",
     [switch]$DryRun,
     [switch]$AutoConfigure,
-    [switch]$NoAutoConfigure
+    [switch]$NoAutoConfigure,
+    [switch]$ShowToken
 )
 
 $ErrorActionPreference = "Stop"
@@ -186,7 +187,7 @@ $tokenFile = Join-Path $InstallDir "bridge.token"
 $addinDir  = Join-Path $env:APPDATA "Autodesk\Revit\Addins\2018"
 $addinXml  = Join-Path $addinDir "Revit2018Bridge.addin"
 
-Write-Step "2/6 Compiling Revit2018Bridge v5.2.2 DLL (52 native tools: Custom OST_Windows RFA Builder, U/L Stairs, Hardened Modal Shield, Atomic Rollback Ledger & 16G101 3D Rebar)..."
+Write-Step "2/6 Compiling Revit2018Bridge v5.2.3 DLL (52 native tools: Custom OST_Windows RFA Builder, U/L Stairs, Hardened Modal Shield, Atomic Rollback Ledger & 16G101 3D Rebar)..."
 if ($DryRun) {
     Write-Warn "[DryRun] Would compile $csCore + $csModel + $csPro + $csStruct + $csRebar -> $outDll"
 } else {
@@ -301,8 +302,10 @@ if ($hasRealPy -and (Test-Path $cfgPy) -and (-not $NoAutoConfigure)) {
         } else {
             try {
                 if (-not [Console]::IsInputRedirected) {
-                    $ans = Read-Host "  Auto-write revit2018-bridge config into detected AI clients (auto-backups existing files)? [Y/n]"
-                    if ([string]::IsNullOrWhiteSpace($ans) -or $ans.Trim().ToLower().StartsWith("y")) { $doApply = $true }
+                    Write-Warn "The detected AI client config files listed above will be modified (backups created) if you confirm."
+                    $ans = Read-Host "  Write revit2018-bridge config into ALL detected AI clients above? [y/N]"
+                    $ansNorm = if ($ans) { $ans.Trim().ToLower() } else { "" }
+                    if ($ansNorm -eq "y" -or $ansNorm -eq "yes") { $doApply = $true }
                 }
             } catch {}
         }
@@ -327,7 +330,8 @@ if ($DryRun) {
 Write-Host "==================================================================" -ForegroundColor Green
 Write-Host ""
 Write-Host "Paste the following into your MCP client config (Antigravity / Cursor / Claude Desktop / Cline):" -ForegroundColor White
-Write-Host @"
+if ($ShowToken) {
+    Write-Host @"
 {
   "mcpServers": {
     "revit2018-bridge": {
@@ -341,5 +345,22 @@ Write-Host @"
   }
 }
 "@ -ForegroundColor Gray
-Write-Host "Note: On the same PC, revit2018_mcp.py also auto-reads $tokenFile if REVIT_BRIDGE_TOKEN is omitted." -ForegroundColor DarkGray
+    Write-Warn "Raw token printed because -ShowToken was specified. Do NOT share screenshots containing REVIT_BRIDGE_TOKEN."
+} else {
+    Write-Host @"
+{
+  "mcpServers": {
+    "revit2018-bridge": {
+      "command": "$pyJson",
+      "args": ["$mcpJson"],
+      "env": {
+        "REVIT_BRIDGE_URL": "http://127.0.0.1:48884"
+      }
+    }
+  }
+}
+"@ -ForegroundColor Gray
+    Write-Host "Security note: Local token is saved in $tokenFile and auto-read by revit2018_mcp.py (hidden here to prevent screenshot leaks; pass -ShowToken only if needed)." -ForegroundColor DarkGray
+}
+Write-Host "Security note: revit_exec is enabled by default; set env REVIT_BRIDGE_DISABLE_EXEC=1 before launching Revit 2018 to disable arbitrary C# execution." -ForegroundColor DarkGray
 Write-Host "Tip: 启动 Revit 2018 后，双击根目录 doctor.bat 可 1 秒验证环境、令牌、端口与客户端配置是否全部就绪！" -ForegroundColor Cyan

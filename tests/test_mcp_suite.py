@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Zero-dependency automated test suite for Revit 2018 Bridge MCP v5.2.2."""
+"""Zero-dependency automated test suite for Revit 2018 Bridge MCP v5.2.3."""
 import http.server
 import json
 import os
@@ -960,13 +960,17 @@ class TestClientConfiguratorAndDoctor(unittest.TestCase):
         self.assertEqual(pkg["name"], "revit2018-mcp")
         self.assertEqual(pkg["version"], mcp_mod.SERVER_INFO["version"])
         self.assertFalse(pkg.get("private", False))
+        self.assertEqual(pkg.get("os"), ["win32"])
+        self.assertEqual(pkg.get("engines", {}).get("dsh"), ">=0.2.0-rc.1")
         self.assertEqual(pkg.get("dsh", {}).get("bundle", {}).get("patch"), "./cordis.patch.yml")
         self.assertIn("dsh-plugin", pkg.get("keywords", []))
         self.assertIn("qxianhong177-blip/revit2018-mcp", pkg.get("repository", {}).get("url", ""))
+        self.assertIn("REVIT_BRIDGE_DISABLE_EXEC=1", pkg.get("description", ""))
         scripts = pkg.get("scripts") or {}
         for forbidden in ("install", "preinstall", "postinstall", "prepare"):
             self.assertNotIn(forbidden, scripts)
-        for rel in pkg.get("files", []):
+        pkg_files = pkg.get("files", [])
+        for rel in pkg_files:
             full = os.path.join(REPO_ROOT, rel.rstrip("/"))
             self.assertTrue(os.path.exists(full), f"package.json files entry missing: {rel}")
 
@@ -977,7 +981,7 @@ class TestClientConfiguratorAndDoctor(unittest.TestCase):
         self.assertIsNotNone(m_ver)
         self.assertEqual(m_ver.group(1), pkg["version"])
 
-        # screenshots.json integrity (1-8 relative existing images, no .. or leading /)
+        # screenshots.json integrity (1-8 relative existing images, no .. or leading /, ALL bundled in package.json files)
         shots_path = os.path.join(REPO_ROOT, "screenshots.json")
         with open(shots_path, "r", encoding="utf-8") as f:
             shots = json.load(f)
@@ -988,13 +992,14 @@ class TestClientConfiguratorAndDoctor(unittest.TestCase):
             self.assertFalse(s.startswith("/"))
             self.assertNotIn("..", s.split("/"))
             self.assertTrue(os.path.isfile(os.path.join(REPO_ROOT, s)), f"screenshot missing: {s}")
+            self.assertIn(s, pkg_files, f"screenshot not included in package.json files: {s}")
 
         # Icon PNG magic header check
         icon_path = os.path.join(REPO_ROOT, "assets", "icon.png")
         with open(icon_path, "rb") as f:
             self.assertEqual(f.read(8), b"\x89PNG\r\n\x1a\n")
 
-        # Skill frontmatter check (canonical kebab-case, no legacy userInvocable)
+        # Skill frontmatter & safety guardrail check (canonical kebab-case, no legacy userInvocable)
         skill_path = os.path.join(REPO_ROOT, "skills", "revit2018-mcp", "SKILL.md")
         with open(skill_path, "r", encoding="utf-8") as f:
             skill_txt = f.read()
@@ -1002,6 +1007,17 @@ class TestClientConfiguratorAndDoctor(unittest.TestCase):
         self.assertIn("name: revit2018-mcp", skill_txt)
         self.assertIn("description:", skill_txt)
         self.assertNotIn("userInvocable:", skill_txt)
+        self.assertIn("revit_exec", skill_txt)
+        self.assertIn("REVIT_BRIDGE_DISABLE_EXEC=1", skill_txt)
+        self.assertIn("dry_run=true", skill_txt)
+        self.assertIn("install.bat", skill_txt)
+
+        # install.ps1 safety defaults: opt-in [y/N] client mutation & no default plaintext token echo
+        with open(os.path.join(REPO_ROOT, "install.ps1"), "r", encoding="utf-8") as f:
+            inst_txt = f.read()
+        self.assertIn("[y/N]", inst_txt)
+        self.assertNotIn("[Y/n]", inst_txt)
+        self.assertIn("[switch]$ShowToken", inst_txt)
 
         # cordis.patch.yml essential keys
         with open(os.path.join(REPO_ROOT, "cordis.patch.yml"), "r", encoding="utf-8") as f:
@@ -1060,6 +1076,35 @@ class TestClientConfiguratorAndDoctor(unittest.TestCase):
             insp_dis = cfg_mod.inspect_client_configs(expected_mcp_py=fake_mcp, home=tmp, appdata="")
             self.assertTrue(insp_dis[0]["configured"])
             self.assertEqual(insp_dis[0]["issues"], [])
+
+    def test_connection_failure_diagnoses_missing_addin_and_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_appdata = os.environ.get("APPDATA")
+            try:
+                os.environ["APPDATA"] = tmp
+                diag = mcp_mod._diagnose_connection_failure(ConnectionRefusedError("refused"))
+                self.assertFalse(diag["ok"])
+                if os.name == "nt":
+                    self.assertTrue(diag["setup_required"])
+                    self.assertTrue(diag["install_bat"].endswith("install.bat"))
+                    self.assertTrue(diag["install_ps1"].endswith("install.ps1"))
+                    self.assertIn("install.ps1", diag["install_command"])
+                    # Once .addin exists, setup_required flips to False
+                    addin_dir = os.path.join(tmp, "Autodesk", "Revit", "Addins", "2018")
+                    os.makedirs(addin_dir, exist_ok=True)
+                    with open(os.path.join(addin_dir, "Revit2018Bridge.addin"), "w", encoding="utf-8") as f:
+                        f.write("<RevitAddIns/>")
+                    diag2 = mcp_mod._diagnose_connection_failure(ConnectionRefusedError("refused"))
+                    self.assertFalse(diag2["setup_required"])
+                    self.assertTrue(diag2["doctor_bat"].endswith("doctor.bat"))
+                else:
+                    self.assertTrue(diag["setup_required"])
+                    self.assertIn("Windows", diag["hint"])
+            finally:
+                if old_appdata is None:
+                    os.environ.pop("APPDATA", None)
+                else:
+                    os.environ["APPDATA"] = old_appdata
 
 
 if __name__ == "__main__":

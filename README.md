@@ -1,7 +1,7 @@
 # Revit 2018 Bridge MCP (`revit2018-bridge`)
 
 > **专为国内高校土木 / 建筑 / 工程造价 / BIM 专业大学生打造的开源 Revit 2018 MCP 服务**  
-> Zero-dependency C# Add-in + Python stdio MCP Server + DeepSeek Harness (`dsh-market`) Plugin Bundle (`v5.2.2`, **52 Native Tools**) for **Autodesk Revit 2018** (.NET Framework 4.6)
+> Zero-dependency C# Add-in + Python stdio MCP Server + DeepSeek Harness (`dsh-market`) Plugin Bundle (`v5.2.3`, **52 Native Tools**) for **Windows x64 + Autodesk Revit 2018** (.NET Framework 4.6) + **Python 3.8+**
 
 [![Revit](https://img.shields.io/badge/Autodesk%20Revit-2018%20(x64)-0696D7?style=flat-square)](#)
 [![MCP](https://img.shields.io/badge/Protocol-MCP%20stdio-10B981?style=flat-square)](#)
@@ -17,9 +17,26 @@
 
 ---
 
-## 最新更新：v5.2.2 上架 DSH 插件市场（`dsh-market`）& v5.2.1 生产级健壮性加固
+## 安全机制与风险披露（Security & Risk Disclosure）
 
-- **`v5.2.2`（DSH 插件市场适配）**：新增零依赖免编译 DSH Cordis 插件包（`package.json` + `cordis.patch.yml` + `index.cjs` + `screenshots.json` + `assets/icon.png` + 内置 `skills/revit2018-mcp/SKILL.md`），支持 `dsh-market` 一键安装与自动接入 `revit2018-bridge`（自动探测 DSH 内置 Python / 本机 Python 并跳过 Windows Store 空壳，`failOnStartupError: false` 兼容跨平台环境）；`configure_clients.py` 与 `doctor.bat` 同步支持识别 DSH 插件包安装状态并防 `serverName` 冲突；Release 同步提供 `revit2018-mcp-5.2.2.tgz` 与 `SHA256SUMS.txt`。
+在安装前请先了解本插件的运行边界与权限（完全透明，无隐瞒）：
+
+1. **`revit_exec`（默认开启）**：提供在运行中的 Revit 2018 进程内动态编译执行 C# 5 代码的能力（仅用于 50 个原生工具覆盖不到的非常规几何兜底）。如不需要或用于受限/机房环境，启动 Revit 2018 前设置系统或用户环境变量 **`REVIT_BRIDGE_DISABLE_EXEC=1`** 即可彻底关闭 `/exec` 路由。
+2. **Revit 警告与模态弹窗自动应答**：所有建模事务通过 `IFailuresPreprocessor` / `FailuresProcessing` 自动忽略警告（Warning）并回滚致命错误（Error）；`DialogBoxShowing` 护盾自动取消非破坏性提示框（已对“保存更改/删除/覆盖”等破坏性弹窗拦截 `Ok`/`No` 自动点击，避免误丢更改）。
+3. **未签名本地编译 DLL**：`install.bat` 使用 Windows 自带 `.NET Framework 4.x csc.exe` 从本仓库开源 `.cs` 源码现场编译未签名 DLL 至 `%LOCALAPPDATA%\Revit2018Bridge\Revit2018Bridge_v2.dll`，并写入 `%APPDATA%\Autodesk\Revit\Addins\2018\Revit2018Bridge.addin`，首次打开 Revit 2018 时需由你手动点击「总是加载」。
+4. **本地传输门锁**：仅绑定回环地址 `127.0.0.1:48884`（不暴露局域网）、强制 `X-Bridge-Token` 常量时间校验、拒绝携带浏览器 `Origin` 头的跨站请求；默认不在终端明文回显令牌（防截图泄露）。
+
+---
+
+## 最新更新：v5.2.3 包装与安全披露加固 · v5.2.2 DSH 插件包 · v5.2.1 四轮代码审查
+
+- **`v5.2.3`（DSH Market 包装与安全合规加固）**：
+  - `package.json` 明确声明 `"os": ["win32"]`、精简 `engines.dsh` 为 `">=0.2.0-rc.1"`，并将 `screenshots.json` 引用的 6 张实测图完整打入 `.tgz`；
+  - `revit_health()` / `call_bridge()` 在未安装 `.addin` 时自动返回 `setup_required: true` 及当前 profile 下精确的 `install.bat` / `install.ps1` 命令，告别用户翻找 `node_modules` 或静默无响应；
+  - 升级内置 `skills/revit2018-mcp/SKILL.md` 为安装引导 + 危险操作护栏 Skill（明确 `revit_exec` 人工确认与 `dry_run` 先行约束）；
+  - `install.ps1` 默认改为 `[y/N]`（回车不擅自改其他 AI 客户端配置）且默认隐藏控制台明文 Token（防截图泄露，按需 `-ShowToken`）；
+  - 在 README 与插件市场条目中完整披露 `revit_exec`、弹窗自动应答、未签名本地 DLL 与 Windows x64 + Revit 2018 + Python 3.8+ 要求（自动化测试增至 **22/22 全过**）。
+- **`v5.2.2`（DSH 插件市场适配）**：新增零依赖免编译 DSH Cordis 插件包（`package.json` + `cordis.patch.yml` + `index.cjs` + `screenshots.json` + `assets/icon.png` + `skills/revit2018-mcp/SKILL.md`），自动探测 DSH 内置 Python 或本机 Python 3 并跳过 Windows Store 空壳；`configure_clients.py` 与 `doctor.bat` 同步支持识别 DSH 插件包安装状态并防 `serverName` 冲突。
 
 > 在 `v5.2.0` 补齐 52 个原生工具后，`v5.2.1` 围绕**“杜绝嘴硬报成功、杜绝静默兜底改坏模型、防误删与防丢修改”**完成了 4 轮逐行 C# + Python 深度审查与全量回归测试（本地 `csc.exe /warn:4` 0 错误 0 警告，CI 5/5 全绿）：
 
@@ -29,7 +46,7 @@
 | **2. 防误伤共享族与级联删除** | 修改楼板 `thickness_mm` 或柱/梁/基础/门窗等共享 `ElementType` 参数时自动隔离复制，绝不牵连全楼同类型构件；`revit_delete_elements` 与 `revit_rollback_batch` 内置关键基础设施级联拦截（标高/轴网/视图/族类型/材质/参照平面/尺寸标注/组/链接）及 `dry_run` 真实级联预览 |
 | **3. 防丢更改弹窗盾 & 原子回滚账本** | 全路由挂接模态弹窗盾，遇到删除/覆盖/保存更改类弹窗**仅试 `Cancel`，绝不误点 `No`/`Ok`** 防丢未保存改动；回滚账本按文档路径+项目指纹跨进程加锁、`fsync` + `File.Replace` 原子落盘且损坏自动备份隔离，重启或另存为不丢不串账 |
 | **4. 出图、明细表与只读检查精准化** | `revit_export_view` 找不到指定视图直接报错且用唯一临时前缀防旧 PNG 冒充新图；`revit_create_sheet` 视口搬移原子化、标题栏严格 hit-and-stop 防误改全局项目信息；`revit_create_schedule` 改用 Revit 收集器精确判空；`revit_inspect_rvt_readonly`/`revit_inspect_rfa` 改为只读临时副本隔离打开 |
-| **5. Python / CLI / Doctor 加固** | 防畸形 JSON-RPC 崩溃，强化 `oneOf` 与 `export_view.views` 形状校验；`doctor` 严格校验客户端配置字段与布尔类型；自动化测试补齐全部 CLI 子命令 payload 与退出码双向断言（20/20 全过） |
+| **5. Python / CLI / Doctor 加固** | 防畸形 JSON-RPC 崩溃，强化 `oneOf` 与 `export_view.views` 形状校验；`doctor` 严格校验客户端配置字段与布尔类型；自动化测试补齐全部 CLI 子命令 payload 与退出码双向断言（现已扩展至 22/22 全过） |
 
 ---
 
@@ -129,8 +146,8 @@
   - **双击 `doctor.bat` 一键体检**（或 `python src/revit_cli.py doctor`）：自动核查 Revit 2018 目录、Python 是否为 Windows Store 空壳、`.addin`/DLL 状态、**Python MCP 与 Revit 已加载 DLL 版本是否一致**、端口 `48884`、Token 鉴权、`bridge.log` 报错与本地 AI 客户端配置（输出自动脱敏令牌，可直接复制贴进 Issue）；
   - **弱模型参数前置校验 + 具体修复建议**：Python 端在请求 Revit 前完成零开销参数校验，自动抓出字段拼写错误（如把 `p0/p1` 写成 `start/end`、`x_mm` 写成 `x`）并直接告诉模型改成哪个键；C# 端遇到标高/视图/文档不存在时自动附带 `available_levels`、`available_views` 和中文 `hint`；
   - **高危/大批量操作 `dry_run` 预览 + 可选精简工具集**：`revit_rollback_batch`、`revit_copy_level_elements`、`revit_create_rebar` 支持 `dry_run=true` 先预览影响范围再执行；支持 `--profile arch|civil|all`（按需精简工具数，减轻小上下文模型负担）；
-  - **零依赖自动化测试 + GitHub Actions CI + Release SHA-256 校验和**：全部 48 工具路由与 C# 路由自动对齐校验，杜绝“改一个工具坏另一个”。
-- **小白一键自动写入 6 大 AI 客户端配置（v4.0 → v5.1 升级）**：双击 `install.bat` 编译前会自动检测 `Revit.exe` 是否占锁，编译完自动探测本机的 **DeepSeek Harness (`dsh`) / Cursor / Claude Desktop / Cline (VS Code) / Trae / Cherry Studio**，按一下回车即可自动备份原配置并无痛写入 MCP 配置（含 Token 同步，不再手改 JSON/YAML！）；
+  - **零依赖自动化测试 + GitHub Actions CI + Release SHA-256 校验和**：全部 52 工具路由与 C# 路由自动对齐校验，杜绝“改一个工具坏另一个”。
+- **可选自动写入 6 大 AI 客户端配置（v4.0 → v5.2.3 加固）**：双击 `install.bat` 编译前会自动检测 `Revit.exe` 是否占锁，编译完列出本机探测到的 **DeepSeek Harness (`dsh`) / Cursor / Claude Desktop / Cline (VS Code) / Trae / Cherry Studio** 配置文件，**默认 `[y/N]` 不擅自修改**，仅在你明确输入 `y`（或传 `-AutoConfigure`）后自动备份并写入配置；终端输出默认隐藏明文 Token 防截图泄露；
 - **一键撤回与快照备份**：每次建模自动写入 `MCP:<batch_id>` 批次标签，画错直接 `revit_rollback_batch` 一键清空重来；大改前可 `revit_checkpoint` 一键留存时间戳备份；
 - **全原生编译 + 内存防泄漏 + 本地门锁**：全部 52 个内置工具（50 个 C# 原生路由 + 2 个本地 Python 工具）零动态编译内存泄漏，`/exec` 启用 SHA-256 编译缓存且支持 `REVIT_BRIDGE_DISABLE_EXEC=1` 禁用；本地端口内置 **`X-Bridge-Token` 鉴权 + 拒绝浏览器跨域 `Origin` 请求**。
 - **深度适配中国本土建筑/土木建模与 BIM 考试**：
@@ -142,27 +159,34 @@
 
 ## 3 步极速安装
 
-### 环境要求
-- Windows 10 / 11 (64-bit)
-- Autodesk Revit 2018 (x64)
-- Python 3.8+（建议官方安装包，避开 Windows Store 空壳）
+### 环境要求（仅限 Windows x64）
+- **Windows 10 / 11 (64-bit)**（`package.json` 已声明 `"os": ["win32"]`，不支持 macOS / Linux）
+- **Autodesk Revit 2018 (x64)**
+- **Python 3.8+**（DSH Desktop 内置 Python 3.12；`dsh web` 或其他客户端请安装官方 Python 3.8+，避开 Windows Store 空壳）
 
-### 方式 A：DeepSeek Harness (`dsh-market`) 一键安装（推荐 DSH 用户）
-1. 在 DSH 的 **Plugins → Plugin Market** 中搜索 `revit2018-mcp` 一键安装，或在命令行安装预构建包：
-   ```sh
-   dsh plugin --profile web add -w "https://github.com/qxianhong177-blip/revit2018-mcp/releases/download/v5.2.2/revit2018-mcp-5.2.2.tgz"
-   ```
-   > 该插件包自动向 DSH 注册 `revit2018-bridge` stdio MCP 服务（优先复用 DSH 内置 Python 或本机 Python 3，跳过 Windows Store 空壳）并附带 `revit2018-mcp` 建模工作流 Skill。
-2. **首次在 Windows 使用前，需安装 Revit 2018 端 C# 插件（仅需一次）**：先关闭 Revit 2018，双击已安装插件目录下的 `install.bat`（例如 `%USERPROFILE%\.dsh\profiles\desktop\node_modules\revit2018-mcp\install.bat`），等待 3 秒编译注册完成后重启 Revit 2018 并点击 **“总是加载 (Always Load)”**（`install.bat` 会自动识别 DSH 插件包，不会重复写入冲突配置）。
-3. 重启后运行 `doctor.bat` 确认全绿即可开始建模。
+### 方式 A：通过 DeepSeek Harness (`dsh-market`) 安装（2 步：市场装 MCP + 首次注册 Revit 插件）
+> **先说清楚**：市场安装只负责把 Python MCP 服务和安装/安全护栏 Skill 装进 DSH；要驱动 Revit 2018，**首次使用前必须在 Windows 本机运行一次 `install.bat`** 来现场编译并注册 Revit 2018 的 C# Add-in。
+
+1. **安装 DSH 插件包**（二选一）：
+   - **DSH Desktop 图形界面**：打开 **Plugins → Plugin Market**，搜索 `revit2018-mcp` 安装（落盘在 `profiles\desktop`）；
+   - **命令行**（把 `<profile>` 换为你实际使用的 profile，如 `desktop` 或 `web`）：
+     ```sh
+     dsh plugin --profile <profile> add -w "https://github.com/qxianhong177-blip/revit2018-mcp/releases/download/v5.2.3/revit2018-mcp-5.2.3.tgz"
+     ```
+2. **首次注册 Revit 2018 端 C# 插件（仅需一次）**：
+   - 先关闭正在运行的 Revit 2018；
+   - 运行对应 profile 插件目录里的 `install.bat`（无需手翻目录——直接在 DSH 聊天里让 AI 调用一次 `revit_health()`，它会自动返回当前 profile 下精确的 `install.ps1` 一键命令；常见路径如下）：
+     - DSH Desktop：`%USERPROFILE%\.dsh\profiles\desktop\node_modules\revit2018-mcp\install.bat`
+     - `dsh web` / 自定义 profile：`%USERPROFILE%\.dsh\profiles\<profile>\node_modules\revit2018-mcp\install.bat`
+   - 安装脚本会用系统自带 `csc.exe` 编译未签名的本地 DLL 并写入 `.addin`（自动识别 DSH 插件包，不会重复写入冲突配置）；重启 Revit 2018 后在弹窗点击 **“总是加载 (Always Load)”**，再用 `doctor.bat` 核对全绿即可。
 
 ### 方式 B：通用客户端（Cursor / Claude Desktop / Cline / Trae / Antigravity）3 步安装
 
 ### 第 1 步：下载安装压缩包或克隆仓库
-- **小白直接下载（推荐）**：前往右侧 [Releases 最新发行版](https://github.com/qxianhong177-blip/revit2018-mcp/releases/latest)，下载 **`revit2018-mcp-v5.2.2.zip`** 并完整解压到本地任意文件夹（不要在压缩包预览界面里直接双击）。
+- **小白直接下载（推荐）**：前往右侧 [Releases 最新发行版](https://github.com/qxianhong177-blip/revit2018-mcp/releases/latest)，下载 **`revit2018-mcp-v5.2.3.zip`** 并完整解压到本地任意文件夹（不要在压缩包预览界面里直接双击）。
   - 可选校验压缩包完整性（与 Release 页 `SHA256SUMS.txt` 对比）：
     ```powershell
-    Get-FileHash .\revit2018-mcp-v5.2.2.zip -Algorithm SHA256
+    Get-FileHash .\revit2018-mcp-v5.2.3.zip -Algorithm SHA256
     ```
 - **使用 Git / AI Agent 自动拉取**：
   ```powershell
@@ -173,7 +197,7 @@
 ### 第 2 步：一键安装（双击即可）
 请先**关闭正在运行的 Revit 2018**（防止 DLL 文件被占用；若忘了关闭，`install.ps1` 会自动检测并提醒你先保存退出），然后：
 
-- **最简单（推荐小白）**：直接鼠标双击根目录下的 **`install.bat`**，等待 3 秒自动编译注册完成，最后脚本会自动识别你电脑上已安装的 **DeepSeek Harness / Cursor / Claude Desktop / Cline / Trae / Cherry Studio**，按一下回车 **`Y`** 即可自动备份并写好配置！
+- **最简单（推荐小白）**：直接鼠标双击根目录下的 **`install.bat`**，等待 3 秒自动编译注册完成；最后脚本会列出本机探测到的 **DeepSeek Harness / Cursor / Claude Desktop / Cline / Trae / Cherry Studio** 配置文件（默认 `[y/N]` 不修改，需要自动写入时输入 **`y`** 回车即可备份并写入；默认不在控制台打印明文 Token）。
 - **命令行方式**（如需手动指定非常规 Revit 安装目录、全自动静默配置或先演练）：
   ```powershell
   # 默认自动探测安装（交互确认是否自动写客户端配置）
