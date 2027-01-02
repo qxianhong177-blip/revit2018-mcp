@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Zero-dependency automated test suite for Revit 2018 Bridge MCP v5.2.0."""
+"""Zero-dependency automated test suite for Revit 2018 Bridge MCP v5.2.1."""
 import http.server
 import json
 import os

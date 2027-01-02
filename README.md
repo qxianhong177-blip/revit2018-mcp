@@ -1,7 +1,7 @@
 # Revit 2018 Bridge MCP (`revit2018-bridge`)
 
 > **专为国内高校土木 / 建筑 / 工程造价 / BIM 专业大学生打造的开源 Revit 2018 MCP 服务**  
-> Zero-dependency C# Add-in + Python stdio MCP Server (`v5.2.0`, **52 Native Tools**) for **Autodesk Revit 2018** (.NET Framework 4.6)
+> Zero-dependency C# Add-in + Python stdio MCP Server (`v5.2.1`, **52 Native Tools**) for **Autodesk Revit 2018** (.NET Framework 4.6)
 
 [![Revit](https://img.shields.io/badge/Autodesk%20Revit-2018%20(x64)-0696D7?style=flat-square)](#)
 [![MCP](https://img.shields.io/badge/Protocol-MCP%20stdio-10B981?style=flat-square)](#)
@@ -81,6 +81,10 @@
 
 ## 核心特性
 
+- **四轮代码审查级生产健壮性加固（v5.2.1 新增）**：
+  - **严格诚实的状态与原子回滚**：100% 检查全部 `Transaction.Commit()` 与 `SubTransaction.Commit()` 返回值；所有响应统一回报真实 `committed` 与 `succeeded_ids`；任何畸形参数、`NaN`/`Infinity`、越界 RGB/尺寸、类型错误或部分失败均直接拒绝或整单回滚，杜绝“嘴硬报 `ok: true` + 静默兜底”；
+  - **防误伤共享族与级联删除守卫**：修改楼板厚度或柱/梁/基础/门窗类型参数时自动隔离复制（零推移同类型其他构件）；`revit_delete_elements` 与 `revit_rollback_batch` 内置关键基础设施级联拦截（`Level/Grid/View/ElementType/Family/ProjectInfo/Phase/Material/ReferencePlane/Dimension/Group/Link`）及 `dry_run` 真实级联模拟；
+  - **防丢更改弹窗护盾 + 跨进程原子落盘回滚账本**：全路由挂接防破坏弹窗盾（命中保存/删除类弹窗仅试 `Cancel`，绝不误点 `No`/`Ok`）；回滚账本按文档路径+项目指纹跨进程加锁、`fsync` + `File.Replace` 原子落盘且损坏自动备份隔离；`revit_inspect_rvt_readonly` / `revit_inspect_rfa` 改为只读临时副本隔离打开；`revit_export_view` 杜绝找不到视图静默导活动视图及旧 PNG 冒充新图；
 - **真正零依赖**：
   - Revit 端插件 `Revit2018Bridge.cs` 使用 Windows 自带 `.NET Framework 4.x csc.exe` 直接编译，**不需要安装 Visual Studio 或 NuGet**；
   - MCP 端 `revit2018_mcp.py` 仅使用 Python 3 标准库，**不需要 `pip install`**；
@@ -128,10 +132,10 @@
 - Python 3.8+（建议官方安装包，避开 Windows Store 空壳）
 
 ### 第 1 步：下载安装压缩包或克隆仓库
-- **小白直接下载（推荐）**：前往右侧 [Releases 最新发行版](https://github.com/qxianhong177-blip/revit2018-mcp/releases/latest)，下载 **`revit2018-mcp-v5.2.0.zip`** 并完整解压到本地任意文件夹（不要在压缩包预览界面里直接双击）。
+- **小白直接下载（推荐）**：前往右侧 [Releases 最新发行版](https://github.com/qxianhong177-blip/revit2018-mcp/releases/latest)，下载 **`revit2018-mcp-v5.2.1.zip`** 并完整解压到本地任意文件夹（不要在压缩包预览界面里直接双击）。
   - 可选校验压缩包完整性（与 Release 页 `SHA256SUMS.txt` 对比）：
     ```powershell
-    Get-FileHash .\revit2018-mcp-v5.2.0.zip -Algorithm SHA256
+    Get-FileHash .\revit2018-mcp-v5.2.1.zip -Algorithm SHA256
     ```
 - **使用 Git / AI Agent 自动拉取**：
   ```powershell
