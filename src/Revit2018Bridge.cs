@@ -310,29 +310,33 @@ namespace Revit2018Bridge
             var tryResults = new List<int>();
             if (td != null)
             {
-                // Always prefer non-destructive Cancel / No / Close first!
+                // Always prefer Cancel first (safe across ALL Yes/No/Cancel polarities).
                 tryResults.Add((int)TaskDialogResult.Cancel);
-                tryResults.Add((int)TaskDialogResult.No);
-                tryResults.Add((int)TaskDialogResult.Close);
-                // Only fall back to Ok on strictly non-cancellable, inspectable, non-destructive informational dialogs
-                if (e != null && !e.Cancellable && !looksDestructive && hasInspectableText)
-                    tryResults.Add((int)TaskDialogResult.Ok);
+                // NEVER click No/Close on destructive or uninspectable dialogs (e.g. "Save changes? Yes/No" where No discards unsaved work!)
+                if (!looksDestructive && hasInspectableText)
+                {
+                    tryResults.Add((int)TaskDialogResult.No);
+                    tryResults.Add((int)TaskDialogResult.Close);
+                    if (e != null && !e.Cancellable)
+                        tryResults.Add((int)TaskDialogResult.Ok);
+                }
             }
             else if (mb != null)
             {
                 // Win32 MessageBox: 2=IDCANCEL, 7=IDNO, 1=IDOK. DialogType low nibble 0 == MB_OK (pure single-OK info box).
                 int mbButtons = mb.DialogType & 0x0F;
                 tryResults.Add(2);
-                tryResults.Add(7);
-                if (mbButtons == 0 && e != null && !e.Cancellable && !looksDestructive && hasInspectableText)
-                    tryResults.Add(1);
+                if (!looksDestructive && hasInspectableText)
+                {
+                    tryResults.Add(7);
+                    if (mbButtons == 0 && e != null && !e.Cancellable)
+                        tryResults.Add(1);
+                }
             }
             else
             {
-                // Unknown dialog class: NEVER auto-click Ok; only safe Cancel/No/Close.
+                // Unknown dialog class: ONLY safe Cancel (never No/Close/Ok).
                 tryResults.Add((int)TaskDialogResult.Cancel);
-                tryResults.Add((int)TaskDialogResult.No);
-                tryResults.Add((int)TaskDialogResult.Close);
             }
 
             string lastErr = null;
@@ -2173,10 +2177,21 @@ namespace Revit2018Bridge
 
         private Dictionary<string, object> ExportOneView(UIDocument uidoc, Document doc, string viewName, string viewType, int viewId, string outPath, int widthPx)
         {
+            bool callerSpecifiedView = !string.IsNullOrWhiteSpace(viewName) || !string.IsNullOrWhiteSpace(viewType) || viewId > 0;
             View target = RevitHelpers.FindView(doc, viewName, viewType, viewId);
-            if (target == null && uidoc != null) target = uidoc.ActiveView;
+            // Only default to ActiveView when the caller did NOT specify any view_name / view_type / view_id!
+            if (target == null && !callerSpecifiedView && uidoc != null) target = uidoc.ActiveView;
             if (target == null)
-                return new Dictionary<string, object> { { "ok", false }, { "error", "View not found: " + (viewName ?? "") } };
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "committed", false },
+                    { "error", callerSpecifiedView
+                        ? string.Format("View not found (view_name='{0}', view_type='{1}', view_id={2}).", viewName ?? "", viewType ?? "", viewId)
+                        : "No active view found to export." }
+                };
+            }
 
             if (string.IsNullOrEmpty(outPath))
             {
@@ -2190,10 +2205,14 @@ namespace Revit2018Bridge
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             }
 
-            string baseNoExt = Path.Combine(Path.GetDirectoryName(outPath), Path.GetFileNameWithoutExtension(outPath));
+            string dirPath = Path.GetDirectoryName(outPath);
+            if (string.IsNullOrEmpty(dirPath)) dirPath = Path.GetTempPath();
+            // Export to a fresh unique temp prefix so pre-existing stale PNGs can NEVER masquerade as newly exported images!
+            string tempPrefix = "__mcp_exp_" + Guid.NewGuid().ToString("N");
+            string tempBaseNoExt = Path.Combine(dirPath, tempPrefix);
             var opts = new ImageExportOptions
             {
-                FilePath = baseNoExt,
+                FilePath = tempBaseNoExt,
                 HLRandWFViewsFileType = ImageFileType.PNG,
                 ShadowViewsFileType = ImageFileType.PNG,
                 ImageResolution = ImageResolution.DPI_150,
@@ -2204,31 +2223,45 @@ namespace Revit2018Bridge
             };
             opts.SetViewsAndSheets(new List<ElementId> { target.Id });
 
-            string dirPath = Path.GetDirectoryName(baseNoExt);
-            string prefix = Path.GetFileName(baseNoExt);
-            var before = new HashSet<string>(Directory.GetFiles(dirPath, prefix + "*.png"));
-
-            doc.ExportImage(opts);
-
-            var after = Directory.GetFiles(dirPath, prefix + "*.png")
-                .OrderByDescending(f => File.GetLastWriteTimeUtc(f)).ToList();
-            string exported = after.FirstOrDefault(f => !before.Contains(f)) ?? after.FirstOrDefault();
-
-            if (!string.IsNullOrEmpty(exported) && !string.Equals(exported, outPath, StringComparison.OrdinalIgnoreCase))
+            string exported = null;
+            try
             {
-                if (File.Exists(outPath)) File.Delete(outPath);
-                File.Move(exported, outPath);
-                exported = outPath;
+                doc.ExportImage(opts);
+                var freshFiles = Directory.GetFiles(dirPath, tempPrefix + "*.png")
+                    .OrderByDescending(f => File.GetLastWriteTimeUtc(f)).ToList();
+                string fresh = freshFiles.FirstOrDefault();
+                if (!string.IsNullOrEmpty(fresh) && File.Exists(fresh) && new FileInfo(fresh).Length > 0)
+                {
+                    if (File.Exists(outPath)) File.Delete(outPath);
+                    File.Move(fresh, outPath);
+                    exported = outPath;
+                }
+            }
+            finally
+            {
+                try
+                {
+                    foreach (string leftover in Directory.GetFiles(dirPath, tempPrefix + "*.png"))
+                    {
+                        try { File.Delete(leftover); } catch { }
+                    }
+                }
+                catch { }
             }
 
-            return new Dictionary<string, object>
+            bool exportOk = !string.IsNullOrEmpty(exported) && File.Exists(exported) && new FileInfo(exported).Length > 0;
+            var res = new Dictionary<string, object>
             {
-                { "ok", !string.IsNullOrEmpty(exported) && File.Exists(exported) },
+                { "ok", exportOk },
+                { "committed", false },
                 { "view_name", target.Name },
                 { "view_id", target.Id.IntegerValue },
                 { "view_type", target.ViewType.ToString() },
-                { "file_path", exported }
+                { "file_path", exportOk ? exported : null }
             };
+            if (!exportOk)
+                res["error"] = "Revit ExportImage did not produce a new PNG file for view '" + target.Name + "'.";
+            return res;
         }
 
         private Dictionary<string, object> HandleExportView(UIDocument uidoc, Document doc, Dictionary<string, object> payload)
