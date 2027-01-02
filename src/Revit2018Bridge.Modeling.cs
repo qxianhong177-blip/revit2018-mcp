@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using Autodesk.Revit.DB;
 using Autodesk.Revit.DB.Architecture;
 using Autodesk.Revit.DB.Structure;
@@ -18,31 +19,73 @@ namespace Revit2018Bridge
     {
         private static readonly object _batchLock = new object();
         private static int _batchSeq = 0;
+        private static readonly List<string> _recentBatchOrder = new List<string>();
 
         private static string MakeBatchId(Dictionary<string, object> payload, string prefix)
         {
             string userBatch = GetString(payload, "batch_id", null);
-            if (!string.IsNullOrEmpty(userBatch)) return userBatch.Trim();
-            int seq;
-            lock (_batchLock) { _batchSeq++; seq = _batchSeq; }
-            return string.Format("{0}_{1}_{2:D3}", prefix, DateTime.Now.ToString("HHmmss"), seq);
+            string bid;
+            if (!string.IsNullOrEmpty(userBatch))
+            {
+                bid = userBatch.Trim().Replace("|", "_");
+            }
+            else
+            {
+                int seq;
+                lock (_batchLock) { _batchSeq++; seq = _batchSeq; }
+                bid = string.Format("{0}_{1:D3}_{2}", DateTime.Now.ToString("yyyyMMdd_HHmmss"), seq, prefix);
+            }
+            lock (_batchLock)
+            {
+                _recentBatchOrder.RemoveAll(x => string.Equals(x, bid, StringComparison.OrdinalIgnoreCase));
+                _recentBatchOrder.Add(bid);
+                if (_recentBatchOrder.Count > 256) _recentBatchOrder.RemoveAt(0);
+            }
+            return bid;
         }
 
-        private static void TagBatch(Document doc, IEnumerable<ElementId> ids, string batchId)
+        private static string ExtractMcpBatchId(string comment)
         {
-            if (string.IsNullOrEmpty(batchId) || ids == null) return;
+            if (string.IsNullOrEmpty(comment)) return null;
+            Match m = Regex.Match(comment, @"(?:^|\|\s*)MCP:([^\s|]+)");
+            return m.Success ? m.Groups[1].Value.Trim() : null;
+        }
+
+        private static int TagBatch(Document doc, IEnumerable<ElementId> ids, string batchId)
+        {
+            if (string.IsNullOrEmpty(batchId) || ids == null) return 0;
             string marker = "MCP:" + batchId;
+            int tagged = 0;
             foreach (ElementId id in ids)
             {
                 if (id == null || id == ElementId.InvalidElementId) continue;
                 Element el = doc.GetElement(id);
                 if (el == null) continue;
                 Parameter p = el.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);
-                if (p != null && !p.IsReadOnly)
+                if (p != null && !p.IsReadOnly && p.StorageType == StorageType.String)
                 {
-                    try { p.Set(marker); } catch { }
+                    try
+                    {
+                        string existing = (p.AsString() ?? "").Trim();
+                        string nextVal;
+                        if (string.IsNullOrEmpty(existing))
+                        {
+                            nextVal = marker;
+                        }
+                        else if (Regex.IsMatch(existing, @"(?:^|\|\s*)MCP:[^\s|]+"))
+                        {
+                            nextVal = Regex.Replace(existing, @"MCP:[^\s|]+", marker);
+                        }
+                        else
+                        {
+                            nextVal = existing + " | " + marker;
+                        }
+                        if (p.Set(nextVal)) tagged++;
+                    }
+                    catch { }
                 }
             }
+            return tagged;
         }
 
         private static double Hypot2D(double dx, double dy) { return Math.Sqrt(dx * dx + dy * dy); }
@@ -216,9 +259,7 @@ namespace Revit2018Bridge
             {
                 Parameter p = el.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);
                 if (p == null) continue;
-                string val = p.AsString();
-                if (string.IsNullOrEmpty(val) || !val.StartsWith("MCP:")) continue;
-                string bid = val.Substring(4).Trim();
+                string bid = ExtractMcpBatchId(p.AsString());
                 if (string.IsNullOrEmpty(bid)) continue;
                 List<Element> bucket;
                 if (!map.TryGetValue(bid, out bucket))
@@ -229,7 +270,7 @@ namespace Revit2018Bridge
                 bucket.Add(el);
             }
             var batches = new List<object>();
-            foreach (var kv in map.OrderBy(k => k.Key))
+            foreach (var kv in map.OrderBy(k => k.Value.Max(e => e.Id.IntegerValue)))
             {
                 var catCounts = kv.Value.Where(e => e.Category != null)
                     .GroupBy(e => e.Category.Name)
@@ -238,6 +279,7 @@ namespace Revit2018Bridge
                 {
                     { "batch_id", kv.Key },
                     { "element_count", kv.Value.Count },
+                    { "max_element_id", kv.Value.Max(e => e.Id.IntegerValue) },
                     { "categories", catCounts }
                 });
             }
@@ -259,9 +301,8 @@ namespace Revit2018Bridge
             {
                 Parameter p = el.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS);
                 if (p == null) continue;
-                string val = p.AsString();
-                if (string.IsNullOrEmpty(val) || !val.StartsWith("MCP:")) continue;
-                string bid = val.Substring(4).Trim();
+                string bid = ExtractMcpBatchId(p.AsString());
+                if (string.IsNullOrEmpty(bid)) continue;
                 List<ElementId> ids;
                 if (!byBatch.TryGetValue(bid, out ids)) { ids = new List<ElementId>(); byBatch[bid] = ids; }
                 ids.Add(el.Id);
@@ -271,7 +312,22 @@ namespace Revit2018Bridge
 
             if (string.Equals(target, "latest", StringComparison.OrdinalIgnoreCase))
             {
-                target = byBatch.Keys.OrderBy(k => k).Last();
+                string picked = null;
+                lock (_batchLock)
+                {
+                    for (int i = _recentBatchOrder.Count - 1; i >= 0; i--)
+                    {
+                        if (byBatch.ContainsKey(_recentBatchOrder[i]))
+                        {
+                            picked = _recentBatchOrder[i];
+                            break;
+                        }
+                    }
+                }
+                // Cross-restart / custom-name fallback: batch with highest monotonic Revit ElementId
+                if (string.IsNullOrEmpty(picked))
+                    picked = byBatch.OrderBy(kv => kv.Value.Max(id => id.IntegerValue)).Last().Key;
+                target = picked;
             }
             List<ElementId> toDelete;
             if (!byBatch.TryGetValue(target, out toDelete) || toDelete.Count == 0)
@@ -280,7 +336,7 @@ namespace Revit2018Bridge
                 {
                     { "ok", false },
                     { "error", "Batch not found: " + target },
-                    { "available_batches", byBatch.Keys.OrderBy(k => k).ToList() }
+                    { "available_batches", byBatch.OrderBy(kv => kv.Value.Max(id => id.IntegerValue)).Select(kv => kv.Key).ToList() }
                 };
             }
 
@@ -309,25 +365,42 @@ namespace Revit2018Bridge
             }
 
             BridgeFailurePreprocessor pre;
-            int deleted = 0;
+            var allDeleted = new HashSet<int>();
+            var failed = new List<string>();
+            TransactionStatus txStatus = TransactionStatus.Uninitialized;
             using (var tx = RevitHelpers.StartSafeTx(doc, "Rollback MCP Batch " + target, out pre))
             {
                 foreach (ElementId id in toDelete)
                 {
-                    if (doc.GetElement(id) != null)
+                    if (doc.GetElement(id) == null) continue;
+                    try
                     {
-                        try { doc.Delete(id); deleted++; } catch { }
+                        ICollection<ElementId> removed = doc.Delete(id);
+                        if (removed != null && removed.Count > 0)
+                        {
+                            foreach (ElementId rid in removed) allDeleted.Add(rid.IntegerValue);
+                        }
+                        else
+                        {
+                            failed.Add("#" + id.IntegerValue + ": doc.Delete returned 0 elements");
+                        }
                     }
+                    catch (Exception ex) { failed.Add("#" + id.IntegerValue + ": " + ex.Message); }
                 }
                 doc.Regenerate();
-                tx.Commit();
+                txStatus = tx.Commit();
             }
+            bool committed = (txStatus == TransactionStatus.Committed);
+            if (!committed) allDeleted.Clear();
             return new Dictionary<string, object>
             {
-                { "ok", true },
+                { "ok", committed && pre.Errors.Count == 0 && failed.Count == 0 && allDeleted.Count > 0 },
+                { "tx_status", txStatus.ToString() },
                 { "rolled_back_batch", target },
-                { "deleted_count", deleted },
-                { "warnings", pre.Warnings }
+                { "deleted_count", allDeleted.Count },
+                { "failed", failed },
+                { "warnings", pre.Warnings },
+                { "failure_errors", pre.Errors }
             };
         }
 
@@ -379,6 +452,8 @@ namespace Revit2018Bridge
             }
 
             BridgeFailurePreprocessor pre;
+            TransactionStatus txStatus = TransactionStatus.Uninitialized;
+            var createdGridIds = new HashSet<int>();
             using (var tx = RevitHelpers.StartSafeTx(doc, "Create Levels and Grids", out pre))
             {
                 ViewFamilyType fpVft = new FilteredElementCollector(doc).OfClass(typeof(ViewFamilyType))
@@ -393,6 +468,8 @@ namespace Revit2018Bridge
 
                     Level lv = RevitHelpers.GetLevel(doc, name);
                     bool isNew = false;
+                    double? prevElevMm = null;
+                    bool updatedElev = false;
                     if (lv == null)
                     {
                         lv = Level.Create(doc, RevitHelpers.MM(elevMm));
@@ -402,7 +479,12 @@ namespace Revit2018Bridge
                     }
                     else
                     {
-                        lv.Elevation = RevitHelpers.MM(elevMm);
+                        prevElevMm = Math.Round(RevitHelpers.ToMM(lv.Elevation), 2);
+                        if (Math.Abs(prevElevMm.Value - elevMm) > 0.1)
+                        {
+                            lv.Elevation = RevitHelpers.MM(elevMm);
+                            updatedElev = true;
+                        }
                     }
                     if (createPlan && fpVft != null)
                     {
@@ -418,7 +500,9 @@ namespace Revit2018Bridge
                             catch { }
                         }
                     }
-                    lvOut.Add(new Dictionary<string, object> { { "id", lv.Id.IntegerValue }, { "name", lv.Name }, { "elevation_mm", elevMm }, { "created", isNew } });
+                    var lvEntry = new Dictionary<string, object> { { "id", lv.Id.IntegerValue }, { "name", lv.Name }, { "elevation_mm", elevMm }, { "created", isNew } };
+                    if (updatedElev) { lvEntry["updated_elevation"] = true; lvEntry["previous_elevation_mm"] = prevElevMm; }
+                    lvOut.Add(lvEntry);
                 }
 
                 double minX = reqXGrids.Count > 0 ? reqXGrids.Min(g => GetDouble(g, "x_mm", 0)) : 0;
@@ -437,6 +521,7 @@ namespace Revit2018Bridge
                     Grid g = Grid.Create(doc, Line.CreateBound(RevitHelpers.PT(xMm, minY - extMm, 0), RevitHelpers.PT(xMm, maxY + extMm, 0)));
                     g.Name = gname;
                     createdIds.Add(g.Id);
+                    createdGridIds.Add(g.Id.IntegerValue);
                     gridOut.Add(new Dictionary<string, object> { { "id", g.Id.IntegerValue }, { "name", g.Name }, { "axis", "X" }, { "pos_mm", xMm } });
                 }
                 foreach (var gy in reqYGrids)
@@ -447,12 +532,13 @@ namespace Revit2018Bridge
                     Grid g = Grid.Create(doc, Line.CreateBound(RevitHelpers.PT(minX - extMm, yMm, 0), RevitHelpers.PT(maxX + extMm, yMm, 0)));
                     g.Name = gname;
                     createdIds.Add(g.Id);
+                    createdGridIds.Add(g.Id.IntegerValue);
                     gridOut.Add(new Dictionary<string, object> { { "id", g.Id.IntegerValue }, { "name", g.Name }, { "axis", "Y" }, { "pos_mm", yMm } });
                 }
 
-                // Auto-stretch ALL Grids vertically across full building Z range so upper tower stories (6F..RF) show full grids!
+                // Auto-stretch Grids vertically: always stretch newly created grids; stretch existing grids only when levels were added/updated
                 var allDocLevels = new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>().ToList();
-                if (allDocLevels.Count > 0)
+                if (allDocLevels.Count > 0 && (createdGridIds.Count > 0 || reqLevels.Count > 0))
                 {
                     double minElevFt = allDocLevels.Min(l => l.Elevation) - RevitHelpers.MM(3000.0);
                     double maxElevFt = allDocLevels.Max(l => l.Elevation) + RevitHelpers.MM(5000.0);
@@ -460,6 +546,7 @@ namespace Revit2018Bridge
                     {
                         foreach (Grid g in new FilteredElementCollector(doc).OfClass(typeof(Grid)).Cast<Grid>())
                         {
+                            if (reqLevels.Count == 0 && !createdGridIds.Contains(g.Id.IntegerValue)) continue;
                             try { g.SetVerticalExtents(minElevFt, maxElevFt); } catch { }
                         }
                     }
@@ -505,11 +592,11 @@ namespace Revit2018Bridge
 
                 TagBatch(doc, createdIds, batchId);
                 doc.Regenerate();
-                tx.Commit();
+                txStatus = tx.Commit();
             }
 
-            // v5.0.1 Fix #5: Clean up unused template default levels AFTER switching active view off '标高 1' (outside open tx!)
-            if (cleanupDefault && reqLevelNames.Count > 0)
+            // Clean up unused template default levels AFTER switching active view off '标高 1' (outside open tx!)
+            if (txStatus == TransactionStatus.Committed && cleanupDefault && reqLevelNames.Count > 0)
             {
                 var defaultNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "标高 1", "标高 2", "Level 1", "Level 2" };
                 try
@@ -527,36 +614,89 @@ namespace Revit2018Bridge
                 catch { }
 
                 BridgeFailurePreprocessor cleanPre;
+                var pendingClean = new List<Tuple<ElementId, string>>();
+                TransactionStatus cleanTxStatus = TransactionStatus.Uninitialized;
                 using (var txClean = RevitHelpers.StartSafeTx(doc, "Cleanup Default Template Levels", out cleanPre))
                 {
+                    // Collect ALL level references (including wall top/base constraints, stairs, rooms, columns, roofs, and views on sheets!)
                     var usedLevelIds = new HashSet<int>();
+                    BuiltInParameter[] lvRefParams = new BuiltInParameter[]
+                    {
+                        BuiltInParameter.WALL_BASE_CONSTRAINT,
+                        BuiltInParameter.WALL_HEIGHT_TYPE,
+                        BuiltInParameter.FAMILY_BASE_LEVEL_PARAM,
+                        BuiltInParameter.FAMILY_TOP_LEVEL_PARAM,
+                        BuiltInParameter.FAMILY_LEVEL_PARAM,
+                        BuiltInParameter.INSTANCE_REFERENCE_LEVEL_PARAM,
+                        BuiltInParameter.STAIRS_BASE_LEVEL_PARAM,
+                        BuiltInParameter.STAIRS_TOP_LEVEL_PARAM,
+                        BuiltInParameter.ROOF_BASE_LEVEL_PARAM,
+                        BuiltInParameter.LEVEL_PARAM,
+                        BuiltInParameter.SCHEDULE_LEVEL_PARAM
+                    };
+                    var viewsOnSheets = new HashSet<int>(
+                        new FilteredElementCollector(doc).OfClass(typeof(Viewport)).Cast<Viewport>()
+                            .Where(vp => vp.ViewId != null).Select(vp => vp.ViewId.IntegerValue));
+
                     foreach (Element el in new FilteredElementCollector(doc).WhereElementIsNotElementType())
                     {
-                        if (el is View || el is Level || el is Grid) continue;
+                        if (el is Level || el is Grid) continue;
+                        View vEl = el as View;
+                        if (vEl != null)
+                        {
+                            // Protect levels referenced by views placed on sheets, active view, or non-default views
+                            if (vEl.GenLevel != null && (viewsOnSheets.Contains(vEl.Id.IntegerValue)
+                                || (uidoc != null && uidoc.ActiveView != null && uidoc.ActiveView.Id == vEl.Id)
+                                || !defaultNames.Contains(vEl.Name)))
+                            {
+                                usedLevelIds.Add(vEl.GenLevel.Id.IntegerValue);
+                            }
+                            continue;
+                        }
                         if (el.LevelId != null && el.LevelId.IntegerValue > 0) usedLevelIds.Add(el.LevelId.IntegerValue);
+                        for (int pi = 0; pi < lvRefParams.Length; pi++)
+                        {
+                            Parameter rp = el.get_Parameter(lvRefParams[pi]);
+                            if (rp != null && rp.StorageType == StorageType.ElementId)
+                            {
+                                ElementId refId = rp.AsElementId();
+                                if (refId != null && refId.IntegerValue > 0) usedLevelIds.Add(refId.IntegerValue);
+                            }
+                        }
                     }
+
                     var allLvs = new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>().ToList();
                     foreach (Level dlv in allLvs)
                     {
                         if (defaultNames.Contains(dlv.Name) && !reqLevelNames.Contains(dlv.Name) && !usedLevelIds.Contains(dlv.Id.IntegerValue))
                         {
                             string dname = dlv.Name;
+                            ElementId did = dlv.Id;
                             try
                             {
-                                doc.Delete(dlv.Id);
-                                cleanedDefaults.Add(dname);
+                                ICollection<ElementId> delRes = doc.Delete(did);
+                                if (delRes != null && delRes.Count > 0) pendingClean.Add(Tuple.Create(did, dname));
                             }
                             catch { }
                         }
                     }
                     doc.Regenerate();
-                    txClean.Commit();
+                    cleanTxStatus = txClean.Commit();
+                }
+                // Only record cleaned_default_levels AFTER transaction actually commits and level is gone!
+                if (cleanTxStatus == TransactionStatus.Committed)
+                {
+                    foreach (var pc in pendingClean)
+                    {
+                        if (doc.GetElement(pc.Item1) == null) cleanedDefaults.Add(pc.Item2);
+                    }
                 }
             }
 
             return new Dictionary<string, object>
             {
-                { "ok", pre.Errors.Count == 0 },
+                { "ok", txStatus == TransactionStatus.Committed && pre.Errors.Count == 0 },
+                { "tx_status", txStatus.ToString() },
                 { "batch_id", batchId },
                 { "levels", lvOut },
                 { "cleaned_default_levels", cleanedDefaults },
@@ -684,9 +824,31 @@ namespace Revit2018Bridge
 
             var allFt = new FilteredElementCollector(doc).OfClass(typeof(FloorType)).Cast<FloorType>()
                 .Where(f => !f.IsFoundationSlab && f.GetCompoundStructure() != null).ToList();
-            FloorType ft = !string.IsNullOrEmpty(ftName)
-                ? (allFt.FirstOrDefault(x => x.Name == ftName) ?? allFt.FirstOrDefault(x => x.Name.IndexOf(ftName, StringComparison.OrdinalIgnoreCase) >= 0) ?? allFt.First())
-                : (oldFloor != null ? oldFloor.FloorType : allFt.First());
+            if (allFt.Count == 0)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "No valid FloorType with CompoundStructure found in document." } };
+
+            if (thicknessOpt.HasValue && thicknessOpt.Value <= 10.0)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "thickness_mm must be > 10mm (received " + thicknessOpt.Value + ")." } };
+
+            FloorType ft = null;
+            if (!string.IsNullOrEmpty(ftName))
+            {
+                ft = allFt.FirstOrDefault(x => string.Equals(x.Name, ftName, StringComparison.OrdinalIgnoreCase))
+                    ?? allFt.FirstOrDefault(x => x.Name.IndexOf(ftName, StringComparison.OrdinalIgnoreCase) >= 0);
+                if (ft == null)
+                {
+                    return new Dictionary<string, object>
+                    {
+                        { "ok", false },
+                        { "error", "FloorType not found: " + ftName },
+                        { "available_floor_types", allFt.Select(x => x.Name).ToList() }
+                    };
+                }
+            }
+            else
+            {
+                ft = (oldFloor != null && oldFloor.FloorType != null) ? oldFloor.FloorType : allFt.First();
+            }
 
             double offsetMm = 0.0;
             if (offsetOpt.HasValue) offsetMm = offsetOpt.Value;
@@ -699,126 +861,159 @@ namespace Revit2018Bridge
             BridgeFailurePreprocessor pre;
             ElementId newId = ElementId.InvalidElementId;
             var openingIds = new List<int>();
+            TransactionStatus txStatus = TransactionStatus.Uninitialized;
+            string thickErr = null;
             using (var tx = RevitHelpers.StartSafeTx(doc, replaceFloorId > 0 ? "Replace Floor" : "Create Floor", out pre))
             {
-                // v5.2.0: Optional native thickness_mm via CompoundStructure (duplicates FloorType safely)
-                if (thicknessOpt.HasValue && thicknessOpt.Value > 10.0)
+                // Native thickness_mm via CompoundStructure: verify width, never reuse mismatched type, never collide on rounding!
+                if (thicknessOpt.HasValue)
                 {
-                    string wantName = !string.IsNullOrEmpty(ftName) ? ftName : string.Format("楼板_{0:0}mm", thicknessOpt.Value);
-                    FloorType existingT = allFt.FirstOrDefault(x => string.Equals(x.Name, wantName, StringComparison.OrdinalIgnoreCase));
-                    if (existingT != null)
+                    double curWidthMm = RevitHelpers.ToMM(ft.GetCompoundStructure().GetWidth());
+                    if (Math.Abs(curWidthMm - thicknessOpt.Value) > 0.5)
                     {
-                        ft = existingT;
-                    }
-                    else
-                    {
-                        FloorType dup = ft.Duplicate(wantName) as FloorType;
-                        if (dup != null)
+                        string baseStem = !string.IsNullOrEmpty(ftName) ? ft.Name : "楼板";
+                        baseStem = Regex.Replace(baseStem, @"_\d+(?:\.\d+)?mm$", "", RegexOptions.IgnoreCase);
+                        string wantName = string.Format("{0}_{1:0.##}mm", baseStem, thicknessOpt.Value);
+                        FloorType matchingExisting = allFt.FirstOrDefault(x =>
+                            string.Equals(x.Name, wantName, StringComparison.OrdinalIgnoreCase) &&
+                            Math.Abs(RevitHelpers.ToMM(x.GetCompoundStructure().GetWidth()) - thicknessOpt.Value) <= 0.5);
+                        if (matchingExisting != null)
                         {
-                            RevitHelpers.SetFloorTypeThicknessMM(dup, thicknessOpt.Value);
-                            ft = dup;
+                            ft = matchingExisting;
                         }
-                    }
-                }
-
-                if (oldFloor != null)
-                {
-                    doc.Delete(oldFloor.Id);
-                    doc.Regenerate();
-                }
-
-                // v5.2.0: Place curve loop at lv.Elevation (not Z=0) so upper-story slabs never drop to Z=0!
-                double lvElevMm = RevitHelpers.ToMM(lv.Elevation);
-                CurveArray ca = new CurveArray();
-                for (int i = 0; i < pts.Count; i++)
-                {
-                    double[] a = pts[i], b = pts[(i + 1) % pts.Count];
-                    if (Hypot2D(b[0] - a[0], b[1] - a[1]) < 5.0) continue;
-                    ca.Append(Line.CreateBound(RevitHelpers.PT(a[0], a[1], lvElevMm), RevitHelpers.PT(b[0], b[1], lvElevMm)));
-                }
-                Floor fl = doc.Create.NewFloor(ca, ft, lv, structural);
-                Parameter lvP = fl.get_Parameter(BuiltInParameter.LEVEL_PARAM);
-                if (lvP != null && !lvP.IsReadOnly && lvP.AsElementId().IntegerValue != lv.Id.IntegerValue)
-                    lvP.Set(lv.Id);
-                Parameter op = fl.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM);
-                if (op != null && !op.IsReadOnly) op.Set(RevitHelpers.MM(offsetMm));
-                newId = fl.Id;
-                TagBatch(doc, new[] { newId }, batchId);
-                doc.Regenerate();
-
-                // Optional v3.2 inline openings_mm: cut stairwell / shaft openings in the same atomic transaction
-                if (payload.ContainsKey("openings_mm") && payload["openings_mm"] is IEnumerable)
-                {
-                    double zMm = RevitHelpers.ToMM(lv.Elevation) + offsetMm;
-                    foreach (object oItem in (IEnumerable)payload["openings_mm"])
-                    {
-                        var oPts = new List<double[]>();
-                        var oDict = oItem as Dictionary<string, object>;
-                        if (oDict != null)
+                        else
                         {
-                            double x0 = GetDouble(oDict, "min_x_mm", 0), x1 = GetDouble(oDict, "max_x_mm", 0);
-                            double y0 = GetDouble(oDict, "min_y_mm", 0), y1 = GetDouble(oDict, "max_y_mm", 0);
-                            if (x1 > x0 + 50 && y1 > y0 + 50)
+                            string uniqueName = wantName;
+                            int sfx = 2;
+                            while (allFt.Any(x => string.Equals(x.Name, uniqueName, StringComparison.OrdinalIgnoreCase)))
                             {
-                                oPts.Add(new double[] { x0, y0 });
-                                oPts.Add(new double[] { x1, y0 });
-                                oPts.Add(new double[] { x1, y1 });
-                                oPts.Add(new double[] { x0, y1 });
+                                uniqueName = wantName + "_" + sfx;
+                                sfx++;
+                            }
+                            FloorType dup = ft.Duplicate(uniqueName) as FloorType;
+                            if (dup == null || !RevitHelpers.SetFloorTypeThicknessMM(dup, thicknessOpt.Value))
+                            {
+                                thickErr = "Failed to set CompoundStructure thickness_mm=" + thicknessOpt.Value + " on duplicated FloorType '" + uniqueName + "'.";
+                                tx.RollBack();
+                            }
+                            else
+                            {
+                                ft = dup;
                             }
                         }
-                        else if (oItem is IEnumerable)
+                    }
+                }
+
+                if (string.IsNullOrEmpty(thickErr))
+                {
+                    if (oldFloor != null)
+                    {
+                        doc.Delete(oldFloor.Id);
+                        doc.Regenerate();
+                    }
+
+                    // Place curve loop at lv.Elevation (not Z=0) so upper-story slabs never drop to Z=0!
+                    double lvElevMm = RevitHelpers.ToMM(lv.Elevation);
+                    CurveArray ca = new CurveArray();
+                    for (int i = 0; i < pts.Count; i++)
+                    {
+                        double[] a = pts[i], b = pts[(i + 1) % pts.Count];
+                        if (Hypot2D(b[0] - a[0], b[1] - a[1]) < 5.0) continue;
+                        ca.Append(Line.CreateBound(RevitHelpers.PT(a[0], a[1], lvElevMm), RevitHelpers.PT(b[0], b[1], lvElevMm)));
+                    }
+                    Floor fl = doc.Create.NewFloor(ca, ft, lv, structural);
+                    Parameter lvP = fl.get_Parameter(BuiltInParameter.LEVEL_PARAM);
+                    if (lvP != null && !lvP.IsReadOnly && lvP.AsElementId().IntegerValue != lv.Id.IntegerValue)
+                        lvP.Set(lv.Id);
+                    Parameter op = fl.get_Parameter(BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM);
+                    if (op != null && !op.IsReadOnly) op.Set(RevitHelpers.MM(offsetMm));
+                    newId = fl.Id;
+                    TagBatch(doc, new[] { newId }, batchId);
+                    doc.Regenerate();
+
+                    // Optional inline openings_mm: cut stairwell / shaft openings in the same atomic transaction
+                    if (payload.ContainsKey("openings_mm") && payload["openings_mm"] is IEnumerable)
+                    {
+                        double zMm = RevitHelpers.ToMM(lv.Elevation) + offsetMm;
+                        foreach (object oItem in (IEnumerable)payload["openings_mm"])
                         {
-                            foreach (object ptObj in (IEnumerable)oItem)
+                            var oPts = new List<double[]>();
+                            var oDict = oItem as Dictionary<string, object>;
+                            if (oDict != null)
                             {
-                                var arr = ptObj as IEnumerable;
-                                if (arr == null) continue;
-                                var vals = new List<double>();
-                                foreach (object v in arr)
+                                double x0 = GetDouble(oDict, "min_x_mm", 0), x1 = GetDouble(oDict, "max_x_mm", 0);
+                                double y0 = GetDouble(oDict, "min_y_mm", 0), y1 = GetDouble(oDict, "max_y_mm", 0);
+                                if (x1 > x0 + 50 && y1 > y0 + 50)
                                 {
-                                    double dv;
-                                    if (v != null && double.TryParse(v.ToString(), out dv)) vals.Add(dv);
+                                    oPts.Add(new double[] { x0, y0 });
+                                    oPts.Add(new double[] { x1, y0 });
+                                    oPts.Add(new double[] { x1, y1 });
+                                    oPts.Add(new double[] { x0, y1 });
                                 }
-                                if (vals.Count >= 2) oPts.Add(new double[] { vals[0], vals[1] });
                             }
-                        }
-                        if (oPts.Count >= 3)
-                        {
-                            CurveArray oca = new CurveArray();
-                            for (int i = 0; i < oPts.Count; i++)
+                            else if (oItem is IEnumerable)
                             {
-                                double[] a = oPts[i], b = oPts[(i + 1) % oPts.Count];
-                                if (Hypot2D(b[0] - a[0], b[1] - a[1]) < 5.0) continue;
-                                oca.Append(Line.CreateBound(RevitHelpers.PT(a[0], a[1], zMm), RevitHelpers.PT(b[0], b[1], zMm)));
+                                foreach (object ptObj in (IEnumerable)oItem)
+                                {
+                                    var arr = ptObj as IEnumerable;
+                                    if (arr == null) continue;
+                                    var vals = new List<double>();
+                                    foreach (object v in arr)
+                                    {
+                                        double dv;
+                                        if (v != null && double.TryParse(v.ToString(), out dv)) vals.Add(dv);
+                                    }
+                                    if (vals.Count >= 2) oPts.Add(new double[] { vals[0], vals[1] });
+                                }
                             }
-                            Opening cutOp = doc.Create.NewOpening(fl, oca, true);
-                            if (cutOp != null) openingIds.Add(cutOp.Id.IntegerValue);
+                            if (oPts.Count >= 3)
+                            {
+                                CurveArray oca = new CurveArray();
+                                for (int i = 0; i < oPts.Count; i++)
+                                {
+                                    double[] a = oPts[i], b = oPts[(i + 1) % oPts.Count];
+                                    if (Hypot2D(b[0] - a[0], b[1] - a[1]) < 5.0) continue;
+                                    oca.Append(Line.CreateBound(RevitHelpers.PT(a[0], a[1], zMm), RevitHelpers.PT(b[0], b[1], zMm)));
+                                }
+                                Opening cutOp = doc.Create.NewOpening(fl, oca, true);
+                                if (cutOp != null) openingIds.Add(cutOp.Id.IntegerValue);
+                            }
                         }
+                        doc.Regenerate();
                     }
-                    doc.Regenerate();
-                }
 
-                tx.Commit();
+                    txStatus = tx.Commit();
+                }
             }
+
+            if (!string.IsNullOrEmpty(thickErr))
+                return new Dictionary<string, object> { { "ok", false }, { "error", thickErr }, { "warnings", pre.Warnings } };
 
             double[] zRangeMm = null;
             double areaM2 = 0.0;
-            Floor flOut = doc.GetElement(newId) as Floor;
+            double actualThickMm = 0.0;
+            Floor flOut = (txStatus == TransactionStatus.Committed && newId != ElementId.InvalidElementId) ? doc.GetElement(newId) as Floor : null;
             if (flOut != null)
             {
                 BoundingBoxXYZ fbb = flOut.get_BoundingBox(null);
                 if (fbb != null) zRangeMm = new double[] { RevitHelpers.ToMM(fbb.Min.Z), RevitHelpers.ToMM(fbb.Max.Z) };
                 Parameter pa = flOut.get_Parameter(BuiltInParameter.HOST_AREA_COMPUTED);
                 if (pa != null) areaM2 = Math.Round(pa.AsDouble() * 0.092903, 3);
+                CompoundStructure fcs = flOut.FloorType != null ? flOut.FloorType.GetCompoundStructure() : null;
+                if (fcs != null) actualThickMm = Math.Round(RevitHelpers.ToMM(fcs.GetWidth()), 2);
             }
+            bool thickVerified = !thicknessOpt.HasValue || Math.Abs(actualThickMm - thicknessOpt.Value) <= 2.0;
 
             return new Dictionary<string, object>
             {
-                { "ok", pre.Errors.Count == 0 },
+                { "ok", txStatus == TransactionStatus.Committed && pre.Errors.Count == 0 && flOut != null && thickVerified },
+                { "tx_status", txStatus.ToString() },
                 { "batch_id", batchId },
-                { "floor_id", newId.IntegerValue },
+                { "floor_id", flOut != null ? newId.IntegerValue : -1 },
                 { "replaced_floor_id", replaceFloorId > 0 ? (object)replaceFloorId : null },
                 { "opening_ids", openingIds },
-                { "floor_type", ft.Name },
+                { "floor_type", flOut != null && flOut.FloorType != null ? flOut.FloorType.Name : ft.Name },
+                { "actual_thickness_mm", actualThickMm },
                 { "level", lv.Name },
                 { "z_range_mm", zRangeMm },
                 { "area_m2", areaM2 },
@@ -844,13 +1039,31 @@ namespace Revit2018Bridge
             if (lv == null) return new Dictionary<string, object> { { "ok", false }, { "error", "Level not found: " + lvName } };
 
             var allRt = new FilteredElementCollector(doc).OfClass(typeof(RoofType)).Cast<RoofType>().ToList();
-            RoofType rt = !string.IsNullOrEmpty(rtName)
-                ? (allRt.FirstOrDefault(x => x.Name == rtName) ?? allRt.FirstOrDefault(x => x.Name.IndexOf(rtName, StringComparison.OrdinalIgnoreCase) >= 0) ?? allRt.First())
-                : (allRt.FirstOrDefault(x => x.FamilyName.Contains("基本") || x.FamilyName.Contains("Basic")) ?? allRt.First());
+            if (allRt.Count == 0) return new Dictionary<string, object> { { "ok", false }, { "error", "No RoofType found in document." } };
+            RoofType rt;
+            if (!string.IsNullOrEmpty(rtName))
+            {
+                rt = allRt.FirstOrDefault(x => string.Equals(x.Name, rtName, StringComparison.OrdinalIgnoreCase))
+                    ?? allRt.FirstOrDefault(x => x.Name.IndexOf(rtName, StringComparison.OrdinalIgnoreCase) >= 0);
+                if (rt == null)
+                {
+                    return new Dictionary<string, object>
+                    {
+                        { "ok", false },
+                        { "error", "RoofType not found: " + rtName },
+                        { "available_roof_types", allRt.Select(x => x.Name).ToList() }
+                    };
+                }
+            }
+            else
+            {
+                rt = allRt.FirstOrDefault(x => x.FamilyName.Contains("基本") || x.FamilyName.Contains("Basic")) ?? allRt.First();
+            }
 
             BridgeFailurePreprocessor pre;
             ElementId newId = ElementId.InvalidElementId;
             double minZ = 0, maxZ = 0;
+            TransactionStatus txStatus = TransactionStatus.Uninitialized;
             using (var tx = RevitHelpers.StartSafeTx(doc, "Create FootPrintRoof", out pre))
             {
                 CurveArray ca = new CurveArray();
@@ -885,14 +1098,16 @@ namespace Revit2018Bridge
                 doc.Regenerate();
                 BoundingBoxXYZ bb = roof.get_BoundingBox(null);
                 if (bb != null) { minZ = RevitHelpers.ToMM(bb.Min.Z); maxZ = RevitHelpers.ToMM(bb.Max.Z); }
-                tx.Commit();
+                txStatus = tx.Commit();
             }
 
+            bool exists = (txStatus == TransactionStatus.Committed && newId != ElementId.InvalidElementId && doc.GetElement(newId) != null);
             return new Dictionary<string, object>
             {
-                { "ok", pre.Errors.Count == 0 },
+                { "ok", exists && pre.Errors.Count == 0 },
+                { "tx_status", txStatus.ToString() },
                 { "batch_id", batchId },
-                { "roof_id", newId.IntegerValue },
+                { "roof_id", exists ? newId.IntegerValue : -1 },
                 { "roof_type", rt.Name },
                 { "z_range_mm", new double[] { minZ, maxZ } },
                 { "warnings", pre.Warnings },
@@ -930,6 +1145,7 @@ namespace Revit2018Bridge
             var placed = new List<object>();
 
             BridgeFailurePreprocessor pre;
+            TransactionStatus txStatusOp = TransactionStatus.Uninitialized;
             using (var tx = RevitHelpers.StartSafeTx(doc, "Place Openings Batch", out pre))
             {
                 foreach (var it in items)
@@ -937,11 +1153,24 @@ namespace Revit2018Bridge
                     int symIdInt = GetInt(it, "symbol_id", -1);
                     string symName = GetString(it, "symbol_name", null);
                     string famName = GetString(it, "family_name", null);
-                    FamilySymbol sym = symIdInt > 0
-                        ? doc.GetElement(new ElementId(symIdInt)) as FamilySymbol
-                        : allSyms.FirstOrDefault(s =>
-                            (string.IsNullOrEmpty(famName) || s.FamilyName.IndexOf(famName, StringComparison.OrdinalIgnoreCase) >= 0) &&
-                            (string.IsNullOrEmpty(symName) || s.Name.IndexOf(symName, StringComparison.OrdinalIgnoreCase) >= 0));
+                    FamilySymbol sym = null;
+                    if (symIdInt > 0)
+                    {
+                        sym = doc.GetElement(new ElementId(symIdInt)) as FamilySymbol;
+                    }
+                    else
+                    {
+                        // Exact match first (prevents "C1" matching "C10"), then case-insensitive substring fallback
+                        sym = allSyms.FirstOrDefault(s =>
+                            (string.IsNullOrEmpty(famName) || string.Equals(s.FamilyName, famName, StringComparison.OrdinalIgnoreCase)) &&
+                            (string.IsNullOrEmpty(symName) || string.Equals(s.Name, symName, StringComparison.OrdinalIgnoreCase)));
+                        if (sym == null)
+                        {
+                            sym = allSyms.FirstOrDefault(s =>
+                                (string.IsNullOrEmpty(famName) || s.FamilyName.IndexOf(famName, StringComparison.OrdinalIgnoreCase) >= 0) &&
+                                (string.IsNullOrEmpty(symName) || s.Name.IndexOf(symName, StringComparison.OrdinalIgnoreCase) >= 0));
+                        }
+                    }
                     if (sym == null) throw new Exception("Opening symbol not found: " + (famName ?? "") + "/" + (symName ?? symIdInt.ToString()));
                     string typeMark = GetString(it, "type_mark", null);
                     string instMark = GetString(it, "mark", null);
@@ -957,13 +1186,18 @@ namespace Revit2018Bridge
                         }
                         if (tmP != null && !tmP.IsReadOnly) try { tmP.Set(typeMark); } catch { }
                     }
-                    if (!sym.IsActive) sym.Activate();
+                    if (!sym.IsActive)
+                    {
+                        sym.Activate();
+                        doc.Regenerate();
+                    }
 
                     string lvName = GetString(it, "level", defLvName);
                     Level lv = RevitHelpers.GetLevel(doc, lvName);
                     if (lv == null) throw new Exception("Level not found: " + lvName);
 
                     int wallIdInt = GetInt(it, "wall_id", -1);
+                    bool hasXY = it.ContainsKey("x_mm") && it["x_mm"] != null && it.ContainsKey("y_mm") && it["y_mm"] != null;
                     double xMm = GetDouble(it, "x_mm", 0.0);
                     double yMm = GetDouble(it, "y_mm", 0.0);
                     double? alongMm = GetNullableDouble(it, "offset_along_wall_mm");
@@ -979,17 +1213,29 @@ namespace Revit2018Bridge
                     Wall hostWall = wallIdInt > 0 ? doc.GetElement(new ElementId(wallIdInt)) as Wall : null;
                     XYZ placePt = RevitHelpers.PT(xMm, yMm, 0);
 
-                    if (hostWall != null && alongMm.HasValue)
+                    if (hostWall != null)
                     {
                         LocationCurve lc = hostWall.Location as LocationCurve;
                         if (lc != null)
                         {
-                            double len = lc.Curve.Length;
-                            double norm = Math.Max(0.01, Math.Min(0.99, RevitHelpers.MM(alongMm.Value) / Math.Max(0.01, len)));
-                            placePt = lc.Curve.Evaluate(norm, true);
+                            if (alongMm.HasValue)
+                            {
+                                double len = lc.Curve.Length;
+                                double norm = Math.Max(0.01, Math.Min(0.99, RevitHelpers.MM(alongMm.Value) / Math.Max(0.01, len)));
+                                placePt = lc.Curve.Evaluate(norm, true);
+                            }
+                            else if (hasXY)
+                            {
+                                IntersectionResult ir = lc.Curve.Project(new XYZ(placePt.X, placePt.Y, lc.Curve.GetEndPoint(0).Z));
+                                if (ir != null) placePt = ir.XYZPoint;
+                            }
+                            else
+                            {
+                                placePt = lc.Curve.Evaluate(0.5, true);
+                            }
                         }
                     }
-                    else if (hostWall == null)
+                    else
                     {
                         // v5.0.1 Fix #1: NEVER mutate queryPt inside loop; skip Curtain Walls & prefer full-height Basic Walls (>=1500mm)!
                         XYZ queryPt = placePt;
@@ -1117,14 +1363,17 @@ namespace Revit2018Bridge
 
                 TagBatch(doc, createdIds, batchId);
                 doc.Regenerate();
-                tx.Commit();
+                txStatusOp = tx.Commit();
             }
 
+            bool committedOp = (txStatusOp == TransactionStatus.Committed);
+            var aliveIds = committedOp ? createdIds.Where(id => doc.GetElement(id) != null).ToList() : new List<ElementId>();
             return new Dictionary<string, object>
             {
-                { "ok", pre.Errors.Count == 0 },
+                { "ok", committedOp && pre.Errors.Count == 0 && aliveIds.Count == createdIds.Count && aliveIds.Count > 0 },
+                { "tx_status", txStatusOp.ToString() },
                 { "batch_id", batchId },
-                { "placed_count", createdIds.Count },
+                { "placed_count", aliveIds.Count },
                 { "openings", placed },
                 { "warnings", pre.Warnings },
                 { "failure_errors", pre.Errors }
@@ -1135,19 +1384,35 @@ namespace Revit2018Bridge
         {
             if (doc == null) return new Dictionary<string, object> { { "ok", false }, { "error", "No active document." } };
             string batchId = MakeBatchId(payload, "stair");
-            string mode = GetString(payload, "mode", "straight");
+            string mode = (GetString(payload, "mode", "straight") ?? "straight").Trim().ToLowerInvariant();
             string baseLvName = GetString(payload, "base_level", "F1");
             string topLvName = GetString(payload, "top_level", "F2");
             double widthMm = GetDouble(payload, "width_mm", 1200.0);
             int risers = GetInt(payload, "risers", 20);
+            double treadMm = GetDouble(payload, "tread_mm", 280.0);
+
+            if (widthMm < 500.0 || widthMm > 10000.0)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "width_mm must be between 500 and 10000mm." } };
+            if (risers < 2 || risers > 200)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "risers must be between 2 and 200." } };
+            if (treadMm < 150.0 || treadMm > 1000.0)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "tread_mm must be between 150 and 1000mm." } };
+            bool isTwoFlight = (mode == "u_shaped" || mode == "l_shaped");
+            if (isTwoFlight && risers < 4)
+                return new Dictionary<string, object> { { "ok", false }, { "error", string.Format("mode='{0}' requires risers >= 4 (at least 2 risers per flight); use mode='straight' for fewer risers.", mode) } };
 
             Level lvBase = RevitHelpers.GetLevel(doc, baseLvName);
             Level lvTop = RevitHelpers.GetLevel(doc, topLvName);
             if (lvBase == null || lvTop == null)
                 return new Dictionary<string, object> { { "ok", false }, { "error", "Base or top level not found." } };
+            if (lvTop.Elevation <= lvBase.Elevation + RevitHelpers.MM(200.0))
+                return new Dictionary<string, object> { { "ok", false }, { "error", string.Format("top_level '{0}' ({1:F0}mm) must be higher than base_level '{2}' ({3:F0}mm).", lvTop.Name, RevitHelpers.ToMM(lvTop.Elevation), lvBase.Name, RevitHelpers.ToMM(lvBase.Elevation)) } };
 
             ElementId stairId = ElementId.InvalidElementId;
             var preStair = new BridgeFailurePreprocessor();
+            var landingErrors = new List<string>();
+            TransactionStatus runTxStatus = TransactionStatus.Uninitialized;
+            bool sesCommitted = false;
 
             // StairsEditScope manages its own internal transaction!
             using (StairsEditScope ses = new StairsEditScope(doc, "Create Stair"))
@@ -1162,26 +1427,26 @@ namespace Revit2018Bridge
                         Parameter rp = st.get_Parameter(BuiltInParameter.STAIRS_DESIRED_NUMBER_OF_RISERS);
                         if (rp != null && !rp.IsReadOnly) rp.Set(risers);
                     }
-                    if (string.Equals(mode, "spiral", StringComparison.OrdinalIgnoreCase))
+                    if (mode == "spiral")
                     {
                         double[] c = GetDoubleArray(payload, "center_mm");
-                        double cx = c.Length >= 2 ? c[0] : 0;
-                        double cy = c.Length >= 2 ? c[1] : 0;
+                        if (c.Length < 2) throw new Exception("Spiral stair requires center_mm=[cx,cy] in mm.");
                         double radMm = GetDouble(payload, "radius_mm", 1200.0);
                         double startDeg = GetDouble(payload, "start_deg", 0.0);
                         double sweepDeg = GetDouble(payload, "sweep_deg", 180.0);
                         bool cw = GetBool(payload, "clockwise", false);
+                        if (radMm <= widthMm * 0.5) throw new Exception("Spiral radius_mm must exceed width_mm/2.");
                         StairsRun run = StairsRun.CreateSpiralRun(doc, stairId,
-                            new XYZ(RevitHelpers.MM(cx), RevitHelpers.MM(cy), lvBase.Elevation),
+                            new XYZ(RevitHelpers.MM(c[0]), RevitHelpers.MM(c[1]), lvBase.Elevation),
                             RevitHelpers.MM(radMm),
                             startDeg * Math.PI / 180.0,
                             sweepDeg * Math.PI / 180.0,
                             cw, StairsRunJustification.Center);
                         run.ActualRunWidth = RevitHelpers.MM(widthMm);
                     }
-                    else if (string.Equals(mode, "u_shaped", StringComparison.OrdinalIgnoreCase) || string.Equals(mode, "l_shaped", StringComparison.OrdinalIgnoreCase))
+                    else if (isTwoFlight)
                     {
-                        // v5.2.0: Native two-flight U-shaped (180°) or L-shaped (90°) staircase with automatic landing!
+                        // Native two-flight U-shaped (180°) or L-shaped (90°) staircase with verified landing depth!
                         double[] p0 = GetDoubleArray(payload, "p0");
                         if (p0.Length < 2) throw new Exception("u_shaped / l_shaped stair requires p0=[x,y] in mm.");
                         double[] dir = GetDoubleArray(payload, "direction");
@@ -1193,14 +1458,13 @@ namespace Revit2018Bridge
                         double sign = turn.StartsWith("r") ? -1.0 : 1.0;
                         double px = -dy * sign, py = dx * sign; // perpendicular turn direction
 
-                        double treadMm = GetDouble(payload, "tread_mm", 280.0);
-                        double gapMm = GetDouble(payload, "flight_gap_mm", 150.0);
-                        double landDepthMm = GetDouble(payload, "landing_depth_mm", Math.Max(widthMm, 1200.0));
-                        int r1 = Math.Max(2, risers / 2);
-                        int r2 = Math.Max(2, risers - r1);
+                        double gapMm = Math.Max(50.0, GetDouble(payload, "flight_gap_mm", 200.0));
+                        double landDepthMm = Math.Max(widthMm, GetDouble(payload, "landing_depth_mm", Math.Max(widthMm, 1200.0)));
+                        int r1 = risers / 2;
+                        int r2 = risers - r1; // r1 + r2 == risers, both >= 2
                         double len1Mm = Math.Max(600.0, (r1 - 1) * treadMm);
                         double len2Mm = Math.Max(600.0, (r2 - 1) * treadMm);
-                        double midElevFt = lvBase.Elevation + (lvTop.Elevation - lvBase.Elevation) * ((double)r1 / Math.Max(2, risers));
+                        double midElevFt = lvBase.Elevation + (lvTop.Elevation - lvBase.Elevation) * ((double)r1 / risers);
 
                         XYZ f1Start = new XYZ(RevitHelpers.MM(p0[0]), RevitHelpers.MM(p0[1]), lvBase.Elevation);
                         XYZ f1End = new XYZ(RevitHelpers.MM(p0[0] + dx * len1Mm), RevitHelpers.MM(p0[1] + dy * len1Mm), lvBase.Elevation);
@@ -1208,26 +1472,73 @@ namespace Revit2018Bridge
                         run1.ActualRunWidth = RevitHelpers.MM(widthMm);
 
                         XYZ f2Start, f2End;
-                        if (string.Equals(mode, "u_shaped", StringComparison.OrdinalIgnoreCase))
+                        CurveLoop landLoop = new CurveLoop();
+                        if (mode == "u_shaped")
                         {
                             double latShiftMm = widthMm + gapMm;
+                            // Reserve full landDepthMm beyond f1End along +dir; flight 2 returns from the same landing edge
                             double s2x = p0[0] + dx * len1Mm + px * latShiftMm;
                             double s2y = p0[1] + dy * len1Mm + py * latShiftMm;
                             f2Start = new XYZ(RevitHelpers.MM(s2x), RevitHelpers.MM(s2y), midElevFt);
                             f2End = new XYZ(RevitHelpers.MM(s2x - dx * len2Mm), RevitHelpers.MM(s2y - dy * len2Mm), midElevFt);
+
+                            double halfW = widthMm * 0.5;
+                            XYZ c0 = RevitHelpers.PT(p0[0] + dx * len1Mm - px * halfW, p0[1] + dy * len1Mm - py * halfW, 0);
+                            XYZ c1 = RevitHelpers.PT(p0[0] + dx * (len1Mm + landDepthMm) - px * halfW, p0[1] + dy * (len1Mm + landDepthMm) - py * halfW, 0);
+                            XYZ c2 = RevitHelpers.PT(p0[0] + dx * (len1Mm + landDepthMm) + px * (latShiftMm + halfW), p0[1] + dy * (len1Mm + landDepthMm) + py * (latShiftMm + halfW), 0);
+                            XYZ c3 = RevitHelpers.PT(p0[0] + dx * len1Mm + px * (latShiftMm + halfW), p0[1] + dy * len1Mm + py * (latShiftMm + halfW), 0);
+                            landLoop.Append(Line.CreateBound(c0, c1));
+                            landLoop.Append(Line.CreateBound(c1, c2));
+                            landLoop.Append(Line.CreateBound(c2, c3));
+                            landLoop.Append(Line.CreateBound(c3, c0));
                         }
                         else
                         {
-                            double s2x = p0[0] + dx * (len1Mm + 0.5 * landDepthMm) + px * (0.5 * widthMm + 200.0);
-                            double s2y = p0[1] + dy * (len1Mm + 0.5 * landDepthMm) + py * (0.5 * widthMm + 200.0);
+                            // L-shaped: square/rectangular corner landing [len1 .. len1+landDepth] x [-width/2 .. +width/2];
+                            // Flight 2 starts flush on the perpendicular landing edge at perp = +width/2 (zero arbitrary gap!)
+                            double halfW = widthMm * 0.5;
+                            double s2x = p0[0] + dx * (len1Mm + 0.5 * landDepthMm) + px * halfW;
+                            double s2y = p0[1] + dy * (len1Mm + 0.5 * landDepthMm) + py * halfW;
                             f2Start = new XYZ(RevitHelpers.MM(s2x), RevitHelpers.MM(s2y), midElevFt);
                             f2End = new XYZ(RevitHelpers.MM(s2x + px * len2Mm), RevitHelpers.MM(s2y + py * len2Mm), midElevFt);
+
+                            XYZ c0 = RevitHelpers.PT(p0[0] + dx * len1Mm - px * halfW, p0[1] + dy * len1Mm - py * halfW, 0);
+                            XYZ c1 = RevitHelpers.PT(p0[0] + dx * (len1Mm + landDepthMm) - px * halfW, p0[1] + dy * (len1Mm + landDepthMm) - py * halfW, 0);
+                            XYZ c2 = RevitHelpers.PT(p0[0] + dx * (len1Mm + landDepthMm) + px * halfW, p0[1] + dy * (len1Mm + landDepthMm) + py * halfW, 0);
+                            XYZ c3 = RevitHelpers.PT(p0[0] + dx * len1Mm + px * halfW, p0[1] + dy * len1Mm + py * halfW, 0);
+                            landLoop.Append(Line.CreateBound(c0, c1));
+                            landLoop.Append(Line.CreateBound(c1, c2));
+                            landLoop.Append(Line.CreateBound(c2, c3));
+                            landLoop.Append(Line.CreateBound(c3, c0));
                         }
                         StairsRun run2 = StairsRun.CreateStraightRun(doc, stairId, Line.CreateBound(f2Start, f2End), StairsRunJustification.Center);
                         run2.ActualRunWidth = RevitHelpers.MM(widthMm);
                         run2.BaseElevation = midElevFt;
 
-                        try { StairsLanding.CreateAutomaticLanding(doc, run1.Id, run2.Id); } catch { }
+                        // Create sketched landing honoring landing_depth_mm; fall back to CreateAutomaticLanding and surface errors!
+                        bool landingCreated = false;
+                        try
+                        {
+                            StairsLanding sl = StairsLanding.CreateSketchedLanding(doc, stairId, landLoop, midElevFt);
+                            if (sl != null) landingCreated = true;
+                        }
+                        catch (Exception exSk)
+                        {
+                            landingErrors.Add("CreateSketchedLanding failed: " + exSk.Message);
+                        }
+                        if (!landingCreated)
+                        {
+                            try
+                            {
+                                IList<ElementId> autoLands = StairsLanding.CreateAutomaticLanding(doc, run1.Id, run2.Id);
+                                if (autoLands != null && autoLands.Count > 0) landingCreated = true;
+                                else landingErrors.Add("CreateAutomaticLanding returned 0 landings.");
+                            }
+                            catch (Exception exAuto)
+                            {
+                                landingErrors.Add("CreateAutomaticLanding failed: " + exAuto.Message);
+                            }
+                        }
                     }
                     else
                     {
@@ -1240,25 +1551,40 @@ namespace Revit2018Bridge
                         StairsRun run = StairsRun.CreateStraightRun(doc, stairId, path, StairsRunJustification.Center);
                         run.ActualRunWidth = RevitHelpers.MM(widthMm);
                     }
-                    tx.Commit();
+                    runTxStatus = tx.Commit();
                 }
-                ses.Commit(preStair);
+                if (runTxStatus == TransactionStatus.Committed)
+                {
+                    ses.Commit(preStair);
+                    sesCommitted = (stairId != null && stairId != ElementId.InvalidElementId && doc.GetElement(stairId) is Stairs);
+                }
+                else
+                {
+                    ses.Cancel();
+                }
             }
 
-            BridgeFailurePreprocessor preTag;
-            using (var tx = RevitHelpers.StartSafeTx(doc, "Tag Stair Batch", out preTag))
+            if (sesCommitted && stairId != ElementId.InvalidElementId)
             {
-                TagBatch(doc, new[] { stairId }, batchId);
-                doc.Regenerate();
-                tx.Commit();
+                BridgeFailurePreprocessor preTag;
+                using (var tx = RevitHelpers.StartSafeTx(doc, "Tag Stair Batch", out preTag))
+                {
+                    TagBatch(doc, new[] { stairId }, batchId);
+                    doc.Regenerate();
+                    tx.Commit();
+                }
             }
 
             Dictionary<string, object> bboxOut = null;
             int actualRisers = 0;
-            Stairs stFinal = doc.GetElement(stairId) as Stairs;
+            int actualRuns = 0;
+            int actualLandings = 0;
+            Stairs stFinal = (sesCommitted && stairId != ElementId.InvalidElementId) ? doc.GetElement(stairId) as Stairs : null;
             if (stFinal != null)
             {
                 actualRisers = stFinal.ActualRisersNumber;
+                actualRuns = stFinal.GetStairsRuns() != null ? stFinal.GetStairsRuns().Count : 0;
+                actualLandings = stFinal.GetStairsLandings() != null ? stFinal.GetStairsLandings().Count : 0;
                 BoundingBoxXYZ sbb = stFinal.get_BoundingBox(null);
                 if (sbb != null)
                 {
@@ -1271,16 +1597,25 @@ namespace Revit2018Bridge
                 }
             }
 
+            bool landingOk = !isTwoFlight || (actualLandings >= 1 && actualRuns >= 2);
+            var allErrors = new List<string>(preStair.Errors);
+            if (!landingOk) allErrors.AddRange(landingErrors);
+            if (stFinal == null) allErrors.Add("Stair element was not committed to document.");
+            else if (actualRisers <= 0) allErrors.Add("Committed stair has 0 actual risers.");
+
             return new Dictionary<string, object>
             {
-                { "ok", preStair.Errors.Count == 0 },
+                { "ok", sesCommitted && runTxStatus == TransactionStatus.Committed && stFinal != null && actualRisers > 0 && landingOk && allErrors.Count == 0 },
                 { "batch_id", batchId },
-                { "stair_id", stairId.IntegerValue },
+                { "stair_id", stFinal != null ? stairId.IntegerValue : -1 },
                 { "mode", mode },
+                { "requested_risers", risers },
                 { "actual_risers", actualRisers },
+                { "actual_runs", actualRuns },
+                { "actual_landings", actualLandings },
                 { "bbox_mm", bboxOut },
                 { "warnings", preStair.Warnings },
-                { "failure_errors", preStair.Errors }
+                { "failure_errors", allErrors }
             };
         }
 
@@ -1749,7 +2084,7 @@ namespace Revit2018Bridge
                 var fbb0 = fi.get_BoundingBox(null);
                 if (fbb0 != null) furnBbs.Add(Tuple.Create(fi.Id, fbb0));
             }
-            string[] elevatedFixKws = new string[] { "洗手盆", "洗脸盆", "台盆", "台下", "水槽", "龙头", "水嘴", "花洒", "挂", "壁", "吊", "镜", "Sink", "Basin", "Faucet", "Vanity", "Mirror" };
+            string[] elevatedFixKws = new string[] { "洗手盆", "洗脸盆", "台盆", "台下", "水槽", "龙头", "水嘴", "花洒", "挂", "壁", "吊", "镜", "空调", "投影", "黑板", "电视", "灯", "Sink", "Basin", "Faucet", "Vanity", "Mirror", "TV", "Light" };
             foreach (var fi in furns)
             {
                 // v5.2.0: Skip nested sub-components (e.g. sink inside 厨房-中 cabinet) and wall-hosted fixtures!
@@ -1946,13 +2281,14 @@ namespace Revit2018Bridge
                 genericModelAbuses.Add(string.Format("DirectShape '{0}' x{1} — DO NOT fake trees/columns/steps/doors with DirectShape; use revit_place_trees, revit_create_steps, or load real .rfa families!", kv.Key, kv.Value));
             }
             var gmFakeGroups = new Dictionary<string, int>();
-            string[] fakeKws = new string[] { "乔木", "灌木", "树", "植物", "Tree", "踏步", "台阶", "门廊柱", "窗", "飘窗", "Window", "推拉门", "平开门", "木门", "防盗门", "入户门", "Door", "门M", "BIM_C", "中庭_C", "栏杆", "Railing", "柱", "Column" };
+            string[] fakeKws = new string[] { "乔木", "灌木", "树", "植物", "Tree", "踏步", "台阶", "门廊柱", "窗", "飘窗", "Window", "推拉门", "平开门", "木门", "防盗门", "入户门", "Door", "楼梯", "Stair", "栏杆", "Railing", "柱", "Column" };
             string[] allowedGmKws = new string[] { "门头", "门廊", "雨棚", "门套", "装饰线", "线条", "压顶", "女儿墙帽" };
             foreach (FamilyInstance gm in new FilteredElementCollector(doc).OfCategory(BuiltInCategory.OST_GenericModel).WhereElementIsNotElementType().Cast<FamilyInstance>())
             {
                 string fn = gm.Symbol.FamilyName + " :: " + gm.Symbol.Name;
                 bool isAllowed = allowedGmKws.Any(k => fn.IndexOf(k, StringComparison.OrdinalIgnoreCase) >= 0);
-                if (!isAllowed && fakeKws.Any(k => fn.IndexOf(k, StringComparison.OrdinalIgnoreCase) >= 0))
+                bool matchesCodeRegex = Regex.IsMatch(gm.Symbol.FamilyName, @"(?:^|[_\-\s])(?:BIM_)?[CMW]\d+(?:$|[_\-\s])", RegexOptions.IgnoreCase);
+                if (!isAllowed && (matchesCodeRegex || fakeKws.Any(k => fn.IndexOf(k, StringComparison.OrdinalIgnoreCase) >= 0)))
                 {
                     int cnt;
                     gmFakeGroups.TryGetValue(fn, out cnt);
@@ -2251,6 +2587,7 @@ namespace Revit2018Bridge
 
             var recreated = new List<string>();
             BridgeFailurePreprocessor pre;
+            TransactionStatus txStatus = TransactionStatus.Uninitialized;
             using (var tx = RevitHelpers.StartSafeTx(doc, "Fix Exterior Elevations", out pre))
             {
                 ViewFamilyType elevVft = new FilteredElementCollector(doc).OfClass(typeof(ViewFamilyType))
@@ -2264,6 +2601,10 @@ namespace Revit2018Bridge
 
                 foreach (ViewSection cur in elevViews)
                 {
+                    // Revit API convention (verified via Right x Up = ViewDirection):
+                    // View.ViewDirection points TOWARDS THE VIEWER (OUT of screen, opposite sight ray)!
+                    // Thus North Elevation has ViewDirection=+Y (viewer at maxY+margin looking -Y),
+                    // South has -Y (viewer at minY-margin looking +Y), East has +X, West has -X.
                     XYZ vd = cur.ViewDirection;
                     double ox = RevitHelpers.ToMM(cur.Origin.X), oy = RevitHelpers.ToMM(cur.Origin.Y);
                     bool needRecreate = false;
@@ -2284,8 +2625,11 @@ namespace Revit2018Bridge
                         ViewSection nv = em.CreateElevation(doc, refPlan.Id, 0);
                         double curAng = Math.Atan2(nv.ViewDirection.Y, nv.ViewDirection.X);
                         double rot = wantAng - curAng;
+                        while (rot > Math.PI) rot -= 2.0 * Math.PI;
+                        while (rot < -Math.PI) rot += 2.0 * Math.PI;
                         if (Math.Abs(rot) > 0.01)
                             ElementTransformUtils.RotateElement(doc, em.Id, Line.CreateBound(RevitHelpers.PT(txMm, tyMm, 0), RevitHelpers.PT(txMm, tyMm, 3000)), rot);
+                        doc.Regenerate();
                         nv.Name = origName;
                         targetView = nv;
                         try { doc.Delete(oldId); } catch { }
@@ -2298,22 +2642,23 @@ namespace Revit2018Bridge
                     try { targetView.CropBoxActive = false; targetView.CropBoxVisible = false; } catch { }
                     if (hidePlant) try { targetView.SetCategoryHidden(plantCat, true); } catch { }
                 }
-                // v5.0.1 Fix #7c: Remove orphaned empty ElevationMarker host circles left after recreating views
                 foreach (ElevationMarker oldEm in new FilteredElementCollector(doc).OfClass(typeof(ElevationMarker)).Cast<ElevationMarker>().ToList())
                 {
                     if (oldEm.CurrentViewCount == 0)
                         try { doc.Delete(oldEm.Id); } catch { }
                 }
                 doc.Regenerate();
-                tx.Commit();
+                txStatus = tx.Commit();
             }
 
             return new Dictionary<string, object>
             {
-                { "ok", true },
+                { "ok", txStatus == TransactionStatus.Committed && pre.Errors.Count == 0 },
+                { "tx_status", txStatus.ToString() },
                 { "bounds_mm", new double[] { minX, minY, maxX, maxY } },
                 { "recreated", recreated },
-                { "warnings", pre.Warnings }
+                { "warnings", pre.Warnings },
+                { "failure_errors", pre.Errors }
             };
         }
 
@@ -2325,6 +2670,7 @@ namespace Revit2018Bridge
 
             string batchId = MakeBatchId(payload, "ramp");
             string lvName = GetString(payload, "level", "GL");
+            bool userSpecFt = payload.ContainsKey("floor_type") && !string.IsNullOrWhiteSpace(GetString(payload, "floor_type", null));
             string ftName = GetString(payload, "floor_type", "场地_车库坡道_250mm");
             bool replace = GetBool(payload, "replace_existing_type", false);
 
@@ -2333,18 +2679,35 @@ namespace Revit2018Bridge
 
             var allFt = new FilteredElementCollector(doc).OfClass(typeof(FloorType)).Cast<FloorType>()
                 .Where(f => !f.IsFoundationSlab && f.GetCompoundStructure() != null).ToList();
-            FloorType ft = allFt.FirstOrDefault(x => x.Name == ftName) ?? allFt.First();
+            if (allFt.Count == 0) return new Dictionary<string, object> { { "ok", false }, { "error", "No FloorType found in document." } };
+            FloorType ft = allFt.FirstOrDefault(x => string.Equals(x.Name, ftName, StringComparison.OrdinalIgnoreCase));
+            if (ft == null && userSpecFt)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "error", "FloorType not found for ramp: " + ftName + " (refusing to fall back to unrelated FloorType)." },
+                    { "available_floor_types", allFt.Select(x => x.Name).ToList() }
+                };
+            }
 
             var createdIds = new List<ElementId>();
             double minTop = 1e9, maxTop = -1e9;
 
             BridgeFailurePreprocessor pre;
+            TransactionStatus txStatus = TransactionStatus.Uninitialized;
             using (var tx = RevitHelpers.StartSafeTx(doc, "Create Sloped Ramp", out pre))
             {
+                if (ft == null)
+                {
+                    ft = (allFt.First().Duplicate(ftName) as FloorType) ?? allFt.First();
+                    RevitHelpers.SetFloorTypeThicknessMM(ft, 250.0);
+                }
                 if (replace)
                 {
                     var olds = new FilteredElementCollector(doc).OfClass(typeof(Floor)).Cast<Floor>()
-                        .Where(f => f.FloorType.Name == ft.Name).Select(f => f.Id).ToList();
+                        .Where(f => f.FloorType != null && string.Equals(f.FloorType.Name, ft.Name, StringComparison.OrdinalIgnoreCase))
+                        .Select(f => f.Id).ToList();
                     foreach (var oid in olds) doc.Delete(oid);
                     doc.Regenerate();
                 }
@@ -2390,19 +2753,24 @@ namespace Revit2018Bridge
 
                 TagBatch(doc, createdIds, batchId);
                 doc.Regenerate();
-                tx.Commit();
+                txStatus = tx.Commit();
             }
 
+            bool committedRamp = (txStatus == TransactionStatus.Committed);
+            var aliveRamp = committedRamp ? createdIds.Where(id => doc.GetElement(id) != null).ToList() : new List<ElementId>();
             return new Dictionary<string, object>
             {
-                { "ok", pre.Errors.Count == 0 },
+                { "ok", committedRamp && pre.Errors.Count == 0 && aliveRamp.Count > 0 },
+                { "tx_status", txStatus.ToString() },
                 { "batch_id", batchId },
-                { "created_count", createdIds.Count },
-                { "floor_ids", createdIds.Select(x => x.IntegerValue).ToList() },
-                { "min_seg_top_z_mm", Math.Round(minTop, 1) },
-                { "max_seg_top_z_mm", Math.Round(maxTop, 1) },
-                { "verified_z_drop_mm", Math.Round(maxTop - minTop, 1) },
-                { "warnings", pre.Warnings }
+                { "floor_type", ft.Name },
+                { "created_count", aliveRamp.Count },
+                { "floor_ids", aliveRamp.Select(x => x.IntegerValue).ToList() },
+                { "min_seg_top_z_mm", aliveRamp.Count > 0 ? Math.Round(minTop, 1) : 0.0 },
+                { "max_seg_top_z_mm", aliveRamp.Count > 0 ? Math.Round(maxTop, 1) : 0.0 },
+                { "verified_z_drop_mm", aliveRamp.Count > 0 ? Math.Round(maxTop - minTop, 1) : 0.0 },
+                { "warnings", pre.Warnings },
+                { "failure_errors", pre.Errors }
             };
         }
 
@@ -2707,7 +3075,30 @@ namespace Revit2018Bridge
             if (string.IsNullOrEmpty(path) || !File.Exists(path))
                 return new Dictionary<string, object> { { "ok", false }, { "error", "File not found: " + (path ?? "") } };
 
-            Document bg = uiapp.Application.OpenDocumentFile(path);
+            string fullTarget = Path.GetFullPath(path);
+            Document bg = null;
+            bool openedByUs = false;
+            // Never close an already-open user document! Reuse it read-only if already loaded in Revit.
+            foreach (Document openDoc in uiapp.Application.Documents)
+            {
+                if (openDoc != null && !string.IsNullOrEmpty(openDoc.PathName))
+                {
+                    try
+                    {
+                        if (string.Equals(Path.GetFullPath(openDoc.PathName), fullTarget, StringComparison.OrdinalIgnoreCase))
+                        {
+                            bg = openDoc;
+                            break;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            if (bg == null)
+            {
+                bg = uiapp.Application.OpenDocumentFile(path);
+                openedByUs = true;
+            }
             try
             {
                 var levels = new FilteredElementCollector(bg).OfClass(typeof(Level)).Cast<Level>()
@@ -2734,6 +3125,7 @@ namespace Revit2018Bridge
                 {
                     { "ok", true },
                     { "title", bg.Title },
+                    { "already_open", !openedByUs },
                     { "levels", levels },
                     { "counts", counts },
                     { "families", fams }
@@ -2741,7 +3133,7 @@ namespace Revit2018Bridge
             }
             finally
             {
-                bg.Close(false);
+                if (openedByUs && bg != null) bg.Close(false);
             }
         }
 
@@ -2944,12 +3336,28 @@ namespace Revit2018Bridge
             }
 
             var warnings = new List<string>();
+            var errors = new List<string>();
             int solidCount = 0;
             bool openedArched = false;
+            TransactionStatus famTxStatus = TransactionStatus.Uninitialized;
+            double? actualWidthMm = null, actualHeightMm = null, actualSillMm = null;
 
             Document fdoc = uiapp.Application.NewFamilyDocument(tplPath);
             try
             {
+                // Verify template is genuinely OST_Windows (never silently build a GenericModel window!)
+                if (fdoc.OwnerFamily == null || fdoc.OwnerFamily.FamilyCategory == null
+                    || fdoc.OwnerFamily.FamilyCategory.Id.IntegerValue != (int)BuiltInCategory.OST_Windows)
+                {
+                    string gotCat = (fdoc.OwnerFamily != null && fdoc.OwnerFamily.FamilyCategory != null)
+                        ? fdoc.OwnerFamily.FamilyCategory.Name : "(unknown)";
+                    return new Dictionary<string, object>
+                    {
+                        { "ok", false },
+                        { "error", "Template '" + Path.GetFileName(tplPath) + "' has category '" + gotCat + "', not OST_Windows. Pass a genuine Metric Window / 公制窗 .rft template." }
+                    };
+                }
+
                 BridgeFailurePreprocessor pre;
                 using (var tx = RevitHelpers.StartSafeTx(fdoc, "Build Native OST_Windows Custom Family", out pre))
                 {
@@ -2959,11 +3367,50 @@ namespace Revit2018Bridge
                         fm.NewType(string.Format("{0}x{1}", Math.Round(widthMm), Math.Round(heightMm)));
                     }
 
-                    // 1. Resize native host-wall Opening via FamilyManager (guarantees real wall-cut opening!)
-                    SetFamilyParamMM(fm, new[] { "宽度", "Width", "粗略宽度", "Rough Width" }, widthMm);
-                    SetFamilyParamMM(fm, new[] { "高度", "Height", "粗略高度", "Rough Height" }, heightMm);
-                    SetFamilyParamMM(fm, new[] { "默认窗台高度", "Default Sill Height", "窗台高度", "Sill Height" }, sillMm);
+                    // 1. Resize native host-wall Opening via FamilyManager and verify read-back!
+                    bool wSet = SetFamilyParamMM(fm, new[] { "宽度", "Width", "粗略宽度", "Rough Width" }, widthMm);
+                    bool hSet = SetFamilyParamMM(fm, new[] { "高度", "Height", "粗略高度", "Rough Height" }, heightMm);
+                    bool sSet = SetFamilyParamMM(fm, new[] { "默认窗台高度", "Default Sill Height", "窗台高度", "Sill Height" }, sillMm);
+                    if (!wSet) errors.Add("Failed to set family opening Width parameter on template.");
+                    if (!hSet) errors.Add("Failed to set family opening Height parameter on template.");
+                    if (!sSet) warnings.Add("Template has no writable Default Sill Height parameter; sill offset applied on geometry.");
                     fdoc.Regenerate();
+
+                    // Read back actual FamilyManager parameter values in mm
+                    FamilyType curFt = fm.CurrentType;
+                    if (curFt != null)
+                    {
+                        foreach (FamilyParameter fp in fm.Parameters)
+                        {
+                            if (fp == null || fp.Definition == null || fp.StorageType != StorageType.Double) continue;
+                            double? vFt = curFt.AsDouble(fp);
+                            if (!vFt.HasValue) continue;
+                            string dn = fp.Definition.Name ?? "";
+                            if (!actualWidthMm.HasValue && (string.Equals(dn, "宽度", StringComparison.OrdinalIgnoreCase) || string.Equals(dn, "Width", StringComparison.OrdinalIgnoreCase)))
+                                actualWidthMm = Math.Round(RevitHelpers.ToMM(vFt.Value), 1);
+                            else if (!actualHeightMm.HasValue && (string.Equals(dn, "高度", StringComparison.OrdinalIgnoreCase) || string.Equals(dn, "Height", StringComparison.OrdinalIgnoreCase)))
+                                actualHeightMm = Math.Round(RevitHelpers.ToMM(vFt.Value), 1);
+                            else if (!actualSillMm.HasValue && (string.Equals(dn, "默认窗台高度", StringComparison.OrdinalIgnoreCase) || string.Equals(dn, "Default Sill Height", StringComparison.OrdinalIgnoreCase)))
+                                actualSillMm = Math.Round(RevitHelpers.ToMM(vFt.Value), 1);
+                        }
+                    }
+                    if (actualWidthMm.HasValue && Math.Abs(actualWidthMm.Value - widthMm) > 2.0)
+                        errors.Add(string.Format("Family opening width readback mismatch: requested {0}mm, actual {1}mm.", widthMm, actualWidthMm.Value));
+                    if (actualHeightMm.HasValue && Math.Abs(actualHeightMm.Value - heightMm) > 2.0)
+                        errors.Add(string.Format("Family opening height readback mismatch: requested {0}mm, actual {1}mm.", heightMm, actualHeightMm.Value));
+
+                    if (errors.Count > 0)
+                    {
+                        tx.RollBack();
+                        return new Dictionary<string, object>
+                        {
+                            { "ok", false },
+                            { "error", string.Join("; ", errors) },
+                            { "actual_width_mm", actualWidthMm },
+                            { "actual_height_mm", actualHeightMm },
+                            { "warnings", warnings }
+                        };
+                    }
 
                     // 2. Detect host wall thickness & exterior Y direction dynamically from template RefPlanes
                     Wall hostWall = new FilteredElementCollector(fdoc).OfClass(typeof(Wall)).Cast<Wall>().FirstOrDefault();
@@ -3145,8 +3592,21 @@ namespace Revit2018Bridge
                     }
 
                     fdoc.Regenerate();
-                    tx.Commit();
+                    famTxStatus = tx.Commit();
                     if (pre.Warnings.Count > 0) warnings.AddRange(pre.Warnings);
+                    if (pre.Errors.Count > 0) errors.AddRange(pre.Errors);
+                }
+
+                if (famTxStatus != TransactionStatus.Committed || solidCount <= 0)
+                {
+                    return new Dictionary<string, object>
+                    {
+                        { "ok", false },
+                        { "error", solidCount <= 0 ? "Custom window produced 0 solid extrusions." : ("Family transaction failed: " + famTxStatus) },
+                        { "solids_created", solidCount },
+                        { "warnings", warnings },
+                        { "failure_errors", errors }
+                    };
                 }
 
                 SaveAsOptions sao = new SaveAsOptions();
@@ -3158,16 +3618,20 @@ namespace Revit2018Bridge
                 fdoc.Close(false);
             }
 
+            if (!File.Exists(outPath))
+                return new Dictionary<string, object> { { "ok", false }, { "error", "Failed to save custom window .rfa to disk: " + outPath } };
+
             bool loaded = false;
             int symbolId = -1;
             string symbolName = null;
             string loadedFamilyName = familyName;
+            TransactionStatus loadTxStatus = TransactionStatus.Uninitialized;
 
             if (loadIntoProject)
             {
                 if (doc == null)
                 {
-                    warnings.Add("No active project document to load into; .rfa was saved to disk only.");
+                    errors.Add("load_into_project=true but no active project document is open (.rfa was saved to disk).");
                 }
                 else
                 {
@@ -3183,7 +3647,7 @@ namespace Revit2018Bridge
                                 FamilySymbol sym = doc.GetElement(sid) as FamilySymbol;
                                 if (sym != null)
                                 {
-                                    if (!sym.IsActive) sym.Activate();
+                                    if (!sym.IsActive) { sym.Activate(); doc.Regenerate(); }
                                     if (!string.IsNullOrEmpty(typeMark))
                                     {
                                         Parameter tm = sym.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
@@ -3196,16 +3660,26 @@ namespace Revit2018Bridge
                                 }
                             }
                         }
-                        tx.Commit();
+                        loadTxStatus = tx.Commit();
                         if (preLoad.Warnings.Count > 0) warnings.AddRange(preLoad.Warnings);
+                        if (preLoad.Errors.Count > 0) errors.AddRange(preLoad.Errors);
+                    }
+                    if (loadTxStatus != TransactionStatus.Committed || !loaded || symbolId <= 0)
+                    {
+                        loaded = false;
+                        errors.Add("Saved .rfa to disk, but failed to load FamilySymbol into active project (tx=" + loadTxStatus + ").");
                     }
                 }
             }
 
+            bool overallOk = (famTxStatus == TransactionStatus.Committed) && solidCount > 0 && File.Exists(outPath)
+                && errors.Count == 0 && (!loadIntoProject || (loaded && symbolId > 0));
+
             return new Dictionary<string, object>
             {
-                { "ok", true },
+                { "ok", overallOk },
                 { "category", "OST_Windows" },
+                { "parametric_mode", "fixed_geometry_per_type" },
                 { "style", style },
                 { "rfa_path", outPath },
                 { "template_used", Path.GetFileName(tplPath) },
@@ -3214,13 +3688,14 @@ namespace Revit2018Bridge
                 { "symbol_name", symbolName },
                 { "type_mark", typeMark },
                 { "loaded", loaded },
-                { "width_mm", widthMm },
-                { "height_mm", heightMm },
-                { "sill_height_mm", sillMm },
+                { "width_mm", actualWidthMm ?? widthMm },
+                { "height_mm", actualHeightMm ?? heightMm },
+                { "sill_height_mm", actualSillMm ?? sillMm },
                 { "protrusion_mm", (style == "bay_3sided" || style == "bay_rect") ? protrusionMm : 0.0 },
                 { "arched_opening", openedArched },
                 { "solids_created", solidCount },
-                { "warnings", warnings }
+                { "warnings", warnings },
+                { "failure_errors", errors }
             };
         }
     }

@@ -47,12 +47,25 @@ def call_bridge(route, payload=None, timeout=65):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
             raw = resp.read().decode("utf-8", errors="replace")
-            return json.loads(raw)
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                return {"ok": False, "http_status": status, "error": f"Bridge returned non-object JSON ({type(parsed).__name__})", "raw": parsed}
+            if status >= 400 and "ok" not in parsed:
+                parsed["ok"] = False
+                parsed["http_status"] = status
+            return parsed
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="replace")
         try:
-            return json.loads(raw)
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                return {"ok": False, "http_status": e.code, "error": f"Non-object HTTP {e.code} JSON", "raw": parsed}
+            if "ok" not in parsed:
+                parsed["ok"] = False
+            parsed.setdefault("http_status", e.code)
+            return parsed
         except Exception:
             return {"ok": False, "http_status": e.code, "error": raw}
     except Exception as e:
@@ -224,6 +237,8 @@ def main():
     else:
         res = {"ok": False, "error": "Unknown command"}
 
+    if not isinstance(res, dict):
+        res = {"ok": False, "error": f"Unexpected non-object response ({type(res).__name__})", "raw": res}
     print(json.dumps(res, ensure_ascii=False, indent=2))
     if not res.get("ok"):
         sys.exit(1)

@@ -21,6 +21,7 @@ using Autodesk.Revit.DB.Architecture;
 using Autodesk.Revit.DB.Events;
 using Autodesk.Revit.DB.Structure;
 using Autodesk.Revit.UI;
+using Autodesk.Revit.UI.Events;
 
 namespace Revit2018Bridge
 {
@@ -122,34 +123,69 @@ namespace Revit2018Bridge
 
         public static bool SetFloorTypeThicknessMM(FloorType ft, double thicknessMm)
         {
-            if (ft == null || thicknessMm <= 1.0) return false;
+            if (ft == null || thicknessMm <= 10.0) return false;
             CompoundStructure cs = ft.GetCompoundStructure();
             if (cs == null) return false;
             IList<CompoundStructureLayer> layers = cs.GetLayers();
             if (layers == null || layers.Count == 0) return false;
-            int targetIdx = 0;
+
+            var resizable = new List<int>();
+            int targetIdx = -1;
             for (int i = 0; i < layers.Count; i++)
             {
-                if (layers[i].Function == MaterialFunctionAssignment.Structure) { targetIdx = i; break; }
+                if (layers[i].Function == MaterialFunctionAssignment.Membrane) continue;
+                resizable.Add(i);
+                if (targetIdx < 0 && layers[i].Function == MaterialFunctionAssignment.Structure)
+                    targetIdx = i;
             }
+            if (resizable.Count == 0) return false;
+            if (targetIdx < 0) targetIdx = resizable[0];
+
             double otherFt = 0.0;
-            for (int i = 0; i < layers.Count; i++)
-                if (i != targetIdx) otherFt += layers[i].Width;
-            double newStructFt = MM(thicknessMm) - otherFt;
+            for (int i = 0; i < resizable.Count; i++)
+            {
+                int idx = resizable[i];
+                if (idx != targetIdx) otherFt += layers[idx].Width;
+            }
+
+            double targetFt = MM(thicknessMm);
+            double newStructFt = targetFt - otherFt;
             if (newStructFt <= MM(5.0))
             {
-                // Scale all layers proportionally if total target thickness is smaller than non-structural layers
-                double curTotal = layers.Sum(l => l.Width);
-                if (curTotal <= 1e-6) return false;
-                double scale = MM(thicknessMm) / curTotal;
-                for (int i = 0; i < layers.Count; i++) cs.SetLayerWidth(i, Math.Max(MM(1.0), layers[i].Width * scale));
+                double curTotal = 0.0;
+                for (int i = 0; i < resizable.Count; i++) curTotal += layers[resizable[i]].Width;
+                if (curTotal <= 1e-6)
+                {
+                    cs.SetLayerWidth(targetIdx, targetFt);
+                }
+                else
+                {
+                    double scale = targetFt / curTotal;
+                    double assigned = 0.0;
+                    for (int i = 0; i < resizable.Count; i++)
+                    {
+                        int idx = resizable[i];
+                        if (idx == targetIdx) continue;
+                        double w = Math.Max(MM(1.0), layers[idx].Width * scale);
+                        cs.SetLayerWidth(idx, w);
+                        assigned += w;
+                    }
+                    double rem = targetFt - assigned;
+                    if (rem < MM(1.0)) return false;
+                    cs.SetLayerWidth(targetIdx, rem);
+                }
             }
             else
             {
                 cs.SetLayerWidth(targetIdx, newStructFt);
             }
+
             ft.SetCompoundStructure(cs);
-            return true;
+            // Read-back verification: ensure thickness actually took effect!
+            CompoundStructure checkCs = ft.GetCompoundStructure();
+            if (checkCs == null) return false;
+            double actualMm = ToMM(checkCs.GetWidth());
+            return Math.Abs(actualMm - thicknessMm) <= 2.0;
         }
 
         public static string FindFamilyTemplate(string kind)
@@ -512,6 +548,18 @@ namespace Revit2018Bridge
         public ManualResetEventSlim Done = new ManualResetEventSlim(false);
         public Dictionary<string, object> Result;
         public int StatusCode = 200;
+        // Atomic lifecycle state: 0=pending, 1=cancelled (rejected/timed out), 2=executing/done
+        private int _state = 0;
+
+        public bool Cancel()
+        {
+            return Interlocked.CompareExchange(ref _state, 1, 0) == 0;
+        }
+
+        public bool TryBeginExecute()
+        {
+            return Interlocked.CompareExchange(ref _state, 2, 0) == 0;
+        }
     }
 
     public partial class BridgeEventHandler : IExternalEventHandler
@@ -618,6 +666,7 @@ namespace Revit2018Bridge
             BridgeJob job;
             while (Queue.TryDequeue(out job))
             {
+                if (!job.TryBeginExecute()) continue;
                 var sw = Stopwatch.StartNew();
                 Document doc = (uiapp != null && uiapp.ActiveUIDocument != null) ? uiapp.ActiveUIDocument.Document : null;
                 try
@@ -1522,10 +1571,17 @@ namespace Revit2018Bridge
             };
         }
 
+        private static bool IsCriticalElement(Element e)
+        {
+            return (e is Level) || (e is Grid) || (e is View) || (e is ElementType) || (e is Family) || (e is ProjectInfo);
+        }
+
         private Dictionary<string, object> HandleDeleteElements(Document doc, Dictionary<string, object> payload)
         {
             if (doc == null) return new Dictionary<string, object> { { "ok", false }, { "error", "No active document." } };
             bool dryRun = GetBool(payload, "dry_run", false);
+            bool allowCritical = GetBool(payload, "allow_critical", false);
+            bool forceBulk = GetBool(payload, "force", false);
             var ids = new List<ElementId>();
             int singleId = GetInt(payload, "element_id", -1);
             if (singleId > 0) ids.Add(new ElementId(singleId));
@@ -1543,11 +1599,17 @@ namespace Revit2018Bridge
 
             var valid = new List<Element>();
             var missing = new List<int>();
+            var blockedCritical = new List<string>();
             foreach (ElementId id in ids)
             {
                 Element e = doc.GetElement(id);
-                if (e != null) valid.Add(e);
-                else missing.Add(id.IntegerValue);
+                if (e == null) { missing.Add(id.IntegerValue); continue; }
+                if (!allowCritical && IsCriticalElement(e))
+                {
+                    blockedCritical.Add(string.Format("#{0} ({1}: {2})", e.Id.IntegerValue, e.GetType().Name, e.Name));
+                    continue;
+                }
+                valid.Add(e);
             }
             if (dryRun)
             {
@@ -1559,18 +1621,40 @@ namespace Revit2018Bridge
                 }).ToList();
                 return new Dictionary<string, object>
                 {
-                    { "ok", true }, { "dry_run", true },
+                    { "ok", blockedCritical.Count == 0 }, { "dry_run", true },
                     { "would_delete_count", valid.Count },
                     { "missing_ids", missing },
+                    { "blocked_critical", blockedCritical },
                     { "preview", preview }
+                };
+            }
+            if (blockedCritical.Count > 0)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "error", "Refusing to delete critical infrastructure elements (Level/Grid/View/ElementType/Family) without allow_critical=true." },
+                    { "blocked_critical", blockedCritical }
                 };
             }
             if (valid.Count == 0)
                 return new Dictionary<string, object> { { "ok", false }, { "error", "None of the specified element_ids exist." }, { "missing_ids", missing } };
+            if (valid.Count > 100 && !forceBulk)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "error", string.Format("Safety guard: refusing to delete {0} elements (>100) without force=true. Preview with dry_run=true first.", valid.Count) },
+                    { "requested_count", valid.Count }
+                };
+            }
 
             BridgeFailurePreprocessor pre;
-            int deleted = 0;
+            int deletedRequested = 0;
+            var allDeletedIds = new HashSet<int>();
+            var requestedSet = new HashSet<int>(valid.Select(e => e.Id.IntegerValue));
             var failed = new List<string>();
+            TransactionStatus txStatus = TransactionStatus.Uninitialized;
             using (var tx = RevitHelpers.StartSafeTx(doc, "Bridge DeleteElements", out pre))
             {
                 foreach (Element e in valid)
@@ -1578,8 +1662,16 @@ namespace Revit2018Bridge
                     if (doc.GetElement(e.Id) == null) continue;
                     try
                     {
-                        doc.Delete(e.Id);
-                        deleted++;
+                        ICollection<ElementId> removed = doc.Delete(e.Id);
+                        if (removed != null && removed.Count > 0)
+                        {
+                            deletedRequested++;
+                            foreach (ElementId rid in removed) allDeletedIds.Add(rid.IntegerValue);
+                        }
+                        else
+                        {
+                            failed.Add(string.Format("#{0}: doc.Delete returned 0 removed elements", e.Id.IntegerValue));
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -1587,12 +1679,23 @@ namespace Revit2018Bridge
                     }
                 }
                 doc.Regenerate();
-                tx.Commit();
+                txStatus = tx.Commit();
             }
+            bool committed = (txStatus == TransactionStatus.Committed);
+            if (!committed)
+            {
+                deletedRequested = 0;
+                allDeletedIds.Clear();
+            }
+            var cascadedIds = allDeletedIds.Where(idInt => !requestedSet.Contains(idInt)).Take(50).ToList();
             return new Dictionary<string, object>
             {
-                { "ok", pre.Errors.Count == 0 && deleted > 0 },
-                { "deleted_count", deleted },
+                { "ok", committed && pre.Errors.Count == 0 && failed.Count == 0 && deletedRequested > 0 },
+                { "tx_status", txStatus.ToString() },
+                { "requested_deleted_count", deletedRequested },
+                { "deleted_count", allDeletedIds.Count },
+                { "cascaded_deleted_count", Math.Max(0, allDeletedIds.Count - deletedRequested) },
+                { "cascaded_deleted_ids", cascadedIds },
                 { "missing_ids", missing },
                 { "failed", failed },
                 { "warnings", pre.Warnings },
@@ -1608,20 +1711,31 @@ namespace Revit2018Bridge
             if (el == null)
                 return new Dictionary<string, object> { { "ok", false }, { "error", "Element not found: " + elemId } };
 
-            Element elType = doc.GetElement(el.GetTypeId());
+            Element elType = (el.GetTypeId() != null && el.GetTypeId() != ElementId.InvalidElementId) ? doc.GetElement(el.GetTypeId()) : null;
+            bool applyToSharedType = GetBool(payload, "apply_to_shared_type", false);
             double? thicknessOpt = null;
             if (payload.ContainsKey("thickness_mm") && payload["thickness_mm"] != null)
             {
                 double tv;
-                if (double.TryParse(payload["thickness_mm"].ToString(), out tv) && tv > 1.0) thicknessOpt = tv;
+                if (!double.TryParse(payload["thickness_mm"].ToString(), out tv) || tv <= 10.0)
+                    return new Dictionary<string, object> { { "ok", false }, { "error", "Invalid thickness_mm: must be a number > 10mm." } };
+                thicknessOpt = tv;
             }
 
             var updated = new List<string>();
             var skipped = new List<string>();
+            var warnings = new List<string>();
+            double? actualThicknessMm = null;
+            string finalFloorTypeName = null;
 
             Action<Element, Dictionary<string, object>, bool, string> applyMap = (target, map, isMm, scope) =>
             {
-                if (target == null || map == null) return;
+                if (map == null) return;
+                if (target == null)
+                {
+                    foreach (var kv in map) skipped.Add(scope + "." + kv.Key + " (element has no ElementType)");
+                    return;
+                }
                 foreach (var kv in map)
                 {
                     Parameter p = target.LookupParameter(kv.Key);
@@ -1629,35 +1743,45 @@ namespace Revit2018Bridge
                     if (p.IsReadOnly) { skipped.Add(scope + "." + kv.Key + " (read-only)"); continue; }
                     try
                     {
+                        bool setOk = false;
                         if (p.StorageType == StorageType.Double)
                         {
                             double dv = Convert.ToDouble(kv.Value);
-                            p.Set(isMm ? RevitHelpers.MM(dv) : dv);
-                            updated.Add(scope + "." + kv.Key);
+                            setOk = p.Set(isMm ? RevitHelpers.MM(dv) : dv);
                         }
                         else if (p.StorageType == StorageType.Integer)
                         {
-                            if (kv.Value is bool) p.Set((bool)kv.Value ? 1 : 0);
-                            else p.Set(Convert.ToInt32(kv.Value));
-                            updated.Add(scope + "." + kv.Key);
+                            if (kv.Value is bool) setOk = p.Set((bool)kv.Value ? 1 : 0);
+                            else setOk = p.Set(Convert.ToInt32(kv.Value));
                         }
                         else if (p.StorageType == StorageType.String)
                         {
-                            p.Set(kv.Value == null ? "" : kv.Value.ToString());
-                            updated.Add(scope + "." + kv.Key);
+                            setOk = p.Set(kv.Value == null ? "" : kv.Value.ToString());
                         }
                         else if (p.StorageType == StorageType.ElementId)
                         {
                             int eid = Convert.ToInt32(kv.Value);
-                            p.Set(new ElementId(eid));
-                            updated.Add(scope + "." + kv.Key);
+                            if (eid != -1 && doc.GetElement(new ElementId(eid)) == null)
+                            {
+                                skipped.Add(scope + "." + kv.Key + " (target ElementId " + eid + " does not exist)");
+                                continue;
+                            }
+                            setOk = p.Set(new ElementId(eid));
                         }
+                        else
+                        {
+                            skipped.Add(scope + "." + kv.Key + " (unsupported StorageType " + p.StorageType + ")");
+                            continue;
+                        }
+                        if (setOk) updated.Add(scope + "." + kv.Key);
+                        else skipped.Add(scope + "." + kv.Key + " (Parameter.Set returned false)");
                     }
                     catch (Exception ex) { skipped.Add(scope + "." + kv.Key + " (" + ex.Message + ")"); }
                 }
             };
 
             BridgeFailurePreprocessor pre;
+            TransactionStatus txStatus = TransactionStatus.Uninitialized;
             using (var tx = RevitHelpers.StartSafeTx(doc, "Bridge SetParameters", out pre))
             {
                 if (payload.ContainsKey("params") && payload["params"] is Dictionary<string, object>)
@@ -1665,44 +1789,117 @@ namespace Revit2018Bridge
                 if (payload.ContainsKey("params_mm") && payload["params_mm"] is Dictionary<string, object>)
                     applyMap(el, (Dictionary<string, object>)payload["params_mm"], true, "instance");
                 if (payload.ContainsKey("type_params") && payload["type_params"] is Dictionary<string, object>)
-                    applyMap(elType ?? el, (Dictionary<string, object>)payload["type_params"], false, "type");
+                    applyMap(elType, (Dictionary<string, object>)payload["type_params"], false, "type");
                 if (payload.ContainsKey("type_params_mm") && payload["type_params_mm"] is Dictionary<string, object>)
-                    applyMap(elType ?? el, (Dictionary<string, object>)payload["type_params_mm"], true, "type");
+                    applyMap(elType, (Dictionary<string, object>)payload["type_params_mm"], true, "type");
 
                 if (thicknessOpt.HasValue)
                 {
                     Floor fl = el as Floor;
                     FloorType ft = (fl != null ? fl.FloorType : el as FloorType) ?? (elType as FloorType);
-                    if (ft != null)
-                    {
-                        if (RevitHelpers.SetFloorTypeThicknessMM(ft, thicknessOpt.Value))
-                            updated.Add("FloorType.CompoundStructure.thickness_mm=" + thicknessOpt.Value);
-                        else
-                            skipped.Add("thickness_mm (FloorType has no editable CompoundStructure)");
-                    }
-                    else
+                    if (ft == null)
                     {
                         skipped.Add("thickness_mm (only supported on Floor / FloorType)");
                     }
+                    else
+                    {
+                        FloorType targetFt = ft;
+                        // Avoid silently mutating a shared FloorType used by other floors unless apply_to_shared_type=true
+                        if (fl != null && !applyToSharedType)
+                        {
+                            int sharedCount = new FilteredElementCollector(doc).OfClass(typeof(Floor)).Cast<Floor>()
+                                .Count(f => f.FloorType != null && f.FloorType.Id.IntegerValue == ft.Id.IntegerValue);
+                            if (sharedCount > 1)
+                            {
+                                var allFts = new FilteredElementCollector(doc).OfClass(typeof(FloorType)).Cast<FloorType>().ToList();
+                                string baseName = Regex.Replace(ft.Name, @"_\d+(?:\.\d+)?mm$", "", RegexOptions.IgnoreCase);
+                                string candName = string.Format("{0}_{1:0.##}mm", baseName, thicknessOpt.Value);
+                                FloorType reuseFt = allFts.FirstOrDefault(x =>
+                                    string.Equals(x.Name, candName, StringComparison.OrdinalIgnoreCase) &&
+                                    x.GetCompoundStructure() != null &&
+                                    Math.Abs(RevitHelpers.ToMM(x.GetCompoundStructure().GetWidth()) - thicknessOpt.Value) <= 0.5);
+                                if (reuseFt != null)
+                                {
+                                    fl.FloorType = reuseFt;
+                                    targetFt = reuseFt;
+                                }
+                                else
+                                {
+                                    string uniqueName = candName;
+                                    int sfx = 2;
+                                    while (allFts.Any(x => string.Equals(x.Name, uniqueName, StringComparison.OrdinalIgnoreCase)))
+                                    {
+                                        uniqueName = candName + "_" + sfx;
+                                        sfx++;
+                                    }
+                                    FloorType dup = ft.Duplicate(uniqueName) as FloorType;
+                                    if (dup == null)
+                                    {
+                                        skipped.Add("thickness_mm (failed to duplicate shared FloorType)");
+                                        targetFt = null;
+                                    }
+                                    else
+                                    {
+                                        fl.FloorType = dup;
+                                        targetFt = dup;
+                                        warnings.Add(string.Format("FloorType '{0}' was shared by {1} floors; duplicated to '{2}' to avoid affecting other slabs.", ft.Name, sharedCount, dup.Name));
+                                    }
+                                }
+                            }
+                        }
+
+                        if (targetFt != null)
+                        {
+                            if (RevitHelpers.SetFloorTypeThicknessMM(targetFt, thicknessOpt.Value))
+                            {
+                                CompoundStructure csOut = targetFt.GetCompoundStructure();
+                                if (csOut != null) actualThicknessMm = Math.Round(RevitHelpers.ToMM(csOut.GetWidth()), 2);
+                                finalFloorTypeName = targetFt.Name;
+                                updated.Add(string.Format("FloorType[{0}].thickness_mm={1}", targetFt.Name, actualThicknessMm ?? thicknessOpt.Value));
+                            }
+                            else
+                            {
+                                skipped.Add("thickness_mm (FloorType CompoundStructure could not be updated or readback mismatch)");
+                            }
+                        }
+                    }
                 }
                 doc.Regenerate();
-                tx.Commit();
+                txStatus = tx.Commit();
             }
 
-            BoundingBoxXYZ bb = el.get_BoundingBox(null);
-            return new Dictionary<string, object>
+            warnings.AddRange(pre.Warnings);
+            bool committed = (txStatus == TransactionStatus.Committed);
+            Dictionary<string, object> bboxDict = null;
+            try
             {
-                { "ok", pre.Errors.Count == 0 && (updated.Count > 0 || skipped.Count == 0) },
+                Element elAfter = doc.GetElement(new ElementId(elemId));
+                BoundingBoxXYZ bb = elAfter != null ? elAfter.get_BoundingBox(null) : null;
+                if (bb != null)
+                {
+                    bboxDict = new Dictionary<string, object>
+                    {
+                        { "min", new double[] { RevitHelpers.ToMM(bb.Min.X), RevitHelpers.ToMM(bb.Min.Y), RevitHelpers.ToMM(bb.Min.Z) } },
+                        { "max", new double[] { RevitHelpers.ToMM(bb.Max.X), RevitHelpers.ToMM(bb.Max.Y), RevitHelpers.ToMM(bb.Max.Z) } }
+                    };
+                }
+            }
+            catch { }
+
+            var resOut = new Dictionary<string, object>
+            {
+                { "ok", committed && pre.Errors.Count == 0 && updated.Count > 0 && skipped.Count == 0 },
+                { "tx_status", txStatus.ToString() },
                 { "element_id", elemId },
                 { "updated", updated },
                 { "skipped", skipped },
-                { "bbox_mm", bb != null ? new Dictionary<string, object> {
-                    { "min", new double[] { RevitHelpers.ToMM(bb.Min.X), RevitHelpers.ToMM(bb.Min.Y), RevitHelpers.ToMM(bb.Min.Z) } },
-                    { "max", new double[] { RevitHelpers.ToMM(bb.Max.X), RevitHelpers.ToMM(bb.Max.Y), RevitHelpers.ToMM(bb.Max.Z) } }
-                } : null },
-                { "warnings", pre.Warnings },
+                { "bbox_mm", bboxDict },
+                { "warnings", warnings },
                 { "failure_errors", pre.Errors }
             };
+            if (actualThicknessMm.HasValue) resOut["actual_thickness_mm"] = actualThicknessMm.Value;
+            if (!string.IsNullOrEmpty(finalFloorTypeName)) resOut["floor_type"] = finalFloorTypeName;
+            return resOut;
         }
 
         private static List<string> BuildCSharp5Hints(string code, List<string> compileErrors)
@@ -1814,6 +2011,7 @@ namespace Revit2018Bridge
                         return failOut;
                     }
                     compiledAsm = cr.CompiledAssembly;
+                    if (_execCache.Count >= 64) _execCache.Clear();
                     _execCache.TryAdd(cacheKey, compiledAsm);
                 }
             }
@@ -1828,8 +2026,8 @@ namespace Revit2018Bridge
                 var warnings = new List<string>();
                 var failureErrors = new List<string>();
 
-                // v5.2.0 Global FailuresProcessing shield: intercepts ALL modal warning/error dialogs even inside
-                // AI-created Transactions (e.g. NewFamilyDocument + new Transaction(fdoc, ...)) — ZERO modal freezes!
+                // v5.2.0+ Global FailuresProcessing + DialogBoxShowing dual shield: intercepts modal warning/error
+                // dialogs AND TaskDialog/MessageBox popups (family load, duplicate type) — ZERO modal freezes!
                 EventHandler<FailuresProcessingEventArgs> globalFailShield = (sender, e) =>
                 {
                     try
@@ -1857,7 +2055,23 @@ namespace Revit2018Bridge
                     catch { }
                 };
 
+                EventHandler<DialogBoxShowingEventArgs> globalDialogShield = (sender, e) =>
+                {
+                    try
+                    {
+                        string dlgId = e.DialogId ?? "(unknown_dialog)";
+                        string dlgMsg = "";
+                        TaskDialogShowingEventArgs td = e as TaskDialogShowingEventArgs;
+                        if (td != null && !string.IsNullOrEmpty(td.Message)) dlgMsg = " — " + td.Message;
+                        warnings.Add("Auto-dismissed Revit modal dialog [" + dlgId + "]" + dlgMsg);
+                        e.OverrideResult((int)TaskDialogResult.Cancel);
+                    }
+                    catch { }
+                };
+
+                bool autoTxCommitted = true;
                 uiapp.Application.FailuresProcessing += globalFailShield;
+                uiapp.DialogBoxShowing += globalDialogShield;
                 try
                 {
                     if (string.Equals(txMode, "auto", StringComparison.OrdinalIgnoreCase) && doc != null)
@@ -1871,7 +2085,7 @@ namespace Revit2018Bridge
                                 if (tx.GetStatus() == TransactionStatus.Started)
                                 {
                                     doc.Regenerate();
-                                    tx.Commit();
+                                    autoTxCommitted = (tx.Commit() == TransactionStatus.Committed);
                                 }
                                 warnings.AddRange(pre.Warnings);
                                 failureErrors.AddRange(pre.Errors);
@@ -1917,6 +2131,7 @@ namespace Revit2018Bridge
                 }
                 finally
                 {
+                    uiapp.DialogBoxShowing -= globalDialogShield;
                     uiapp.Application.FailuresProcessing -= globalFailShield;
                 }
 
@@ -1930,7 +2145,7 @@ namespace Revit2018Bridge
 
                 return new Dictionary<string, object>
                 {
-                    { "ok", failureErrors.Count == 0 },
+                    { "ok", autoTxCommitted && failureErrors.Count == 0 },
                     { "cache_hit", cacheHit },
                     { "result", SanitizeForJson(retVal) },
                     { "logs", logsField.GetValue(runner) },
@@ -2188,18 +2403,23 @@ namespace Revit2018Bridge
 
                         if (req == ExternalEventRequest.Denied)
                         {
+                            job.Cancel();
                             WriteHttpResponse(stream, 503, serializer.Serialize(new Dictionary<string, object>
                             {
-                                { "ok", false }, { "error", "Revit rejected ExternalEvent (busy or shutting down)." }
+                                { "ok", false }, { "error", "Revit rejected ExternalEvent (busy or shutting down). Job cancelled and will not execute later." }
                             }));
                             return;
                         }
 
                         if (!job.Done.Wait(timeoutMs))
                         {
+                            bool cancelled = job.Cancel();
+                            string msg = cancelled
+                                ? "Timed out waiting for Revit main thread (job cancelled before execution — will not run later)."
+                                : "Timed out waiting for Revit main thread (job had already begun executing on main thread).";
                             WriteHttpResponse(stream, 504, serializer.Serialize(new Dictionary<string, object>
                             {
-                                { "ok", false }, { "error", "Timed out waiting for Revit main thread (is a modal dialog open in Revit?)." }
+                                { "ok", false }, { "error", msg }, { "job_cancelled", cancelled }
                             }));
                             return;
                         }

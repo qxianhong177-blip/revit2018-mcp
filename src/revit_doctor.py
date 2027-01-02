@@ -18,8 +18,19 @@ REPO_ROOT = os.path.dirname(SRC_DIR)
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-import revit2018_mcp as mcp_mod
-import configure_clients as cfg_mod
+_MCP_IMPORT_ERR = None
+_CFG_IMPORT_ERR = None
+try:
+    import revit2018_mcp as mcp_mod
+except Exception as _e:
+    mcp_mod = None
+    _MCP_IMPORT_ERR = str(_e)
+
+try:
+    import configure_clients as cfg_mod
+except Exception as _e:
+    cfg_mod = None
+    _CFG_IMPORT_ERR = str(_e)
 
 
 def _mask_token(tok):
@@ -118,7 +129,7 @@ def _read_addin_assembly(addin_xml):
         return None, f"xml_parse_error: {e}"
 
 
-def run_diagnostics(base_url=None, expected_mcp_py=None, local_appdata=None, appdata=None):
+def run_diagnostics(base_url=None, expected_mcp_py=None, local_appdata=None, appdata=None, home=None):
     checks = []
 
     def add(check_id, status, title, detail, fix=""):
@@ -130,11 +141,24 @@ def run_diagnostics(base_url=None, expected_mcp_py=None, local_appdata=None, app
             "fix": fix,
         })
 
-    url = (base_url or mcp_mod.BASE_URL).rstrip("/")
+    if _MCP_IMPORT_ERR:
+        add("module_mcp", "FAIL", "核心模块 revit2018_mcp.py 导入", _MCP_IMPORT_ERR, "检查 src/revit2018_mcp.py 文件是否损坏或语法错误。")
+    if _CFG_IMPORT_ERR:
+        add("module_cfg", "FAIL", "客户端配置模块 configure_clients.py 导入", _CFG_IMPORT_ERR, "检查 src/configure_clients.py 文件是否损坏或语法错误。")
+
+    default_url = getattr(mcp_mod, "BASE_URL", None) or (os.environ.get("REVIT_BRIDGE_URL") or "http://127.0.0.1:48884")
+    url = (base_url or default_url).rstrip("/")
     parsed_url = urllib.parse.urlparse(url)
     host = parsed_url.hostname or "127.0.0.1"
-    port = parsed_url.port or 48884
-    mcp_ver = mcp_mod.SERVER_INFO["version"]
+    port = 48884
+    url_valid = True
+    try:
+        if parsed_url.port is not None:
+            port = parsed_url.port
+    except ValueError as e:
+        url_valid = False
+        add("bridge_url", "FAIL", "桥接服务 URL 配置", f"非法端口/URL '{url}': {e}", "请将 REVIT_BRIDGE_URL 设为合法本地地址，例如 http://127.0.0.1:48884。")
+    mcp_ver = mcp_mod.SERVER_INFO["version"] if mcp_mod is not None else "unknown"
     expected_mcp = os.path.abspath(expected_mcp_py or os.path.join(SRC_DIR, "revit2018_mcp.py"))
     local_app = local_appdata if local_appdata is not None else (os.environ.get("LOCALAPPDATA") or "")
     roaming_app = appdata if appdata is not None else (os.environ.get("APPDATA") or "")
@@ -181,7 +205,7 @@ def run_diagnostics(base_url=None, expected_mcp_py=None, local_appdata=None, app
         else:
             add("dotnet_csc", "FAIL", ".NET Framework 4.x 编译器", f"未找到 {csc_path}", "请启用 Windows .NET Framework 4.6+。")
 
-    lib_root = mcp_mod.LIBRARY_ROOT
+    lib_root = mcp_mod.LIBRARY_ROOT if mcp_mod is not None else (os.environ.get("REVIT_LIBRARY_ROOT") or r"C:\ProgramData\Autodesk\RVT 2018\Libraries\China")
     if os.path.isdir(lib_root):
         add("family_library", "PASS", "Revit 2018 族库目录", lib_root)
     else:
@@ -227,35 +251,38 @@ def run_diagnostics(base_url=None, expected_mcp_py=None, local_appdata=None, app
         add("token", "PASS", "本地安全令牌 (X-Bridge-Token)", f"已加载 {_mask_token(active_tok)} ({src_note})")
 
     # 5. Live bridge port + /ping + /health + version match
-    port_up = _tcp_open(host, port)
-    if not port_up:
-        add("bridge_port", "FAIL", f"本地桥接端口 ({host}:{port})", "端口未监听（连接被拒绝）", "请先启动 Autodesk Revit 2018，并在首次弹窗时点击「总是加载 (Always Load)」。")
-    else:
-        add("bridge_port", "PASS", f"本地桥接端口 ({host}:{port})", "TCP 端口正在监听")
-        p_code, p_res = _http_get_json(f"{url}/ping")
-        if p_code == 200 and p_res.get("ok"):
-            ping_ver = str(p_res.get("version") or "unknown")
-            if ping_ver != mcp_ver:
-                add("version_sync", "WARN", "前后端版本一致性", f"Revit 已加载 DLL 为 v{ping_ver}，而当前 Python MCP 为 v{mcp_ver}！", "关闭 Revit 2018 -> 重新双击 install.bat 编译最新 DLL -> 重启 Revit 2018。")
+    if url_valid:
+        port_up = _tcp_open(host, port)
+        if not port_up:
+            add("bridge_port", "FAIL", f"本地桥接端口 ({host}:{port})", "端口未监听（连接被拒绝）", "请先启动 Autodesk Revit 2018，并在首次弹窗时点击「总是加载 (Always Load)」。")
+        else:
+            add("bridge_port", "PASS", f"本地桥接端口 ({host}:{port})", "TCP 端口正在监听")
+            headers = {"Accept": "application/json"}
+            if active_tok:
+                headers["X-Bridge-Token"] = active_tok
+            p_code, p_res = _http_get_json(f"{url}/ping", headers=headers)
+            if p_code == 200 and isinstance(p_res, dict) and p_res.get("ok"):
+                ping_ver = str(p_res.get("version") or "unknown")
+                if mcp_ver != "unknown" and ping_ver != mcp_ver:
+                    add("version_sync", "WARN", "前后端版本一致性", f"Revit 已加载 DLL 为 v{ping_ver}，而当前 Python MCP 为 v{mcp_ver}！", "关闭 Revit 2018 -> 重新双击 install.bat 编译最新 DLL -> 重启 Revit 2018。")
+                else:
+                    add("version_sync", "PASS", "前后端版本一致性", f"Revit DLL v{ping_ver} == Python MCP v{mcp_ver}")
             else:
-                add("version_sync", "PASS", "前后端版本一致性", f"Revit DLL v{ping_ver} == Python MCP v{mcp_ver}")
-        else:
-            add("version_sync", "FAIL", "桥接服务 /ping 响应", f"HTTP {p_code}: {p_res.get('error', p_res)}", f"端口 {port} 可能被其他程序占用，请检查是否安装了冲突软件。")
+                err_txt = p_res.get("error", p_res) if isinstance(p_res, dict) else p_res
+                add("version_sync", "FAIL", "桥接服务 /ping 响应", f"HTTP {p_code}: {err_txt}", f"端口 {port} 可能被其他程序占用，请检查是否安装了冲突软件。")
 
-        headers = {"Accept": "application/json"}
-        if active_tok:
-            headers["X-Bridge-Token"] = active_tok
-        h_code, h_res = _http_get_json(f"{url}/health", headers=headers, timeout=6.0)
-        if h_code == 401:
-            add("bridge_auth", "FAIL", "桥接鉴权与主线程 (/health)", "HTTP 401 Unauthorized（令牌不匹配）", "确认客户端 REVIT_BRIDGE_TOKEN 与 bridge.token 一致，或关闭 Revit 后重跑 install.bat。")
-        elif h_code == 504:
-            add("bridge_auth", "WARN", "桥接鉴权与主线程 (/health)", "HTTP 504 主线程响应超时", "检查 Revit 2018 界面是否正开着弹窗、族编辑器或处于编辑模式。")
-        elif h_code == 200 and h_res.get("ok"):
-            rv = h_res.get("revit_version", "Revit 2018")
-            doc_info = f"当前文档: {h_res.get('doc_title')}" if h_res.get("has_document") else "当前在起始页（可用 revit_new_document 新建）"
-            add("bridge_auth", "PASS", "桥接鉴权与 Revit 主线程", f"{rv} | {doc_info}")
-        else:
-            add("bridge_auth", "FAIL", "桥接鉴权与主线程 (/health)", f"HTTP {h_code}: {h_res.get('error', h_res)}", "查看 bridge.log 排查插件加载异常。")
+            h_code, h_res = _http_get_json(f"{url}/health", headers=headers, timeout=6.0)
+            if h_code == 401:
+                add("bridge_auth", "FAIL", "桥接鉴权与主线程 (/health)", "HTTP 401 Unauthorized（令牌不匹配）", "确认客户端 REVIT_BRIDGE_TOKEN 与 bridge.token 一致，或关闭 Revit 后重跑 install.bat。")
+            elif h_code == 504:
+                add("bridge_auth", "WARN", "桥接鉴权与主线程 (/health)", "HTTP 504 主线程响应超时", "检查 Revit 2018 界面是否正开着弹窗、族编辑器或处于编辑模式。")
+            elif h_code == 200 and isinstance(h_res, dict) and h_res.get("ok"):
+                rv = h_res.get("revit_version", "Revit 2018")
+                doc_info = f"当前文档: {h_res.get('doc_title')}" if h_res.get("has_document") else "当前在起始页（可用 revit_new_document 新建）"
+                add("bridge_auth", "PASS", "桥接鉴权与 Revit 主线程", f"{rv} | {doc_info}")
+            else:
+                err_txt = h_res.get("error", h_res) if isinstance(h_res, dict) else h_res
+                add("bridge_auth", "FAIL", "桥接鉴权与主线程 (/health)", f"HTTP {h_code}: {err_txt}", "查看 bridge.log 排查插件加载异常。")
 
     # 6. Recent bridge.log errors
     log_file = os.path.join(install_dir, "bridge.log") if install_dir else ""
@@ -273,8 +300,8 @@ def run_diagnostics(base_url=None, expected_mcp_py=None, local_appdata=None, app
         except Exception as e:
             add("bridge_log", "WARN", "插件日志 (bridge.log)", f"无法读取: {e}")
 
-    # 7. AI client MCP configs
-    client_reports = cfg_mod.inspect_client_configs(expected_mcp_py=expected_mcp)
+    # 7. AI client MCP configs (forward explicit appdata/home so isolated/custom checks inspect the right paths!)
+    client_reports = cfg_mod.inspect_client_configs(expected_mcp_py=expected_mcp, home=home, appdata=roaming_app) if cfg_mod is not None else []
     if not client_reports:
         add("clients", "WARN", "AI 客户端 MCP 配置", "未探测到常见客户端配置目录（DSH/Cursor/Claude/Cline/Trae/Cherry Studio）", "若使用其他客户端，请按 README 手动粘贴 MCP JSON 配置。")
     else:
@@ -299,7 +326,7 @@ def run_diagnostics(base_url=None, expected_mcp_py=None, local_appdata=None, app
         "ok": fail_cnt == 0,
         "overall": overall,
         "mcp_version": mcp_ver,
-        "tool_count": len(mcp_mod.TOOLS),
+        "tool_count": len(mcp_mod.TOOLS) if mcp_mod is not None else 0,
         "repo_root": REPO_ROOT,
         "bridge_url": url,
         "counts": {"pass": pass_cnt, "warn": warn_cnt, "fail": fail_cnt},

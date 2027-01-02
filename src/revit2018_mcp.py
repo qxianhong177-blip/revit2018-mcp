@@ -300,6 +300,7 @@ TOOLS = [
                 "dwg_path": {"type": "string"},
                 "cad_id": {"type": "integer"},
                 "level": {"type": "string"},
+                "import_unit": {"type": "string", "enum": ["auto", "mm", "m", "ft"], "default": "auto"},
                 "layer_filter": {"type": "array", "items": {"type": "string"}},
                 "auto_recognize": {"type": "boolean", "default": True},
                 "detect_walls": {"type": "boolean", "default": True},
@@ -421,9 +422,26 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "points_mm": {"type": "array", "items": {"type": "array"}},
+                "points_mm": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
                 "replace_floor_id": {"type": "integer"},
-                "openings_mm": {"type": "array"},
+                "openings_mm": {
+                    "type": "array",
+                    "items": {
+                        "oneOf": [
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "min_x_mm": {"type": "number"},
+                                    "max_x_mm": {"type": "number"},
+                                    "min_y_mm": {"type": "number"},
+                                    "max_y_mm": {"type": "number"}
+                                },
+                                "required": ["min_x_mm", "max_x_mm", "min_y_mm", "max_y_mm"]
+                            },
+                            {"type": "array", "items": {"type": "array", "items": {"type": "number"}}}
+                        ]
+                    }
+                },
                 "level": {"type": "string", "default": "1F"},
                 "floor_type": {"type": "string"},
                 "thickness_mm": {"type": "number", "description": "Optional real slab thickness in mm (creates/updates FloorType CompoundStructure layer)."},
@@ -493,9 +511,9 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "mode": {"type": "string", "enum": ["straight", "spiral", "u_shaped", "l_shaped"], "default": "straight"},
-                "base_level": {"type": "string", "default": "1F"},
-                "top_level": {"type": "string", "default": "2F"},
+                "mode": {"type": "string", "enum": ["straight", "spiral", "u_shaped", "l_shaped"]},
+                "base_level": {"type": "string"},
+                "top_level": {"type": "string"},
                 "width_mm": {"type": "number", "default": 1200},
                 "risers": {"type": "integer", "default": 20},
                 "p0": {"type": "array", "items": {"type": "number"}, "description": "Start [x,y] mm (straight, u_shaped, l_shaped)."},
@@ -772,7 +790,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "category": {"type": "string", "enum": ["doors", "windows", "rooms", "walls", "columns", "beams", "foundations"], "default": "doors"},
+                "category": {"type": "string", "enum": ["doors", "windows", "rooms", "walls", "columns", "beams", "foundations"]},
                 "name": {"type": "string"},
                 "itemize_every_instance": {"type": "boolean"},
                 "delete_if_empty": {"type": "boolean", "default": False, "description": "Auto-delete schedule if element_count == 0 to avoid empty header-only tables."}
@@ -804,7 +822,23 @@ TOOLS = [
                 "sheet_number": {"type": "string", "default": "A-101"},
                 "sheet_name": {"type": "string", "default": "建筑平立剖面及门窗表"},
                 "paper_size": {"type": "string", "enum": ["A0", "A1", "A2", "A3"], "default": "A1"},
-                "views": {"type": "array"},
+                "views": {
+                    "type": "array",
+                    "items": {
+                        "oneOf": [
+                            {"type": "string"},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "view_name": {"type": "string"},
+                                    "view_type": {"type": "string"},
+                                    "view_id": {"type": "integer"},
+                                    "scale": {"type": "integer"}
+                                }
+                            }
+                        ]
+                    }
+                },
                 "schedules": {"type": "array", "items": {"type": "string"}},
                 "default_scale": {"type": "integer", "default": 100},
                 "auto_crop_plans": {"type": "boolean", "default": True},
@@ -855,7 +889,9 @@ TOOLS = [
             "properties": {
                 "element_id": {"type": "integer"},
                 "element_ids": {"type": "array", "items": {"type": "integer"}},
-                "dry_run": {"type": "boolean", "default": False}
+                "dry_run": {"type": "boolean", "default": False},
+                "allow_critical": {"type": "boolean", "default": False, "description": "Allow deleting Level/Grid/View/ElementType/Family (blocked by default)."},
+                "force": {"type": "boolean", "default": False, "description": "Allow deleting >100 elements in one call."}
             }
         }
     },
@@ -870,7 +906,8 @@ TOOLS = [
                 "params_mm": {"type": "object", "description": "Instance length parameters in mm (auto-converted to feet)."},
                 "type_params": {"type": "object", "description": "ElementType parameters (raw)."},
                 "type_params_mm": {"type": "object", "description": "ElementType length parameters in mm."},
-                "thickness_mm": {"type": "number", "description": "For Floors/FloorTypes: modifies real CompoundStructure layer thickness in mm."}
+                "thickness_mm": {"type": "number", "description": "For Floors/FloorTypes: modifies real CompoundStructure layer thickness in mm (duplicates shared FloorType unless apply_to_shared_type=true)."},
+                "apply_to_shared_type": {"type": "boolean", "default": False}
             },
             "required": ["element_id"]
         }
@@ -921,7 +958,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "role": {"type": "string"},
+                "role": {"type": "string", "enum": sorted(ARCH_ROLE_PRESETS.keys())},
                 "load": {"type": "boolean", "default": False},
                 "new_type_name": {"type": "string"},
                 "type_mark": {"type": "string"},
@@ -1076,7 +1113,7 @@ TOOLS = [
                 "material_name": {"type": "string", "default": "场地草坪"},
                 "rgb": {"type": "array", "items": {"type": "integer"}},
                 "pad_level": {"type": "string"},
-                "pad_polygon_mm": {"type": "array"},
+                "pad_polygon_mm": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
                 "batch_id": {"type": "string"}
             },
             "required": ["bounds_mm"]
@@ -1185,7 +1222,23 @@ TOOLS = [
                 "view_type": {"type": "string"},
                 "view_id": {"type": "integer"},
                 "out_path": {"type": "string"},
-                "views": {"type": "array"},
+                "views": {
+                    "type": "array",
+                    "items": {
+                        "oneOf": [
+                            {"type": "string"},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "view_name": {"type": "string"},
+                                    "view_type": {"type": "string"},
+                                    "view_id": {"type": "integer"},
+                                    "out_path": {"type": "string"}
+                                }
+                            }
+                        ]
+                    }
+                },
                 "out_dir": {"type": "string"},
                 "width_px": {"type": "integer", "default": 1600},
                 "return_image": {"type": "boolean", "default": False}
@@ -1555,6 +1608,34 @@ def validate_tool_args(name, args):
             if rgb is not None and len(rgb) != 3:
                 errors.append("'frame_rgb' 必须是 3 个 0-255 整数 [r, g, b]。")
 
+        elif name == "revit_create_levels_grids":
+            if not (args.get("levels") or args.get("x_grids") or args.get("y_grids")):
+                errors.append("revit_create_levels_grids 不能空调用：请至少提供非空的 levels、x_grids 或 y_grids。")
+
+        elif name == "revit_create_rooms":
+            if not args.get("rooms") and not args.get("auto_detect"):
+                errors.append("revit_create_rooms 不能空调用：请传入非空 rooms=[{x_mm, y_mm, name}] 或设置 auto_detect=true。")
+
+        elif name == "revit_switch_view":
+            has_vn = bool((args.get("view_name") or "").strip())
+            has_vid = args.get("view_id") is not None and args.get("view_id", 0) > 0
+            if not has_vn and not has_vid:
+                errors.append("revit_switch_view 必须提供 view_name 或正整数 view_id。")
+
+        elif name == "revit_export_view":
+            has_target = (
+                bool((args.get("view_name") or "").strip())
+                or (args.get("view_id") is not None and args.get("view_id", 0) > 0)
+                or bool(args.get("views"))
+                or bool((args.get("out_path") or "").strip())
+            )
+            if not has_target:
+                errors.append("revit_export_view 不能空调用：请提供 view_name、view_id、views 列表或 out_path。")
+
+        elif name == "revit_read_linked_cad":
+            if len(args) == 0:
+                errors.append("revit_read_linked_cad 不能完全空调用：请至少提供 dwg_path、cad_id、layer_filter 或 summary_only=true。")
+
     if errors:
         return {
             "ok": False,
@@ -1584,13 +1665,20 @@ def call_bridge(route, payload=None, timeout=65):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
+            parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if not isinstance(parsed, dict):
+                return {"ok": False, "error": f"Bridge returned non-object JSON ({type(parsed).__name__})", "raw": parsed}
+            return parsed
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="replace")
         try:
             parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                parsed = {"ok": False, "http_status": e.code, "error": f"Non-object HTTP {e.code} JSON", "raw": parsed}
         except Exception:
             parsed = {"ok": False, "http_status": e.code, "error": raw}
+        if "http_status" not in parsed:
+            parsed["http_status"] = e.code
         if e.code == 401 and "hint" not in parsed:
             parsed["hint"] = "本地 Token 校验失败。请核对 REVIT_BRIDGE_TOKEN 与 %LOCALAPPDATA%\\Revit2018Bridge\\bridge.token，或运行 doctor.bat 排查。"
         return parsed
@@ -1962,91 +2050,148 @@ def send_msg(obj):
     sys.stdout.flush()
 
 
+SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
+DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+
+
 def handle_rpc_message(msg, profile="all"):
     """Process a single JSON-RPC 2.0 MCP message and return response dict (or None for notifications)."""
+    if not isinstance(msg, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request: JSON-RPC message must be a JSON object."},
+        }
+
     req_id = msg.get("id")
     method = msg.get("method")
-    params = msg.get("params") or {}
-
-    if method == "initialize":
+    if not isinstance(method, str) or not method:
         return {
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {
-                "protocolVersion": params.get("protocolVersion", "2024-11-05"),
-                "capabilities": {"tools": {}, "prompts": {}},
-                "serverInfo": SERVER_INFO,
-                "instructions": MCP_INSTRUCTIONS,
-            },
+            "error": {"code": -32600, "message": "Invalid Request: 'method' must be a non-empty string."},
         }
-    if method == "notifications/initialized":
-        return None
-    if method == "ping":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
-    if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": get_tools_for_profile(profile)}}
-    if method == "prompts/list":
-        plist = [
-            {
-                "name": k,
-                "description": v["description"],
-                "arguments": [],
-            }
-            for k, v in WORKFLOW_PROMPTS.items()
-        ]
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": plist}}
-    if method == "prompts/get":
-        pname = (params.get("name") or "").strip().lower()
-        wf = WORKFLOW_PROMPTS.get(pname)
-        if not wf:
+
+    raw_params = msg.get("params")
+    if raw_params is None:
+        params = {}
+    elif isinstance(raw_params, dict):
+        params = raw_params
+    else:
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32602, "message": f"Invalid params: expected object, got {type(raw_params).__name__}."},
+        }
+
+    try:
+        if method == "initialize":
+            req_ver = params.get("protocolVersion")
+            negotiated = req_ver if (isinstance(req_ver, str) and req_ver in SUPPORTED_PROTOCOL_VERSIONS) else DEFAULT_PROTOCOL_VERSION
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "error": {"code": -32602, "message": f"Unknown prompt: {pname}. Available: {sorted(WORKFLOW_PROMPTS.keys())}"},
+                "result": {
+                    "protocolVersion": negotiated,
+                    "capabilities": {"tools": {}, "prompts": {}},
+                    "serverInfo": SERVER_INFO,
+                    "instructions": MCP_INSTRUCTIONS,
+                },
             }
+        if method == "notifications/initialized":
+            return None
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+        if method == "tools/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": get_tools_for_profile(profile)}}
+        if method == "prompts/list":
+            plist = [
+                {
+                    "name": k,
+                    "description": v["description"],
+                    "arguments": [],
+                }
+                for k, v in WORKFLOW_PROMPTS.items()
+            ]
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": plist}}
+        if method == "prompts/get":
+            pname_raw = params.get("name")
+            pname = pname_raw.strip().lower() if isinstance(pname_raw, str) else ""
+            wf = WORKFLOW_PROMPTS.get(pname)
+            if not wf:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": f"Unknown prompt: {pname}. Available: {sorted(WORKFLOW_PROMPTS.keys())}"},
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "description": wf["description"],
+                    "messages": [
+                        {"role": "user", "content": {"type": "text", "text": wf["text"]}}
+                    ],
+                },
+            }
+        if method == "tools/call":
+            tname = params.get("name")
+            targs = params.get("arguments")
+            if not isinstance(tname, str) or not tname:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid params: tools/call requires string 'name'."},
+                }
+            # Enforce --profile on tools/call as well as tools/list!
+            p_norm = (profile or "all").strip().lower()
+            if tname in PROFILE_EXCLUDES.get(p_norm, set()):
+                res = {
+                    "ok": False,
+                    "error": f"Tool '{tname}' is disabled under active profile '{p_norm}'. Restart MCP with --profile all to enable it.",
+                }
+            else:
+                res = dispatch_tool(tname, targs)
+            if not isinstance(res, dict):
+                res = {"ok": False, "error": f"Tool '{tname}' returned non-object result ({type(res).__name__})", "raw": res}
+            # Respect explicit ok=False or missing-ok with error; do not falsely flag ok-less success dicts as errors
+            is_err = (res.get("ok") is False) or ("ok" not in res and bool(res.get("error")))
+            content = [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}]
+            if tname == "revit_export_view" and isinstance(targs, dict) and targs.get("return_image") and not is_err:
+                content.extend(_extract_exported_pngs(res))
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": content,
+                    "isError": is_err,
+                },
+            }
+        if req_id is not None:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            }
+        return None
+    except Exception as exc:
         return {
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {
-                "description": wf["description"],
-                "messages": [
-                    {"role": "user", "content": {"type": "text", "text": wf["text"]}}
-                ],
-            },
+            "error": {"code": -32603, "message": f"Internal error handling '{method}': {exc}"},
         }
-    if method == "tools/call":
-        tname = params.get("name")
-        targs = params.get("arguments")
-        res = dispatch_tool(tname, targs)
-        is_err = not bool(res.get("ok", False))
-        # Compact single-line JSON saves ~30-50% response tokens on weak/small-context clients (e.g. DSH)
-        content = [{"type": "text", "text": json.dumps(res, ensure_ascii=False, separators=(",", ":"))}]
-        if tname == "revit_export_view" and isinstance(targs, dict) and targs.get("return_image") and res.get("ok"):
-            content.extend(_extract_exported_pngs(res))
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "content": content,
-                "isError": is_err,
-            },
-        }
-    if req_id is not None:
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": {"code": -32601, "message": f"Method not found: {method}"},
-        }
-    return None
 
 
 def main(argv=None):
+    env_profile = (os.environ.get("REVIT_MCP_PROFILE") or "all").strip().lower()
+    if env_profile not in PROFILE_EXCLUDES:
+        env_profile = "all"
     parser = argparse.ArgumentParser(description="Revit 2018 Bridge stdio MCP Server v5.2.0")
     parser.add_argument(
         "--profile",
         choices=["all", "arch", "civil"],
-        default=(os.environ.get("REVIT_MCP_PROFILE") or "all").strip().lower(),
-        help="Tool profile exposed in tools/list (all=52, arch=47, civil=44). Default: all.",
+        default=env_profile,
+        help="Tool profile exposed in tools/list & tools/call (all=52, arch=47, civil=44). Default: all.",
     )
     parsed, _ = parser.parse_known_args(argv)
     profile = parsed.profile if parsed.profile in PROFILE_EXCLUDES else "all"
@@ -2062,11 +2207,24 @@ def main(argv=None):
             continue
         try:
             msg = json.loads(raw_line)
-        except Exception:
+        except Exception as exc:
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"Parse error: {exc}"},
+            })
             continue
-        resp = handle_rpc_message(msg, profile=profile)
-        if resp is not None:
-            send_msg(resp)
+        try:
+            resp = handle_rpc_message(msg, profile=profile)
+            if resp is not None:
+                send_msg(resp)
+        except Exception as exc:
+            rid = msg.get("id") if isinstance(msg, dict) else None
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "error": {"code": -32603, "message": f"Internal server error: {exc}"},
+            })
 
 
 if __name__ == "__main__":
