@@ -1,0 +1,66 @@
+{
+  "name": "revit2018-mcp",
+  "version": "5.2.2",
+  "description": "Zero-dependency Revit 2018 MCP bridge for DeepSeek Harness: 52 native BIM modeling, CAD wall/column recognition, 16G101 3D rebar, clash detection, BOM CSV, and doctor tools (Windows + Autodesk Revit 2018).",
+  "license": "MIT",
+  "author": "qxianhong177-blip",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/qxianhong177-blip/revit2018-mcp.git"
+  },
+  "homepage": "https://github.com/qxianhong177-blip/revit2018-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/qxianhong177-blip/revit2018-mcp/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "mcp",
+    "revit",
+    "revit-2018",
+    "bim",
+    "cad",
+    "rebar",
+    "civil-engineering"
+  ],
+  "main": "./index.cjs",
+  "exports": {
+    ".": "./index.cjs",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.0-rc.1 || >=0.3.0-rc.1 || >=0.4.0-rc.1"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "files": [
+    "index.cjs",
+    "cordis.patch.yml",
+    "screenshots.json",
+    "assets/icon.png",
+    "skills/",
+    "src/revit2018_mcp.py",
+    "src/revit_cli.py",
+    "src/revit_doctor.py",
+    "src/configure_clients.py",
+    "src/Revit2018Bridge.cs",
+    "src/Revit2018Bridge.Modeling.cs",
+    "src/Revit2018Bridge.Pro.cs",
+    "src/Revit2018Bridge.Structure.cs",
+    "src/Revit2018Bridge.Rebar.cs",
+    "install.bat",
+    "install.ps1",
+    "uninstall.bat",
+    "uninstall.ps1",
+    "doctor.bat",
+    "docs/PLAYBOOK.md",
+    "README.md",
+    "LICENSE"
+  ]
+}

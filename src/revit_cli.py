@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""CLI client v5.2.1 for Revit2018Bridge (http://127.0.0.1:48884)."""
+"""CLI client v5.2.2 for Revit2018Bridge (http://127.0.0.1:48884)."""
 import argparse
 import json
 import os
@@ -77,7 +77,7 @@ def main():
     except Exception:
         pass
 
-    p = argparse.ArgumentParser(description="Revit2018Bridge CLI v5.2.1")
+    p = argparse.ArgumentParser(description="Revit2018Bridge CLI v5.2.2")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pdoc = sub.add_parser("doctor", help="Run full one-click environment, DLL, token & client diagnostics")

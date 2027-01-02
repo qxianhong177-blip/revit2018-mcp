@@ -1,0 +1,78 @@
+- insert:
+    - id: revit2018-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: revit2018-bridge
+        transport: stdio
+        command: !!js >-
+          (() => {
+            const envPy = (process.env.REVIT_MCP_PYTHON || '').trim();
+            if (envPy) return envPy;
+            if (process.platform !== 'win32') return 'python3';
+            const getMod = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule.bind(process) : null;
+            if (!getMod) return 'python';
+            const fs = getMod('node:fs');
+            const path = getMod('node:path');
+            const isUsable = (p) => {
+              if (!p || /windowsapps/i.test(p)) return false;
+              try {
+                const st = fs.statSync(p);
+                return st.isFile() && st.size > 0;
+              } catch { return false; }
+            };
+            const candidates = [];
+            try {
+              const execDir = path.dirname(process.execPath);
+              candidates.push(path.join(execDir, 'resources', 'runtime', 'primary-runtime', 'dependencies', 'python', 'python.exe'));
+            } catch {}
+            for (const dir of (process.env.PATH || process.env.Path || '').split(path.delimiter)) {
+              if (!dir) continue;
+              candidates.push(path.join(dir, 'python3.exe'), path.join(dir, 'python.exe'));
+            }
+            const localApp = process.env.LOCALAPPDATA || '';
+            const sysDrive = (process.env.SystemDrive || 'C:').replace(/\\+$/, '') + path.sep;
+            for (const ver of ['313', '312', '311', '310', '39', '38']) {
+              if (localApp) candidates.push(path.join(localApp, 'Programs', 'Python', 'Python' + ver, 'python.exe'));
+              candidates.push(path.join(sysDrive, 'Python' + ver, 'python.exe'), path.join(sysDrive, 'Program Files', 'Python' + ver, 'python.exe'));
+            }
+            for (const c of candidates) {
+              if (isUsable(c)) return c;
+            }
+            return 'python';
+          })()
+        args: !!js >-
+          (() => {
+            const getMod = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule.bind(process) : null;
+            const u = new URL('node_modules/revit2018-mcp/src/revit2018_mcp.py', ctx.baseUrl);
+            const script = getMod ? getMod('node:url').fileURLToPath(u) : decodeURIComponent(u.pathname);
+            const profile = (process.env.REVIT_MCP_PROFILE || '').trim().toLowerCase();
+            if (profile === 'all' || profile === 'arch' || profile === 'civil') {
+              return [script, '--profile', profile];
+            }
+            return [script];
+          })()
+        env: !!js >-
+          (() => {
+            const url = (process.env.REVIT_BRIDGE_URL || 'http://127.0.0.1:48884').trim() || 'http://127.0.0.1:48884';
+            const out = { REVIT_BRIDGE_URL: url };
+            const libRoot = (process.env.REVIT_LIBRARY_ROOT || '').trim();
+            if (libRoot) out.REVIT_LIBRARY_ROOT = libRoot;
+            return out;
+          })()
+        startupTimeoutMs: 15000
+        toolCallTimeoutMs: 120000
+        failOnStartupError: false
+        reconnect:
+          enabled: false
+    - id: revit2018-mcp-skills
+      name: '@deepseek-ai/dsh-skill-filesystem'
+      config:
+        providerName: revit2018-mcp
+        includeDefaultRoots: false
+        customSkillDirs: !!js >-
+          (() => {
+            const getMod = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule.bind(process) : null;
+            const u = new URL('node_modules/revit2018-mcp/skills', ctx.baseUrl);
+            return [getMod ? getMod('node:url').fileURLToPath(u) : decodeURIComponent(u.pathname)];
+          })()
+        watch: false

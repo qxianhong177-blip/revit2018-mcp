@@ -82,7 +82,75 @@ def _format_dsh_entry(indent, py_esc, mcp_esc, token=""):
     return "\n".join(lines)
 
 
+def _dsh_bundle_status(cfg_path, raw_patch=""):
+    """Check whether the sibling DSH profile package.json enables the revit2018-mcp bundle."""
+    prof_dir = os.path.dirname(cfg_path)
+    pkg_path = os.path.join(prof_dir, "package.json")
+    installed = False
+    if os.path.isfile(pkg_path):
+        try:
+            with open(pkg_path, "r", encoding="utf-8-sig") as f:
+                pkg = json.load(f)
+            if isinstance(pkg, dict):
+                bundles = (pkg.get("dsh") or {}).get("profile", {}).get("bundles")
+                if isinstance(bundles, list) and "revit2018-mcp" in bundles:
+                    installed = True
+        except Exception:
+            pass
+    if not installed:
+        return False, False
+    # Check whether cordis.patch.yml explicitly disables id: revit2018-mcp
+    if raw_patch:
+        m = re.search(r"^([ \t]*)-[ \t]+id\s*:\s*['\"]?revit2018-mcp['\"]?[ \t]*$", raw_patch, flags=re.MULTILINE)
+        if m:
+            indent = m.group(1)
+            rest = raw_patch[m.end():]
+            end_rel = len(rest)
+            for lm in re.finditer(r"\n([ \t]*)\S", rest):
+                if len(lm.group(1)) <= len(indent):
+                    end_rel = lm.start()
+                    break
+            blk = rest[:end_rel]
+            if re.search(r"^\s+disabled\s*:\s*true\b", blk, flags=re.MULTILINE | re.IGNORECASE):
+                return True, False
+    return True, True
+
+
+def _extract_dsh_manual_bridge(raw):
+    """Return (found, enabled, block_text) for a manual revit2018-bridge entry in cordis.patch.yml."""
+    m = re.search(r"^([ \t]+)revit2018-bridge\s*:[ \t]*$", raw, flags=re.MULTILINE)
+    if not m:
+        return False, False, ""
+    indent = m.group(1)
+    rest = raw[m.end():]
+    end_rel = len(rest)
+    for lm in re.finditer(r"\n([ \t]*)\S", rest):
+        if len(lm.group(1)) <= len(indent):
+            end_rel = lm.start()
+            break
+    block = rest[:end_rel]
+    disabled = bool(re.search(r"^\s+enabled\s*:\s*false\b", block, flags=re.MULTILINE | re.IGNORECASE))
+    return True, (not disabled), block
+
+
 def upsert_dsh_yaml(cfg_path, py_exe, mcp_py, token="", dry_run=False):
+    existing_raw = ""
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8-sig") as f:
+                existing_raw = f.read()
+        except Exception:
+            existing_raw = ""
+    _, bundle_enabled = _dsh_bundle_status(cfg_path, existing_raw)
+    has_manual, manual_enabled, _ = _extract_dsh_manual_bridge(existing_raw)
+    if bundle_enabled:
+        if manual_enabled:
+            return (
+                f"[WARN] DSH profile enables revit2018-mcp bundle AND has a manual revit2018-bridge entry in {cfg_path}; "
+                "skipped writing a duplicate. Remove the manual revit2018-bridge block or disable the bundle to avoid serverName collision."
+            )
+        prefix = "[DryRun] " if dry_run else "[OK] "
+        return f"{prefix}DSH profile already enables revit2018-mcp bundle (skipped duplicate mcp-manager entry for {cfg_path})"
     if dry_run:
         return f"[DryRun] Would configure revit2018-bridge in {cfg_path}"
     os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
@@ -202,14 +270,16 @@ def inspect_client_configs(expected_mcp_py=None, home=None, appdata=None):
     results = []
     for name, kind, path in detect_clients(home=home, appdata=appdata):
         entry = {"name": name, "kind": kind, "path": path, "exists": os.path.isfile(path), "configured": False, "issues": []}
-        if not os.path.isfile(path):
-            results.append(entry)
-            continue
-        try:
-            with open(path, "r", encoding="utf-8-sig") as f:
-                raw = f.read()
-        except Exception as e:
-            entry["issues"].append(f"无法读取配置文件: {e}")
+        raw = ""
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8-sig") as f:
+                    raw = f.read()
+            except Exception as e:
+                entry["issues"].append(f"无法读取配置文件: {e}")
+                results.append(entry)
+                continue
+        elif kind != "dsh":
             results.append(entry)
             continue
 
@@ -236,34 +306,38 @@ def inspect_client_configs(expected_mcp_py=None, home=None, appdata=None):
             except Exception as e:
                 entry["issues"].append(f"JSON 格式无效: {e}")
         else:
-            if re.search(r"^\s+revit2018-bridge\s*:", raw, flags=re.MULTILINE):
+            bundle_installed, bundle_enabled = _dsh_bundle_status(path, raw)
+            has_manual, manual_enabled, block = _extract_dsh_manual_bridge(raw)
+            if bundle_enabled:
                 entry["configured"] = True
-                m_block = re.search(r"^([ \t]+)revit2018-bridge\s*:\s*$([\s\S]*)", raw, flags=re.MULTILINE)
-                if m_block:
-                    indent = m_block.group(1)
-                    rest = m_block.group(2)
-                    end_rel = len(rest)
-                    for lm in re.finditer(r"\n([ \t]*)\S", rest):
-                        if len(lm.group(1)) <= len(indent):
-                            end_rel = lm.start()
-                            break
-                    block = rest[:end_rel]
-                    # Unfold YAML double-quoted backslash-newline continuations (e.g. js-yaml 80-col wrapping)
-                    block = re.sub(r"\\[ \t]*\r?\n[ \t]*", "", block)
-                    cm = re.search(r'command\s*:\s*["\']?([^"\'\r\n]+)["\']?', block)
-                    am = re.search(r'-\s*["\']?([^"\'\r\n]*revit2018_mcp\.py)["\']?', block)
-                    if cm:
-                        cmd = cm.group(1).replace("\\\\", "\\").strip()
-                        if "windowsapps" in cmd.lower():
-                            entry["issues"].append("command 指向 Windows Store Python 空壳")
-                        elif os.path.sep in cmd and not os.path.isfile(cmd):
-                            entry["issues"].append(f"Python 不存在: {cmd}")
-                    if am:
-                        mcp_arg = am.group(1).replace("\\\\", "\\").strip()
-                        if not os.path.isfile(mcp_arg):
-                            entry["issues"].append(f"MCP 脚本不存在: {mcp_arg}")
-                        elif exp_norm and os.path.normcase(os.path.abspath(mcp_arg)) != exp_norm:
-                            entry["issues"].append(f"指向其他目录的旧脚本: {mcp_arg}")
+                prof_dir = os.path.dirname(path)
+                nm_dir = os.path.join(prof_dir, "node_modules")
+                bundle_mcp = os.path.join(nm_dir, "revit2018-mcp", "src", "revit2018_mcp.py")
+                if os.path.isdir(nm_dir) and not os.path.isfile(bundle_mcp):
+                    entry["issues"].append(f"DSH 插件包缺少 MCP 脚本: {bundle_mcp}")
+                if manual_enabled:
+                    entry["issues"].append(
+                        "同时启用了 DSH 插件包 revit2018-mcp 与 cordis.patch.yml 手动 revit2018-bridge（会导致 serverName 冲突），请移除手动配置或禁用插件包"
+                    )
+            if has_manual:
+                if manual_enabled:
+                    entry["configured"] = True
+                # Unfold YAML double-quoted backslash-newline continuations (e.g. js-yaml 80-col wrapping)
+                unfolded = re.sub(r"\\[ \t]*\r?\n[ \t]*", "", block)
+                cm = re.search(r'command\s*:\s*["\']?([^"\'\r\n]+)["\']?', unfolded)
+                am = re.search(r'-\s*["\']?([^"\'\r\n]*revit2018_mcp\.py)["\']?', unfolded)
+                if manual_enabled and cm:
+                    cmd = cm.group(1).replace("\\\\", "\\").strip()
+                    if "windowsapps" in cmd.lower():
+                        entry["issues"].append("command 指向 Windows Store Python 空壳")
+                    elif os.path.sep in cmd and not os.path.isfile(cmd):
+                        entry["issues"].append(f"Python 不存在: {cmd}")
+                if manual_enabled and am:
+                    mcp_arg = am.group(1).replace("\\\\", "\\").strip()
+                    if not os.path.isfile(mcp_arg):
+                        entry["issues"].append(f"MCP 脚本不存在: {mcp_arg}")
+                    elif exp_norm and os.path.normcase(os.path.abspath(mcp_arg)) != exp_norm:
+                        entry["issues"].append(f"指向其他目录的旧脚本: {mcp_arg}")
         results.append(entry)
     return results
 

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Zero-dependency stdio MCP Server v5.2.1 wrapping Revit2018Bridge (http://127.0.0.1:48884)."""
+"""Zero-dependency stdio MCP Server v5.2.2 wrapping Revit2018Bridge (http://127.0.0.1:48884)."""
 import argparse
 import base64
 import difflib
@@ -32,7 +32,11 @@ def _load_bridge_token():
     env_tok = (os.environ.get("REVIT_BRIDGE_TOKEN") or "").strip()
     if env_tok:
         return env_tok
-    local_app = os.environ.get("LOCALAPPDATA") or ""
+    local_app = (os.environ.get("LOCALAPPDATA") or "").strip()
+    if not local_app and os.name == "nt":
+        home = os.path.expanduser("~")
+        if home and home != "~":
+            local_app = os.path.join(home, "AppData", "Local")
     if local_app:
         tok_path = os.path.join(local_app, "Revit2018Bridge", "bridge.token")
         if os.path.isfile(tok_path):
@@ -46,7 +50,7 @@ def _load_bridge_token():
 
 BASE_URL = (os.environ.get("REVIT_BRIDGE_URL") or "http://127.0.0.1:48884").rstrip("/")
 LIBRARY_ROOT = _detect_library_root()
-SERVER_INFO = {"name": "revit2018-bridge", "version": "5.2.1"}
+SERVER_INFO = {"name": "revit2018-bridge", "version": "5.2.2"}
 
 MCP_INSTRUCTIONS = (
     "Revit 2018 Bridge v5.2 Engineering Rules (52 Native Tools, Compact JSON, Auto Failure Shield):\n"
@@ -2276,7 +2280,7 @@ def main(argv=None):
     env_profile = (os.environ.get("REVIT_MCP_PROFILE") or "all").strip().lower()
     if env_profile not in PROFILE_EXCLUDES:
         env_profile = "all"
-    parser = argparse.ArgumentParser(description="Revit 2018 Bridge stdio MCP Server v5.2.1")
+    parser = argparse.ArgumentParser(description="Revit 2018 Bridge stdio MCP Server v5.2.2")
     parser.add_argument(
         "--profile",
         choices=["all", "arch", "civil"],

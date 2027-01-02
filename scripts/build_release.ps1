@@ -1,16 +1,17 @@
 <#
 .SYNOPSIS
-    Packages a clean GitHub Release zip for Revit 2018 Bridge MCP and generates SHA256SUMS.txt.
+    Packages clean GitHub Release archives (.zip + DSH Market .tgz) for Revit 2018 Bridge MCP and generates SHA256SUMS.txt.
 .EXAMPLE
     .\scripts\build_release.ps1
 .EXAMPLE
-    .\scripts\build_release.ps1 -Version "5.1.0" -DryRun
+    .\scripts\build_release.ps1 -Version "5.2.2" -DryRun
 #>
 [CmdletBinding()]
 param(
     [string]$Version = "",
     [string]$OutDir = "",
-    [switch]$DryRun
+    [switch]$DryRun,
+    [switch]$SkipNpmPack
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,11 +32,19 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
 
 $zipName = "revit2018-mcp-v$Version.zip"
 $zipPath = Join-Path $OutDir $zipName
+$tgzName = "revit2018-mcp-$Version.tgz"
+$tgzPath = Join-Path $OutDir $tgzName
 $sumPath = Join-Path $OutDir "SHA256SUMS.txt"
 
 $includeItems = @(
     "README.md",
     "LICENSE",
+    "package.json",
+    "index.cjs",
+    "cordis.patch.yml",
+    "screenshots.json",
+    "assets",
+    "skills",
     "install.bat",
     "install.ps1",
     "uninstall.bat",
@@ -53,10 +62,11 @@ if ($missing.Count -gt 0) {
 
 Write-Host "[Release] Version : v$Version" -ForegroundColor Cyan
 Write-Host "[Release] Zip     : $zipPath" -ForegroundColor Cyan
+Write-Host "[Release] Tarball : $tgzPath" -ForegroundColor Cyan
 Write-Host "[Release] Checksum: $sumPath" -ForegroundColor Cyan
 
 if ($DryRun) {
-    Write-Host "[DryRun] Would stage clean copy (excluding __pycache__/*.pyc) and write $zipPath + $sumPath" -ForegroundColor Yellow
+    Write-Host "[DryRun] Would stage clean copy (excluding __pycache__/*.pyc) and write $zipPath + $tgzPath + $sumPath" -ForegroundColor Yellow
     exit 0
 }
 
@@ -79,13 +89,46 @@ try {
     if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
     Compress-Archive -Path "$stageRoot\*" -DestinationPath $zipPath -CompressionLevel Optimal
 
+    $sumLines = New-Object System.Collections.Generic.List[string]
     $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    $sumLine = "$hash  $zipName"
-    [System.IO.File]::WriteAllText($sumPath, $sumLine + "`n", (New-Object System.Text.UTF8Encoding($false)))
+    $sumLines.Add("$hash  $zipName")
 
     $zInfo = Get-Item $zipPath
     Write-Host ("  [OK] Built {0} ({1:N0} bytes)" -f $zipPath, $zInfo.Length) -ForegroundColor Green
-    Write-Host "  [OK] SHA256: $sumLine" -ForegroundColor Green
+
+    if (-not $SkipNpmPack) {
+        $npmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
+        if (-not $npmCmd) { $npmCmd = Get-Command npm -ErrorAction SilentlyContinue }
+        if (-not $npmCmd) {
+            throw "npm not found on PATH; install Node.js/npm or pass -SkipNpmPack."
+        }
+        if (Test-Path $tgzPath) { Remove-Item $tgzPath -Force }
+        Push-Location $repoRoot
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            $packOut = & $npmCmd.Source pack --pack-destination $OutDir 2>&1
+            $packCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+            Pop-Location
+        }
+        if ($packCode -ne 0) {
+            throw "npm pack failed (exit code $packCode): $($packOut | Out-String)"
+        }
+        if (-not (Test-Path $tgzPath)) {
+            throw "Expected npm pack output not found: $tgzPath"
+        }
+        $tgzHash = (Get-FileHash -Path $tgzPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $sumLines.Add("$tgzHash  $tgzName")
+        $tInfo = Get-Item $tgzPath
+        Write-Host ("  [OK] Built {0} ({1:N0} bytes)" -f $tgzPath, $tInfo.Length) -ForegroundColor Green
+    }
+
+    [System.IO.File]::WriteAllText($sumPath, ($sumLines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+    foreach ($ln in $sumLines) {
+        Write-Host "  [OK] SHA256: $ln" -ForegroundColor Green
+    }
     Write-Host ""
     Write-Host "Verify on Windows PowerShell:" -ForegroundColor DarkGray
     Write-Host "  Get-FileHash .\$zipName -Algorithm SHA256" -ForegroundColor DarkGray

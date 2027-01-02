@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Zero-dependency automated test suite for Revit 2018 Bridge MCP v5.2.1."""
+"""Zero-dependency automated test suite for Revit 2018 Bridge MCP v5.2.2."""
 import http.server
 import json
 import os
@@ -950,6 +950,116 @@ class TestClientConfiguratorAndDoctor(unittest.TestCase):
             finally:
                 if old_env_tok is not None:
                     os.environ["REVIT_BRIDGE_TOKEN"] = old_env_tok
+
+    def test_dsh_market_bundle_and_dedup(self):
+        # 1. Verify DSH plugin manifest, version sync, zero build scripts, screenshots.json, icon PNG, skill & cordis patch
+        pkg_path = os.path.join(REPO_ROOT, "package.json")
+        self.assertTrue(os.path.isfile(pkg_path))
+        with open(pkg_path, "r", encoding="utf-8") as f:
+            pkg = json.load(f)
+        self.assertEqual(pkg["name"], "revit2018-mcp")
+        self.assertEqual(pkg["version"], mcp_mod.SERVER_INFO["version"])
+        self.assertFalse(pkg.get("private", False))
+        self.assertEqual(pkg.get("dsh", {}).get("bundle", {}).get("patch"), "./cordis.patch.yml")
+        self.assertIn("dsh-plugin", pkg.get("keywords", []))
+        self.assertIn("qxianhong177-blip/revit2018-mcp", pkg.get("repository", {}).get("url", ""))
+        scripts = pkg.get("scripts") or {}
+        for forbidden in ("install", "preinstall", "postinstall", "prepare"):
+            self.assertNotIn(forbidden, scripts)
+        for rel in pkg.get("files", []):
+            full = os.path.join(REPO_ROOT, rel.rstrip("/"))
+            self.assertTrue(os.path.exists(full), f"package.json files entry missing: {rel}")
+
+        # Sync check against C# BridgeVersion
+        cs_core = os.path.join(SRC_DIR, "Revit2018Bridge.cs")
+        with open(cs_core, "r", encoding="utf-8") as f:
+            m_ver = re.search(r'BridgeVersion\s*=\s*"([^"]+)"', f.read())
+        self.assertIsNotNone(m_ver)
+        self.assertEqual(m_ver.group(1), pkg["version"])
+
+        # screenshots.json integrity (1-8 relative existing images, no .. or leading /)
+        shots_path = os.path.join(REPO_ROOT, "screenshots.json")
+        with open(shots_path, "r", encoding="utf-8") as f:
+            shots = json.load(f)
+        self.assertIsInstance(shots, list)
+        self.assertTrue(1 <= len(shots) <= 8)
+        for s in shots:
+            self.assertIsInstance(s, str)
+            self.assertFalse(s.startswith("/"))
+            self.assertNotIn("..", s.split("/"))
+            self.assertTrue(os.path.isfile(os.path.join(REPO_ROOT, s)), f"screenshot missing: {s}")
+
+        # Icon PNG magic header check
+        icon_path = os.path.join(REPO_ROOT, "assets", "icon.png")
+        with open(icon_path, "rb") as f:
+            self.assertEqual(f.read(8), b"\x89PNG\r\n\x1a\n")
+
+        # Skill frontmatter check (canonical kebab-case, no legacy userInvocable)
+        skill_path = os.path.join(REPO_ROOT, "skills", "revit2018-mcp", "SKILL.md")
+        with open(skill_path, "r", encoding="utf-8") as f:
+            skill_txt = f.read()
+        self.assertTrue(skill_txt.startswith("---\n"))
+        self.assertIn("name: revit2018-mcp", skill_txt)
+        self.assertIn("description:", skill_txt)
+        self.assertNotIn("userInvocable:", skill_txt)
+
+        # cordis.patch.yml essential keys
+        with open(os.path.join(REPO_ROOT, "cordis.patch.yml"), "r", encoding="utf-8") as f:
+            patch_txt = f.read()
+        self.assertIn("@deepseek-ai/dsh-mcp-client", patch_txt)
+        self.assertIn("@deepseek-ai/dsh-skill-filesystem", patch_txt)
+        self.assertIn("failOnStartupError: false", patch_txt)
+        self.assertIn("startupTimeoutMs:", patch_txt)
+        self.assertIn("node_modules/revit2018-mcp/src/revit2018_mcp.py", patch_txt)
+
+        # 2. DSH bundle deduplication & collision detection in configure_clients.py
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = os.path.join(tmp, ".dsh", "profiles", "desktop")
+            os.makedirs(os.path.join(prof, "node_modules", "revit2018-mcp", "src"))
+            fake_py = os.path.join(tmp, "python.exe")
+            fake_mcp = os.path.join(prof, "node_modules", "revit2018-mcp", "src", "revit2018_mcp.py")
+            with open(fake_py, "w", encoding="utf-8") as f:
+                f.write("")
+            with open(fake_mcp, "w", encoding="utf-8") as f:
+                f.write("")
+            with open(os.path.join(prof, "package.json"), "w", encoding="utf-8") as f:
+                json.dump({"name": "dsh-profile-desktop", "dsh": {"profile": {"bundles": ["revit2018-mcp"]}}}, f)
+            patch_file = os.path.join(prof, "cordis.patch.yml")
+
+            # Bundle installed, no cordis.patch.yml yet -> doctor sees configured=True, upsert skips duplicate!
+            insp = cfg_mod.inspect_client_configs(expected_mcp_py=fake_mcp, home=tmp, appdata="")
+            self.assertEqual(len(insp), 1)
+            self.assertTrue(insp[0]["configured"])
+            self.assertEqual(insp[0]["issues"], [])
+            msg_skip = cfg_mod.upsert_dsh_yaml(patch_file, fake_py, fake_mcp)
+            self.assertIn("skipped duplicate", msg_skip)
+            self.assertFalse(os.path.exists(patch_file))
+
+            # Both bundle AND manual revit2018-bridge enabled -> doctor warns collision & upsert warns without duplicating!
+            with open(patch_file, "w", encoding="utf-8") as f:
+                f.write(
+                    "- id: mcp-manager\n"
+                    '  name: "@deepseek-ai/dsh-mcp-manager"\n'
+                    "  config:\n"
+                    "    servers:\n"
+                    "      revit2018-bridge:\n"
+                    "        enabled: true\n"
+                    '        command: "' + fake_py.replace("\\", "\\\\") + '"\n'
+                    "        args:\n"
+                    '          - "' + fake_mcp.replace("\\", "\\\\") + '"\n'
+                )
+            insp_dup = cfg_mod.inspect_client_configs(expected_mcp_py=fake_mcp, home=tmp, appdata="")
+            self.assertTrue(insp_dup[0]["configured"])
+            self.assertTrue(any("serverName 冲突" in i for i in insp_dup[0]["issues"]), insp_dup[0]["issues"])
+            msg_warn = cfg_mod.upsert_dsh_yaml(patch_file, fake_py, fake_mcp)
+            self.assertTrue(msg_warn.startswith("[WARN]"))
+
+            # Bundle explicitly disabled in cordis.patch.yml -> manual entry works cleanly with zero collision warning!
+            with open(patch_file, "a", encoding="utf-8") as f:
+                f.write("- id: revit2018-mcp\n  disabled: true\n")
+            insp_dis = cfg_mod.inspect_client_configs(expected_mcp_py=fake_mcp, home=tmp, appdata="")
+            self.assertTrue(insp_dis[0]["configured"])
+            self.assertEqual(insp_dis[0]["issues"], [])
 
 
 if __name__ == "__main__":
