@@ -57,9 +57,19 @@ class _MockBridgeServer:
                 length = int(self.headers.get("Content-Length") or 0)
                 body_raw = self.rfile.read(length).decode("utf-8") if length > 0 else ""
                 payload = json.loads(body_raw) if body_raw.strip() else None
-                route = self.path.split("?")[0].rstrip("/") or "/health"
+                # No trailing-slash normalization: catches accidental client URL typos!
+                route = self.path.split("?")[0] or "/health"
                 tok = self.headers.get("X-Bridge-Token") or ""
                 outer.requests.append({"method": method, "route": route, "token": tok, "payload": payload})
+
+                if outer.expected_token and tok != outer.expected_token:
+                    self._send(401, {"ok": False, "error": "Unauthorized: invalid token"})
+                    return
+
+                if route in outer.route_overrides:
+                    code, resp_obj = outer.route_overrides[route]
+                    self._send(code, resp_obj)
+                    return
 
                 if route == "/ping":
                     self._send(200, {
@@ -69,15 +79,6 @@ class _MockBridgeServer:
                         "port": outer.port,
                         "auth_required": True,
                     })
-                    return
-
-                if outer.expected_token and tok != outer.expected_token:
-                    self._send(401, {"ok": False, "error": "Unauthorized: invalid token"})
-                    return
-
-                if route in outer.route_overrides:
-                    code, resp_obj = outer.route_overrides[route]
-                    self._send(code, resp_obj)
                     return
 
                 if route == "/health":
@@ -147,6 +148,9 @@ class TestParityAndVersions(unittest.TestCase):
         # Verify resolve_arch_family.role declares exact enum of ARCH_ROLE_PRESETS
         role_schema = mcp_mod.TOOLS_BY_NAME["revit_resolve_arch_family"]["inputSchema"]["properties"]["role"]
         self.assertEqual(set(role_schema.get("enum") or []), set(mcp_mod.ARCH_ROLE_PRESETS.keys()))
+        # Verify export_view.views declares maxItems=4
+        ev_views_schema = mcp_mod.TOOLS_BY_NAME["revit_export_view"]["inputSchema"]["properties"]["views"]
+        self.assertEqual(ev_views_schema.get("maxItems"), 4)
 
     def test_python_and_csharp_routes_1_to_1(self):
         with open(os.path.join(SRC_DIR, "Revit2018Bridge.cs"), "r", encoding="utf-8") as f:
@@ -300,6 +304,54 @@ class TestValidationAndProfiles(unittest.TestCase):
             "style": "bay_3sided", "width_mm": 2400, "height_mm": 1800, "protrusion_mm": 600, "type_mark": "C5"
         }))
 
+        # v5.2.1 oneOf + shape validation, maxItems=4, NaN/Inf rejection, read_linked_cad dwg_path/cad_id check
+        self.assertIsNotNone(mcp_mod.validate_tool_args("revit_export_view", {
+            "views": ["v1", "v2", "v3", "v4", "v5"]
+        }))
+        self.assertIsNone(mcp_mod.validate_tool_args("revit_export_view", {
+            "views": ["1F", {"view_name": "2F"}, {"view_id": 123}, "3F"]
+        }))
+        self.assertIsNotNone(mcp_mod.validate_tool_args("revit_create_floor", {
+            "points_mm": [[0, 0], [5000, 0], [5000, 5000]],
+            "thickness_mm": float("nan"),
+        }))
+        self.assertIsNotNone(mcp_mod.validate_tool_args("revit_create_floor", {
+            "points_mm": [[0, 0], [5000, 0], [5000, 5000]],
+            "openings_mm": ["invalid_opening_type"],
+        }))
+        self.assertIsNotNone(mcp_mod.validate_tool_args("revit_create_floor", {
+            "points_mm": [[0, 0], [5000, 0], [5000, 5000]],
+            "openings_mm": [{"min_x_mm": 3000, "max_x_mm": 1000, "min_y_mm": 0, "max_y_mm": 2000}],
+        }))
+        self.assertIsNone(mcp_mod.validate_tool_args("revit_create_floor", {
+            "points_mm": [[0, 0], [5000, 0], [5000, 5000]],
+            "openings_mm": [
+                {"min_x_mm": 1000, "max_x_mm": 2500, "min_y_mm": 1000, "max_y_mm": 2500},
+                [[3000, 3000], [4000, 3000], [4000, 4000]],
+            ],
+        }))
+        self.assertIsNotNone(mcp_mod.validate_tool_args("revit_create_sheet", {
+            "views": [12345]
+        }))
+        self.assertIsNotNone(mcp_mod.validate_tool_args("revit_create_sheet", {
+            "views": [{"scale": 100}]
+        }))
+        self.assertIsNone(mcp_mod.validate_tool_args("revit_create_sheet", {
+            "views": ["1F", {"view_name": "2F", "scale": 100}]
+        }))
+        self.assertIsNotNone(mcp_mod.validate_tool_args("revit_create_topography_and_pad", {
+            "bounds_mm": [0, 0, 10000, 10000],
+            "pad_polygon_mm": [[0, 0], [1000, 0]],
+        }))
+        self.assertIsNotNone(mcp_mod.validate_tool_args("revit_read_linked_cad", {
+            "summary_only": True
+        }))
+        self.assertIsNone(mcp_mod.validate_tool_args("revit_read_linked_cad", {
+            "dwg_path": "C:/test/plan.dwg"
+        }))
+        self.assertIsNone(mcp_mod.validate_tool_args("revit_read_linked_cad", {
+            "cad_id": 42001
+        }))
     def test_profiles_and_rpc_handshake(self):
         all_tools = mcp_mod.get_tools_for_profile("all")
         arch_tools = mcp_mod.get_tools_for_profile("arch")
@@ -454,25 +506,37 @@ class TestMockBridgeDispatch(unittest.TestCase):
         os.environ["REVIT_BRIDGE_TOKEN"] = tok
         with tempfile.TemporaryDirectory() as tmp:
             png_path = os.path.join(tmp, "test_view.png")
-            png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+            fake_path = os.path.join(tmp, "not_a_png.png")
+            png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
             with open(png_path, "wb") as f:
                 f.write(png_bytes)
+            with open(fake_path, "wb") as f:
+                f.write(b"NOT_A_REAL_PNG_FILE")
             overrides = {
-                "/export_view": (200, {"ok": True, "view_name": "{三维}", "file_path": png_path}),
+                "/export_view": (200, {
+                    "ok": True,
+                    "exported": [
+                        {"view_name": "{三维}", "file_path": png_path},
+                        {"view_name": "BadView", "file_path": fake_path},
+                    ],
+                }),
             }
             with _MockBridgeServer(expected_token=tok, route_overrides=overrides) as srv:
                 mcp_mod.BASE_URL = srv.url
                 rpc_resp = mcp_mod.handle_rpc_message({
                     "jsonrpc": "2.0", "id": 77, "method": "tools/call",
-                    "params": {"name": "revit_export_view", "arguments": {"view_name": "{三维}", "return_image": True}}
+                    "params": {"name": "revit_export_view", "arguments": {"views": ["{三维}", "BadView"], "return_image": True}}
                 })
                 self.assertFalse(rpc_resp["result"]["isError"])
                 content = rpc_resp["result"]["content"]
+                # Only the genuine PNG (valid magic header) is embedded; corrupt non-PNG is skipped!
                 self.assertEqual(len(content), 2)
                 self.assertEqual(content[0]["type"], "text")
                 self.assertEqual(content[1]["type"], "image")
                 self.assertEqual(content[1]["mimeType"], "image/png")
-                self.assertEqual(base64.b64decode(content[1]["data"]), png_bytes)
+                decoded = base64.b64decode(content[1]["data"])
+                self.assertTrue(decoded.startswith(b"\x89PNG\r\n\x1a\n"))
+                self.assertEqual(decoded, png_bytes)
 
     def test_malformed_rpc_non_dict_bridge_profile_and_protocol_negotiation(self):
         # 1. Malformed JSON-RPC inputs must return JSON-RPC errors without crashing
@@ -545,7 +609,7 @@ class TestMockBridgeDispatch(unittest.TestCase):
         tok = "clitok0123456789abcdef0123456789"
         overrides = {
             "/summary": (200, [1, 2, 3]),
-            "/list_batches": (500, {"error": "boom"}),
+            "/list_batches": (500, {"ok": True, "error": "boom"}),  # HTTP 500 + ok:true MUST be forced to ok:False!
         }
         old_cli_url = cli_mod.BASE_URL
         try:
@@ -558,15 +622,41 @@ class TestMockBridgeDispatch(unittest.TestCase):
                 self.assertFalse(r_500["ok"])
                 self.assertEqual(r_500["http_status"], 500)
 
-                # Subprocess CLI roundtrip on /health (exit 0) and /summary non-dict (exit 1)
                 env = dict(os.environ)
                 env["REVIT_BRIDGE_URL"] = srv.url
                 env["REVIT_BRIDGE_TOKEN"] = tok
-                p_ok = subprocess.run([sys.executable, os.path.join(SRC_DIR, "revit_cli.py"), "health"],
-                                      capture_output=True, text=True, encoding="utf-8", env=env, timeout=10)
-                self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
-                self.assertTrue(json.loads(p_ok.stdout)["ok"])
 
+                # Subprocess CLI roundtrip across subcommands
+                for cli_args, expected_route in [
+                    (["ping"], "/ping"),
+                    (["health"], "/health"),
+                    (["spatial"], "/spatial_summary"),
+                    (["clash"], "/clash_check"),
+                    (["audit"], "/audit_model"),
+                    (["query", "--level", "1F", "--cats", "Walls"], "/query_elements"),
+                    (["delete", "101", "102", "--dry-run"], "/delete_elements"),
+                    (["rollback", "--batch", "latest", "--dry-run"], "/rollback_batch"),
+                    (["checkpoint", "--label", "snap1"], "/checkpoint"),
+                    (["export_view", "--view", "1F"], "/export_view"),
+                    (["switch_view", "--view", "1F"], "/switch_view"),
+                    (["save"], "/save"),
+                    (["exec", "--code", "return 1;"], "/exec"),
+                ]:
+                    p_run = subprocess.run([sys.executable, os.path.join(SRC_DIR, "revit_cli.py")] + cli_args,
+                                           capture_output=True, text=True, encoding="utf-8", env=env, timeout=10)
+                    self.assertEqual(p_run.returncode, 0, f"{cli_args} failed: {p_run.stderr} {p_run.stdout}")
+                    body = json.loads(p_run.stdout)
+                    self.assertTrue(body["ok"], f"{cli_args} not ok: {body}")
+                    if expected_route not in ("/ping", "/health"):
+                        self.assertEqual(body["route"], expected_route)
+
+                # HTTP 500 even with ok:true MUST exit non-zero in CLI!
+                p_500 = subprocess.run([sys.executable, os.path.join(SRC_DIR, "revit_cli.py"), "batches"],
+                                       capture_output=True, text=True, encoding="utf-8", env=env, timeout=10)
+                self.assertNotEqual(p_500.returncode, 0)
+                self.assertFalse(json.loads(p_500.stdout)["ok"])
+
+                # Non-dict JSON MUST exit non-zero in CLI
                 p_bad = subprocess.run([sys.executable, os.path.join(SRC_DIR, "revit_cli.py"), "summary"],
                                        capture_output=True, text=True, encoding="utf-8", env=env, timeout=10)
                 self.assertNotEqual(p_bad.returncode, 0)
@@ -744,6 +834,49 @@ class TestClientConfiguratorAndDoctor(unittest.TestCase):
                 by_id_bad = {c["id"]: c for c in rep_bad["checks"]}
                 self.assertEqual(by_id_bad["bridge_url"]["status"], "FAIL")
                 self.assertTrue(any(c["name"] == "Claude Desktop" for c in rep_bad["clients"]))
+
+                # /ping 401 reports dedicated auth failure instead of port conflict
+                with _MockBridgeServer(expected_token="different_expected_token_12345678") as srv_401:
+                    rep_401 = doc_mod.run_diagnostics(
+                        base_url=srv_401.url,
+                        expected_mcp_py=os.path.join(SRC_DIR, "revit2018_mcp.py"),
+                        local_appdata=local_app,
+                        appdata=roam_app,
+                        home=tmp,
+                    )
+                    by_id_401 = {c["id"]: c for c in rep_401["checks"]}
+                    self.assertEqual(by_id_401["version_sync"]["status"], "FAIL")
+                    self.assertIn("401", by_id_401["version_sync"]["detail"])
+
+                # Portless http:// URL probes default HTTP port 80 (NOT 48884)
+                rep_p80 = doc_mod.run_diagnostics(
+                    base_url="http://127.0.0.1",
+                    expected_mcp_py=os.path.join(SRC_DIR, "revit2018_mcp.py"),
+                    local_appdata=local_app,
+                    appdata=roam_app,
+                    home=tmp,
+                )
+                by_id_p80 = {c["id"]: c for c in rep_p80["checks"]}
+                self.assertIn(":80)", by_id_p80["bridge_port"]["title"])
+
+                # inspect_client_configs exception is caught cleanly as WARN without crashing doctor
+                orig_inspect = doc_mod.cfg_mod.inspect_client_configs
+                try:
+                    def _boom(*a, **kw):
+                        raise PermissionError("simulated unreadable config")
+                    doc_mod.cfg_mod.inspect_client_configs = _boom
+                    rep_err = doc_mod.run_diagnostics(
+                        base_url="http://127.0.0.1:notaport",
+                        expected_mcp_py=os.path.join(SRC_DIR, "revit2018_mcp.py"),
+                        local_appdata=local_app,
+                        appdata=roam_app,
+                        home=tmp,
+                    )
+                    by_id_err = {c["id"]: c for c in rep_err["checks"]}
+                    self.assertEqual(by_id_err["clients"]["status"], "WARN")
+                    self.assertIn("simulated unreadable config", by_id_err["clients"]["detail"])
+                finally:
+                    doc_mod.cfg_mod.inspect_client_configs = orig_inspect
             finally:
                 if old_env_tok is not None:
                     os.environ["REVIT_BRIDGE_TOKEN"] = old_env_tok

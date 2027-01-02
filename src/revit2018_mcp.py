@@ -4,6 +4,7 @@ import argparse
 import base64
 import difflib
 import json
+import math
 import os
 import sys
 import urllib.error
@@ -300,7 +301,7 @@ TOOLS = [
                 "dwg_path": {"type": "string"},
                 "cad_id": {"type": "integer"},
                 "level": {"type": "string"},
-                "import_unit": {"type": "string", "enum": ["auto", "mm", "m", "ft"], "default": "auto"},
+                "import_unit": {"type": "string", "enum": ["auto", "mm", "cm", "m", "in", "ft"], "default": "auto"},
                 "layer_filter": {"type": "array", "items": {"type": "string"}},
                 "auto_recognize": {"type": "boolean", "default": True},
                 "detect_walls": {"type": "boolean", "default": True},
@@ -376,6 +377,10 @@ TOOLS = [
                 },
                 "grid_extension_mm": {"type": "number", "default": 3000},
                 "cleanup_default_levels": {"type": "boolean", "default": False},
+                "update_existing_levels": {"type": "boolean", "default": False},
+                "update_existing_grids": {"type": "boolean", "default": False},
+                "stretch_existing_grids": {"type": "boolean", "default": False},
+                "stretch_level_datums": {"type": "boolean", "default": False},
                 "batch_id": {"type": "string"}
             }
         }
@@ -844,8 +849,11 @@ TOOLS = [
                 "auto_crop_plans": {"type": "boolean", "default": True},
                 "auto_fit_scale": {"type": "boolean", "default": True},
                 "replace_existing": {"type": "boolean", "default": False, "description": "Delete existing sheet with same sheet_number first so viewports are freed and no '-2' suffix is appended."},
+                "allow_rename_on_conflict": {"type": "boolean", "default": False, "description": "Allow auto-suffixing '-2' if sheet_number already exists and replace_existing=false (default false: fail instead of silent rename)."},
                 "steal_viewports": {"type": "boolean", "default": False, "description": "Move views already placed on another sheet onto this sheet."},
-                "titleblock_params": {"type": "object", "description": "Optional dict of TitleBlock/Sheet/ProjectInformation fields to fill (e.g. {'项目名称': '...', '设计': '...', '日期': '...'})."}
+                "allow_project_info": {"type": "boolean", "default": False, "description": "Allow titleblock_params to update document-wide ProjectInformation fields (default false)."},
+                "allow_partial": {"type": "boolean", "default": False, "description": "Keep created sheet even if some requested views/schedules/titleblock_params were skipped (default false: roll back atomically)."},
+                "titleblock_params": {"type": "object", "description": "Optional dict of TitleBlock/Sheet fields to fill (pass allow_project_info=true for ProjectInformation fields)."}
             }
         }
     },
@@ -890,8 +898,9 @@ TOOLS = [
                 "element_id": {"type": "integer"},
                 "element_ids": {"type": "array", "items": {"type": "integer"}},
                 "dry_run": {"type": "boolean", "default": False},
-                "allow_critical": {"type": "boolean", "default": False, "description": "Allow deleting Level/Grid/View/ElementType/Family (blocked by default)."},
-                "force": {"type": "boolean", "default": False, "description": "Allow deleting >100 elements in one call."}
+                "allow_critical": {"type": "boolean", "default": False, "description": "Allow deleting Level/Grid/View/ElementType/Family/ProjectInfo/Phase/Material (blocked by default)."},
+                "force": {"type": "boolean", "default": False, "description": "Allow deleting >100 total (including cascaded) elements in one call."},
+                "ignore_missing": {"type": "boolean", "default": False, "description": "Proceed even if some element_ids do not exist (default false: fail without deleting)."}
             }
         }
     },
@@ -1224,6 +1233,7 @@ TOOLS = [
                 "out_path": {"type": "string"},
                 "views": {
                     "type": "array",
+                    "maxItems": 4,
                     "items": {
                         "oneOf": [
                             {"type": "string"},
@@ -1359,7 +1369,7 @@ def get_tools_for_profile(profile="all"):
 
 
 def _is_number(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
 def _is_integer(v):
@@ -1393,6 +1403,46 @@ def _check_type(val, schema_type):
     return True
 
 
+def _validate_value(val, schema, path, errors):
+    if not isinstance(schema, dict):
+        return
+    if "oneOf" in schema and isinstance(schema["oneOf"], list):
+        branch_errs = []
+        for branch in schema["oneOf"]:
+            sub_errors = []
+            _validate_value(val, branch, path, sub_errors)
+            if not sub_errors:
+                return
+            branch_errs.append(sub_errors[0])
+        errors.append(f"参数 '{path}' 不符合任何允许的格式（oneOf）：{'; '.join(branch_errs[:2])}")
+        return
+
+    st = schema.get("type")
+    if st and not _check_type(val, st):
+        errors.append(f"参数 '{path}' 类型错误：需要 {st}，但收到 {type(val).__name__} ({repr(val)[:60]})")
+        return
+    if "enum" in schema and val not in schema["enum"]:
+        errors.append(f"参数 '{path}' 取值 '{val}' 不合法，可选值: {schema['enum']}")
+        return
+    if st == "object" and schema.get("properties") and isinstance(val, dict):
+        _validate_object_fields(val, schema, f"{path}.", errors)
+        return
+    if st == "array" and isinstance(val, list):
+        max_items = schema.get("maxItems")
+        if isinstance(max_items, int) and len(val) > max_items:
+            errors.append(f"参数 '{path}' 最多允许 {max_items} 项，但收到 {len(val)} 项")
+            return
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            for idx, elem in enumerate(val[:50]):
+                before_cnt = len(errors)
+                _validate_value(elem, item_schema, f"{path}[{idx}]", errors)
+                if len(errors) > before_cnt:
+                    break
+                if len(errors) >= 6:
+                    return
+
+
 def _validate_object_fields(obj, schema, prefix, errors, allow_internal=False):
     props = schema.get("properties") or {}
     allowed = set(props.keys())
@@ -1422,26 +1472,9 @@ def _validate_object_fields(obj, schema, prefix, errors, allow_internal=False):
     for k, v in obj.items():
         if v is None or k not in props:
             continue
-        ps = props[k]
-        st = ps.get("type")
-        if st and not _check_type(v, st):
-            errors.append(f"参数 '{prefix}{k}' 类型错误：需要 {st}，但收到 {type(v).__name__} ({repr(v)[:60]})")
-            continue
-        if "enum" in ps and v not in ps["enum"]:
-            errors.append(f"参数 '{prefix}{k}' 取值 '{v}' 不合法，可选值: {ps['enum']}")
-            continue
-        if st == "array" and isinstance(v, list):
-            item_schema = ps.get("items")
-            if isinstance(item_schema, dict):
-                it_type = item_schema.get("type")
-                for idx, elem in enumerate(v[:50]):
-                    if it_type and not _check_type(elem, it_type):
-                        errors.append(f"参数 '{prefix}{k}[{idx}]' 类型错误：需要 {it_type}，但收到 {type(elem).__name__}")
-                        break
-                    if it_type == "object" and item_schema.get("properties") and isinstance(elem, dict):
-                        _validate_object_fields(elem, item_schema, f"{prefix}{k}[{idx}].", errors)
-                        if len(errors) >= 6:
-                            return
+        _validate_value(v, props[k], f"{prefix}{k}", errors)
+        if len(errors) >= 6:
+            return
 
 
 def validate_tool_args(name, args):
@@ -1489,8 +1522,18 @@ def validate_tool_args(name, args):
                     if not _is_pt2(pt):
                         errors.append(f"'points_mm[{idx}]' 必须是 [x, y] 数值坐标，收到 {repr(pt)[:50]}。")
                         break
-            if name == "revit_create_floor" and args.get("thickness_mm") is not None and args["thickness_mm"] <= 0:
-                errors.append("'thickness_mm' 必须为大于 0 的毫米数值（如 120、150）。")
+            if name == "revit_create_floor" and args.get("thickness_mm") is not None and args["thickness_mm"] <= 10:
+                errors.append("'thickness_mm' 必须为大于 10 的毫米数值（如 120、150）。")
+            if name == "revit_create_floor" and args.get("openings_mm"):
+                for oidx, op in enumerate(args["openings_mm"][:50]):
+                    if isinstance(op, dict):
+                        if op["min_x_mm"] >= op["max_x_mm"] or op["min_y_mm"] >= op["max_y_mm"]:
+                            errors.append(f"'openings_mm[{oidx}]' 必须满足 min_x_mm < max_x_mm 且 min_y_mm < max_y_mm。")
+                            break
+                    elif isinstance(op, list):
+                        if len(op) < 3 or not all(_is_pt2(pt) for pt in op):
+                            errors.append(f"'openings_mm[{oidx}]' 多边形洞口至少需要 3 个 [x, y] 毫米坐标点。")
+                            break
 
         elif name == "revit_create_columns":
             if len(args.get("columns") or []) == 0:
@@ -1564,6 +1607,23 @@ def validate_tool_args(name, args):
                 errors.append("'bounds_mm' 必须是 4 个毫米数值 [min_x, min_y, max_x, max_y]。")
             elif b[0] >= b[2] or b[1] >= b[3]:
                 errors.append(f"'bounds_mm' 必须满足 min_x < max_x 且 min_y < max_y，收到 {b}。")
+            pad_poly = args.get("pad_polygon_mm")
+            if pad_poly is not None:
+                if len(pad_poly) < 3 or not all(_is_pt2(pt) for pt in pad_poly):
+                    errors.append("'pad_polygon_mm' 至少需要 3 个二维坐标点 [[x0,y0], [x1,y1], [x2,y2]]。")
+
+        elif name == "revit_create_sheet":
+            for vidx, vitem in enumerate((args.get("views") or [])[:50]):
+                if isinstance(vitem, str):
+                    if not vitem.strip():
+                        errors.append(f"'views[{vidx}]' 视图名称不能为空字符串。")
+                        break
+                elif isinstance(vitem, dict):
+                    has_vn = bool((vitem.get("view_name") or "").strip())
+                    has_vid = vitem.get("view_id") is not None and vitem.get("view_id", 0) > 0
+                    if not has_vn and not has_vid:
+                        errors.append(f"'views[{vidx}]' 对象必须提供 view_name 或正整数 view_id。")
+                        break
 
         elif name == "revit_create_sloped_ramp":
             quads = args.get("quads_mm") or []
@@ -1633,8 +1693,10 @@ def validate_tool_args(name, args):
                 errors.append("revit_export_view 不能空调用：请提供 view_name、view_id、views 列表或 out_path。")
 
         elif name == "revit_read_linked_cad":
-            if len(args) == 0:
-                errors.append("revit_read_linked_cad 不能完全空调用：请至少提供 dwg_path、cad_id、layer_filter 或 summary_only=true。")
+            has_dwg = bool((args.get("dwg_path") or "").strip())
+            has_cid = args.get("cad_id") is not None and args.get("cad_id", 0) > 0
+            if not has_dwg and not has_cid:
+                errors.append("revit_read_linked_cad 必须提供 dwg_path（本地 .dwg/.dxf 路径）或正整数 cad_id（已链接 CAD 的 ElementId）。")
 
     if errors:
         return {
@@ -1677,8 +1739,8 @@ def call_bridge(route, payload=None, timeout=65):
                 parsed = {"ok": False, "http_status": e.code, "error": f"Non-object HTTP {e.code} JSON", "raw": parsed}
         except Exception:
             parsed = {"ok": False, "http_status": e.code, "error": raw}
-        if "http_status" not in parsed:
-            parsed["http_status"] = e.code
+        parsed["ok"] = False
+        parsed["http_status"] = e.code
         if e.code == 401 and "hint" not in parsed:
             parsed["hint"] = "本地 Token 校验失败。请核对 REVIT_BRIDGE_TOKEN 与 %LOCALAPPDATA%\\Revit2018Bridge\\bridge.token，或运行 doctor.bat 排查。"
         return parsed
@@ -1872,7 +1934,10 @@ def _extract_exported_pngs(res, max_images=4):
             if os.path.getsize(p) > 6 * 1024 * 1024:
                 continue
             with open(p, "rb") as f:
-                b64 = base64.b64encode(f.read()).decode("ascii")
+                raw_bytes = f.read()
+            if not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                continue
+            b64 = base64.b64encode(raw_bytes).decode("ascii")
             blocks.append({"type": "image", "data": b64, "mimeType": "image/png"})
         except Exception:
             continue

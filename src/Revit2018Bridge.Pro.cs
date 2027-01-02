@@ -1,8 +1,10 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using Autodesk.Revit.DB;
 using Autodesk.Revit.DB.Architecture;
 using Autodesk.Revit.DB.Structure;
@@ -491,10 +493,14 @@ namespace Revit2018Bridge
                 BridgeFailurePreprocessor pre;
                 ElementId linkId = ElementId.InvalidElementId;
                 string unitStr = (GetString(payload, "import_unit", "auto") ?? "auto").Trim().ToLowerInvariant();
-                ImportUnit impUnit = ImportUnit.Default;
-                if (unitStr == "mm" || unitStr == "millimeter") impUnit = ImportUnit.Millimeter;
+                ImportUnit impUnit;
+                if (unitStr == "auto" || unitStr == "default") impUnit = ImportUnit.Default;
+                else if (unitStr == "mm" || unitStr == "millimeter") impUnit = ImportUnit.Millimeter;
+                else if (unitStr == "cm" || unitStr == "centimeter") impUnit = ImportUnit.Centimeter;
                 else if (unitStr == "m" || unitStr == "meter") impUnit = ImportUnit.Meter;
+                else if (unitStr == "in" || unitStr == "inch") impUnit = ImportUnit.Inch;
                 else if (unitStr == "ft" || unitStr == "foot") impUnit = ImportUnit.Foot;
+                else return new Dictionary<string, object> { { "ok", false }, { "committed", false }, { "error", "Unsupported import_unit '" + unitStr + "'. Allowed: auto, mm, cm, m, in, ft." } };
                 TransactionStatus linkTxStatus = TransactionStatus.Uninitialized;
                 using (var tx = RevitHelpers.StartSafeTx(doc, "Link CAD Drawing", out pre))
                 {
@@ -877,9 +883,15 @@ namespace Revit2018Bridge
                                 var loadedCols = new FilteredElementCollector(doc).WherePasses(colCats).OfClass(typeof(FamilySymbol)).Cast<FamilySymbol>().ToList();
                                 if (!string.IsNullOrEmpty(famName))
                                 {
-                                    sym = loadedCols.FirstOrDefault(s => string.Equals(s.FamilyName, famName, StringComparison.OrdinalIgnoreCase) || string.Equals(s.Name, famName, StringComparison.OrdinalIgnoreCase))
-                                        ?? loadedCols.FirstOrDefault(s => s.FamilyName.IndexOf(famName, StringComparison.OrdinalIgnoreCase) >= 0 || s.Name.IndexOf(famName, StringComparison.OrdinalIgnoreCase) >= 0);
-                                    if (sym == null) throw new Exception("Column family_name not found: " + famName);
+                                    // Exact case-insensitive match only (prevents wrong family selection via substring)
+                                    sym = loadedCols.FirstOrDefault(s => string.Equals(s.FamilyName, famName, StringComparison.OrdinalIgnoreCase) || string.Equals(s.Name, famName, StringComparison.OrdinalIgnoreCase));
+                                    if (sym == null)
+                                    {
+                                        var sugg = loadedCols.Where(s => s.FamilyName.IndexOf(famName, StringComparison.OrdinalIgnoreCase) >= 0 || s.Name.IndexOf(famName, StringComparison.OrdinalIgnoreCase) >= 0)
+                                            .Take(5).Select(s => s.FamilyName + "::" + s.Name).ToList();
+                                        string sMsg = sugg.Count > 0 ? (" Suggestions: " + string.Join(", ", sugg)) : "";
+                                        throw new Exception("Column family_name not found (exact match required): " + famName + sMsg);
+                                    }
                                 }
                                 else
                                 {
@@ -911,14 +923,49 @@ namespace Revit2018Bridge
                             if (sym == null)
                                 throw new Exception("No Column family loaded or found in library. Load a column .rfa via revit_resolve_arch_family(role='arch_column_rect', load=true).");
 
-                            // Optional parametric resize into a clean duplicated type + verify SetMM actually succeeded!
+                            // Optional parametric resize into a safe unshared/matching duplicated type + verify SetMM!
                             if (wMm.HasValue || dMm.HasValue || diaMm.HasValue)
                             {
+                                double targetD = dMm.GetValueOrDefault(wMm.GetValueOrDefault(400));
                                 string baseTName = diaMm.HasValue
-                                    ? string.Format("D{0:0.##}", diaMm.Value)
-                                    : string.Format("{0:0.##}x{1:0.##}", wMm.GetValueOrDefault(400), dMm.GetValueOrDefault(wMm.GetValueOrDefault(400)));
+                                    ? string.Format(CultureInfo.InvariantCulture, "D{0:0.##}", diaMm.Value)
+                                    : string.Format(CultureInfo.InvariantCulture, "{0:0.##}x{1:0.##}", wMm.GetValueOrDefault(400), targetD);
                                 string newTName = !string.IsNullOrEmpty(typeMark) ? (typeMark + "_" + baseTName) : baseTName;
-                                FamilySymbol dupSym = RevitHelpers.DupOrGet(doc, sym.Id.IntegerValue, newTName);
+                                bool dupCreated;
+                                Func<FamilySymbol, bool> matchCol = (cand) =>
+                                {
+                                    if (diaMm.HasValue)
+                                    {
+                                        Parameter pd = cand.LookupParameter("直径") ?? cand.LookupParameter("Diameter");
+                                        Parameter pr = cand.LookupParameter("半径") ?? cand.LookupParameter("Radius");
+                                        if (pd != null && pd.StorageType == StorageType.Double)
+                                        {
+                                            if (Math.Abs(RevitHelpers.ToMM(pd.AsDouble()) - diaMm.Value) > 0.5) return false;
+                                        }
+                                        else if (pr != null && pr.StorageType == StorageType.Double)
+                                        {
+                                            if (Math.Abs(RevitHelpers.ToMM(pr.AsDouble()) - diaMm.Value * 0.5) > 0.5) return false;
+                                        }
+                                        else return false;
+                                    }
+                                    if (wMm.HasValue)
+                                    {
+                                        Parameter pw = cand.LookupParameter("宽度") ?? cand.LookupParameter("Width") ?? cand.LookupParameter("b");
+                                        if (pw == null || pw.StorageType != StorageType.Double || Math.Abs(RevitHelpers.ToMM(pw.AsDouble()) - wMm.Value) > 0.5) return false;
+                                    }
+                                    if (dMm.HasValue || wMm.HasValue)
+                                    {
+                                        Parameter pdp = cand.LookupParameter("深度") ?? cand.LookupParameter("Depth") ?? cand.LookupParameter("高度") ?? cand.LookupParameter("h");
+                                        if (pdp != null && pdp.StorageType == StorageType.Double && Math.Abs(RevitHelpers.ToMM(pdp.AsDouble()) - targetD) > 0.5) return false;
+                                    }
+                                    if (!string.IsNullOrEmpty(typeMark))
+                                    {
+                                        Parameter ptmC = cand.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
+                                        if (ptmC == null || !string.Equals(ptmC.AsString() ?? "", typeMark, StringComparison.OrdinalIgnoreCase)) return false;
+                                    }
+                                    return true;
+                                };
+                                FamilySymbol dupSym = RevitHelpers.DupOrGetForEdit(doc, sym.Id.IntegerValue, newTName, matchCol, out dupCreated);
                                 if (dupSym == null) throw new Exception("Failed to duplicate column FamilySymbol '" + sym.Name + "' to '" + newTName + "'.");
                                 sym = dupSym;
                                 if (diaMm.HasValue)
@@ -938,11 +985,10 @@ namespace Revit2018Bridge
                                 }
                                 if (dMm.HasValue || wMm.HasValue)
                                 {
-                                    double dv = dMm.GetValueOrDefault(wMm.GetValueOrDefault(400));
-                                    bool okD = RevitHelpers.SetMM(sym, "深度", dv)
-                                        || RevitHelpers.SetMM(sym, "Depth", dv)
-                                        || RevitHelpers.SetMM(sym, "高度", dv)
-                                        || RevitHelpers.SetMM(sym, "h", dv);
+                                    bool okD = RevitHelpers.SetMM(sym, "深度", targetD)
+                                        || RevitHelpers.SetMM(sym, "Depth", targetD)
+                                        || RevitHelpers.SetMM(sym, "高度", targetD)
+                                        || RevitHelpers.SetMM(sym, "h", targetD);
                                     if (!okD && dMm.HasValue) throw new Exception("Column family '" + sym.FamilyName + "' has no writable depth/h parameter.");
                                 }
                             }
@@ -950,12 +996,22 @@ namespace Revit2018Bridge
                             {
                                 Parameter ptm = sym.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
                                 string curTm = ptm != null ? (ptm.AsString() ?? "") : "";
-                                if (!string.IsNullOrEmpty(curTm) && !string.Equals(curTm, typeMark, StringComparison.OrdinalIgnoreCase))
+                                if (!string.Equals(curTm, typeMark, StringComparison.OrdinalIgnoreCase))
                                 {
-                                    sym = RevitHelpers.DupOrGet(doc, sym.Id.IntegerValue, sym.Name + "_" + typeMark) ?? sym;
-                                    ptm = sym.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
+                                    if (!string.IsNullOrEmpty(curTm) || RevitHelpers.IsSymbolInUse(doc, sym.Id))
+                                    {
+                                        bool tmDup;
+                                        Func<FamilySymbol, bool> matchTm = (cand) =>
+                                        {
+                                            Parameter cp = cand.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
+                                            return cp != null && string.Equals(cp.AsString() ?? "", typeMark, StringComparison.OrdinalIgnoreCase);
+                                        };
+                                        sym = RevitHelpers.DupOrGetForEdit(doc, sym.Id.IntegerValue, sym.Name + "_" + typeMark, matchTm, out tmDup) ?? sym;
+                                        ptm = sym.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
+                                    }
+                                    if (ptm == null || ptm.IsReadOnly || !ptm.Set(typeMark))
+                                        throw new Exception("Failed to set type_mark '" + typeMark + "' on column symbol '" + sym.Name + "'.");
                                 }
-                                if (ptm != null && !ptm.IsReadOnly) try { ptm.Set(typeMark); } catch { }
                             }
                             if (!sym.IsActive)
                             {
@@ -987,7 +1043,8 @@ namespace Revit2018Bridge
 
                             if (Math.Abs(rotDeg) > 0.01) RevitHelpers.RotateDeg(doc, fi, rotDeg);
 
-                            st.Commit();
+                            if (st.Commit() != TransactionStatus.Committed)
+                                throw new Exception("Column SubTransaction did not commit.");
                             createdIds.Add(fi.Id);
                             doc.Regenerate();
                             BoundingBoxXYZ cbb = fi.get_BoundingBox(null);
@@ -1007,19 +1064,28 @@ namespace Revit2018Bridge
                     }
                 }
 
-                TagBatch(doc, createdIds, batchId);
-                doc.Regenerate();
-                txStatus = tx.Commit();
+                if (createdIds.Count > 0)
+                {
+                    TagBatch(doc, createdIds, batchId);
+                    doc.Regenerate();
+                    txStatus = tx.Commit();
+                }
+                else
+                {
+                    tx.RollBack();
+                }
             }
 
             bool committedCols = (txStatus == TransactionStatus.Committed);
-            int aliveCols = committedCols ? createdIds.Count(id => doc.GetElement(id) != null) : 0;
+            var aliveColIds = committedCols ? createdIds.Where(id => doc.GetElement(id) != null).ToList() : new List<ElementId>();
+            if (committedCols && aliveColIds.Count > 0) RecordCommittedBatch(doc, batchId, aliveColIds);
             return new Dictionary<string, object>
             {
-                { "ok", committedCols && pre.Errors.Count == 0 && failedCols.Count == 0 && aliveCols > 0 },
+                { "ok", committedCols && pre.Errors.Count == 0 && failedCols.Count == 0 && aliveColIds.Count > 0 },
+                { "committed", committedCols },
                 { "tx_status", txStatus.ToString() },
                 { "batch_id", batchId },
-                { "created_count", aliveCols },
+                { "created_count", aliveColIds.Count },
                 { "failed_count", failedCols.Count },
                 { "columns", colsOut },
                 { "failed_columns", failedCols },
@@ -1035,7 +1101,7 @@ namespace Revit2018Bridge
         {
             if (doc == null) return new Dictionary<string, object> { { "ok", false }, { "error", "No active document." } };
 
-            string batchId = MakeBatchId(payload, "rail");
+            string batchId = MakeBatchId(doc, payload, "rail");
             int stairIdInt = GetInt(payload, "stair_id", -1);
             string rtName = GetString(payload, "railing_type", null);
             string lvName = GetString(payload, "level", "2F");
@@ -1044,25 +1110,32 @@ namespace Revit2018Bridge
 
             var allRTypes = new FilteredElementCollector(doc).OfClass(typeof(RailingType)).Cast<RailingType>().ToList();
             if (allRTypes.Count == 0)
-                return new Dictionary<string, object> { { "ok", false }, { "error", "No RailingType found in document." } };
+                return new Dictionary<string, object> { { "ok", false }, { "committed", false }, { "error", "No RailingType found in document." } };
             RailingType rType;
+            bool railingTypeDefaulted = false;
+            var railWarns = new List<string>();
             if (!string.IsNullOrEmpty(rtName))
             {
-                rType = allRTypes.FirstOrDefault(x => string.Equals(x.Name, rtName, StringComparison.OrdinalIgnoreCase))
-                    ?? allRTypes.FirstOrDefault(x => x.Name.IndexOf(rtName, StringComparison.OrdinalIgnoreCase) >= 0);
+                rType = allRTypes.FirstOrDefault(x => string.Equals(x.Name, rtName, StringComparison.OrdinalIgnoreCase));
                 if (rType == null)
                 {
-                    return new Dictionary<string, object>
+                    var sugg = allRTypes.Where(x => x.Name.IndexOf(rtName, StringComparison.OrdinalIgnoreCase) >= 0).Select(x => x.Name).ToList();
+                    var miss = new Dictionary<string, object>
                     {
                         { "ok", false },
-                        { "error", "RailingType not found: " + rtName },
+                        { "committed", false },
+                        { "error", "RailingType not found (exact match required): " + rtName },
                         { "available_railing_types", allRTypes.Select(x => x.Name).ToList() }
                     };
+                    if (sugg.Count > 0) miss["suggestions"] = sugg;
+                    return miss;
                 }
             }
             else
             {
                 rType = allRTypes.First();
+                railingTypeDefaulted = true;
+                railWarns.Add("railing_type was not specified; defaulted to '" + rType.Name + "'. Pass railing_type explicitly to choose from available_railing_types.");
             }
 
             if (stairIdInt > 0)
@@ -1139,17 +1212,23 @@ namespace Revit2018Bridge
 
             bool committedRail = (txStatus == TransactionStatus.Committed);
             var aliveRails = committedRail ? createdIds.Where(x => doc.GetElement(x) != null).ToList() : new List<ElementId>();
-            return new Dictionary<string, object>
+            if (committedRail && aliveRails.Count > 0) RecordCommittedBatch(doc, batchId, aliveRails);
+            railWarns.AddRange(pre.Warnings);
+            var railOut = new Dictionary<string, object>
             {
                 { "ok", committedRail && pre.Errors.Count == 0 && aliveRails.Count > 0 },
+                { "committed", committedRail },
                 { "tx_status", txStatus.ToString() },
                 { "batch_id", batchId },
                 { "railing_ids", aliveRails.Select(x => x.IntegerValue).ToList() },
                 { "railing_type", rType.Name },
+                { "railing_type_defaulted", railingTypeDefaulted },
                 { "total_length_mm", Math.Round(totalLenMm, 1) },
-                { "warnings", pre.Warnings },
+                { "warnings", railWarns },
                 { "failure_errors", pre.Errors }
             };
+            if (railingTypeDefaulted) railOut["available_railing_types"] = allRTypes.Select(x => x.Name).ToList();
+            return railOut;
         }
 
         // =====================================================================
@@ -1263,10 +1342,14 @@ namespace Revit2018Bridge
             }
 
             bool secCommitted = (secTxStatus == TransactionStatus.Committed && vs != null && doc.GetElement(vs.Id) != null);
+            string secBatchId = MakeBatchId(doc, payload, "section");
+            if (secCommitted) RecordCommittedBatch(doc, secBatchId, new[] { vs.Id });
             return new Dictionary<string, object>
             {
                 { "ok", secCommitted && pre.Errors.Count == 0 },
+                { "committed", secCommitted },
                 { "tx_status", secTxStatus.ToString() },
+                { "batch_id", secBatchId },
                 { "view_id", secCommitted ? vs.Id.IntegerValue : -1 },
                 { "view_name", secCommitted ? vs.Name : null },
                 { "look_dir", new double[] { Math.Round(lookX, 3), Math.Round(lookY, 3) } },
@@ -1379,7 +1462,11 @@ namespace Revit2018Bridge
                                     });
                                     continue;
                                 }
-                                st.Commit();
+                                if (st.Commit() != TransactionStatus.Committed)
+                                {
+                                    failedRooms.Add(new Dictionary<string, object> { { "name", rName }, { "pt_mm", new double[] { Math.Round(xMm, 1), Math.Round(yMm, 1) } }, { "reason", "SubTransaction did not commit." } });
+                                    continue;
+                                }
                                 createdIds.Add(rm.Id);
                                 maybeTag(rm, xMm, yMm);
                                 roomsOut.Add(new Dictionary<string, object>
@@ -1398,8 +1485,11 @@ namespace Revit2018Bridge
                             }
                         }
                     }
+                    if (autoDetect) doc.Regenerate();
                 }
-                else if (autoDetect)
+
+                // Allow combining explicit rooms AND auto_detect=true (auto_detect fills remaining unoccupied closed circuits!)
+                if (autoDetect)
                 {
                     PlanTopology pt = doc.get_PlanTopology(lv);
                     if (pt != null)
@@ -1407,6 +1497,8 @@ namespace Revit2018Bridge
                         foreach (PlanCircuit pc in pt.Circuits)
                         {
                             if (pc == null || pc.IsRoomLocated) continue;
+                            double[] ptDiag = null;
+                            try { UV puv = pc.GetPointInside(); ptDiag = new double[] { Math.Round(RevitHelpers.ToMM(puv.U), 1), Math.Round(RevitHelpers.ToMM(puv.V), 1) }; } catch { }
                             using (SubTransaction st = new SubTransaction(doc))
                             {
                                 st.Start();
@@ -1417,8 +1509,17 @@ namespace Revit2018Bridge
                                     {
                                         doc.Regenerate();
                                         double areaM2 = Math.Round(rm.Area * 0.092903, 2);
-                                        if (areaM2 <= 0.01) { st.RollBack(); continue; }
-                                        st.Commit();
+                                        if (areaM2 <= 0.01)
+                                        {
+                                            st.RollBack();
+                                            failedRooms.Add(new Dictionary<string, object> { { "auto_detect", true }, { "pt_mm", ptDiag }, { "reason", "Auto-detected circuit produced 0 area room." } });
+                                            continue;
+                                        }
+                                        if (st.Commit() != TransactionStatus.Committed)
+                                        {
+                                            failedRooms.Add(new Dictionary<string, object> { { "auto_detect", true }, { "pt_mm", ptDiag }, { "reason", "Auto-detect room SubTransaction did not commit." } });
+                                            continue;
+                                        }
                                         createdIds.Add(rm.Id);
                                         LocationPoint lp = rm.Location as LocationPoint;
                                         double cx = lp != null ? RevitHelpers.ToMM(lp.Point.X) : 0;
@@ -1433,24 +1534,38 @@ namespace Revit2018Bridge
                                             { "pt_mm", new double[] { Math.Round(cx, 1), Math.Round(cy, 1) } }
                                         });
                                     }
-                                    else st.RollBack();
+                                    else
+                                    {
+                                        st.RollBack();
+                                        failedRooms.Add(new Dictionary<string, object> { { "auto_detect", true }, { "pt_mm", ptDiag }, { "reason", "NewRoom(null, circuit) returned null." } });
+                                    }
                                 }
-                                catch
+                                catch (Exception exAuto)
                                 {
                                     if (st.GetStatus() == TransactionStatus.Started) st.RollBack();
+                                    failedRooms.Add(new Dictionary<string, object> { { "auto_detect", true }, { "pt_mm", ptDiag }, { "reason", exAuto.Message } });
                                 }
                             }
                         }
                     }
                 }
 
-                TagBatch(doc, createdIds, batchId);
-                doc.Regenerate();
-                txStatus = tx.Commit();
+                if (createdIds.Count > 0)
+                {
+                    TagBatch(doc, createdIds, batchId);
+                    doc.Regenerate();
+                    txStatus = tx.Commit();
+                }
+                else
+                {
+                    tx.RollBack();
+                }
             }
 
             bool committedRooms = (txStatus == TransactionStatus.Committed);
-            int aliveRooms = committedRooms ? createdIds.Count(id => doc.GetElement(id) != null) : 0;
+            var aliveRoomIds = committedRooms ? createdIds.Where(id => doc.GetElement(id) != null).ToList() : new List<ElementId>();
+            int aliveRooms = aliveRoomIds.Count;
+            if (committedRooms && aliveRooms > 0) RecordCommittedBatch(doc, batchId, aliveRoomIds);
 
             var circuitsDiag = new List<object>();
             if (failedRooms.Count > 0 || aliveRooms == 0)
@@ -1479,6 +1594,7 @@ namespace Revit2018Bridge
             var outDict = new Dictionary<string, object>
             {
                 { "ok", committedRooms && pre.Errors.Count == 0 && failedRooms.Count == 0 && aliveRooms > 0 },
+                { "committed", committedRooms },
                 { "tx_status", txStatus.ToString() },
                 { "batch_id", batchId },
                 { "level", lv.Name },
@@ -1689,10 +1805,12 @@ namespace Revit2018Bridge
             if (schedCommitted)
             {
                 TableSectionData body = vs.GetTableData().GetSectionData(SectionType.Body);
+                ScheduleDefinition sdef = vs.Definition;
                 if (body != null)
                 {
-                    int nRows = Math.Min(body.NumberOfRows, 60);
+                    int nRows = body.NumberOfRows;
                     int nCols = body.NumberOfColumns;
+                    var allNonEmptyRows = new List<List<string>>();
                     for (int r = 0; r < nRows; r++)
                     {
                         var rowVals = new List<string>();
@@ -1703,16 +1821,34 @@ namespace Revit2018Bridge
                         }
                         if (rowVals.Any(s => !string.IsNullOrWhiteSpace(s)))
                         {
-                            rows.Add(rowVals);
-                            if (r > 0 && !rowVals.Any(s => s.IndexOf("总计", StringComparison.OrdinalIgnoreCase) >= 0 || s.IndexOf("Grand total", StringComparison.OrdinalIgnoreCase) >= 0))
-                                dataRowCount++;
+                            allNonEmptyRows.Add(rowVals);
+                            if (rows.Count < 60) rows.Add(rowVals);
                         }
                     }
+                    // Locale-independent data row count: exclude header row (first non-empty when ShowHeaders)
+                    // and grand-total row (last non-empty when ShowGrandTotal, regardless of Revit UI language!)
+                    int startIdx = (sdef != null && sdef.ShowHeaders && allNonEmptyRows.Count > 0) ? 1 : 0;
+                    int endExclusive = allNonEmptyRows.Count;
+                    if (sdef != null && sdef.ShowGrandTotal && endExclusive > startIdx)
+                    {
+                        List<string> lastRow = allNonEmptyRows[endExclusive - 1];
+                        string gtTitle = (sdef.GrandTotalTitle ?? "").Trim();
+                        bool looksGrandTotal = (!string.IsNullOrEmpty(gtTitle) && lastRow.Any(s => s.IndexOf(gtTitle, StringComparison.OrdinalIgnoreCase) >= 0))
+                            || lastRow.Any(s =>
+                                s.IndexOf("总计", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                s.IndexOf("Grand total", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                s.IndexOf("Total", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                s.IndexOf("合計", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                s.IndexOf("Gesamt", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                Regex.IsMatch(s.Trim(), @"[:：]\s*\d+$"));
+                        if (looksGrandTotal) endExclusive--;
+                    }
+                    dataRowCount = Math.Max(0, endExclusive - startIdx);
                 }
             }
 
             int elemCount = new FilteredElementCollector(doc).OfCategory(bic).WhereElementIsNotElementType().GetElementCount();
-            bool isEmpty = (elemCount == 0 || dataRowCount == 0);
+            bool isEmpty = (dataRowCount == 0);
             bool deleteIfEmpty = GetBool(payload, "delete_if_empty", false);
             bool deletedEmpty = false;
             var emptyHints = new List<string>();
@@ -1742,11 +1878,15 @@ namespace Revit2018Bridge
             }
             var allWarns = new List<string>(pre.Warnings);
             allWarns.AddRange(emptyHints);
+            string schedBatchId = MakeBatchId(doc, payload, "sched");
+            if (schedCommitted && !deletedEmpty) RecordCommittedBatch(doc, schedBatchId, new[] { vs.Id });
 
             return new Dictionary<string, object>
             {
                 { "ok", schedCommitted && allErrors.Count == 0 && (!deleteIfEmpty || !isEmpty || deletedEmpty) },
+                { "committed", schedCommitted && !deletedEmpty },
                 { "tx_status", schedTxStatus.ToString() },
+                { "batch_id", schedBatchId },
                 { "schedule_id", (schedCommitted && !deletedEmpty) ? vs.Id.IntegerValue : -1 },
                 { "schedule_name", (schedCommitted && !deletedEmpty) ? vs.Name : null },
                 { "category", catKey },
@@ -1762,6 +1902,14 @@ namespace Revit2018Bridge
             };
         }
 
+        private class SheetViewPlan
+        {
+            public View View;
+            public bool HasExplicitScale;
+            public ElementId StealViewportId;
+            public string OwnerSheetName;
+        }
+
         // =====================================================================
         // 7. ONE-CLICK SHEET CREATION & AUTO-LAYOUT (A0/A1/A2/A3 + VIEWPORTS)
         // =====================================================================
@@ -1775,7 +1923,10 @@ namespace Revit2018Bridge
             string tbRfa = GetString(payload, "titleblock_rfa", null);
             int defScale = GetInt(payload, "default_scale", 0);
             bool replaceExisting = GetBool(payload, "replace_existing", false);
+            bool allowRenameOnConflict = GetBool(payload, "allow_rename_on_conflict", false);
             bool stealViewports = GetBool(payload, "steal_viewports", false);
+            bool allowProjectInfo = GetBool(payload, "allow_project_info", false);
+            bool allowPartial = GetBool(payload, "allow_partial", false);
             Dictionary<string, object> tbParams = payload.ContainsKey("titleblock_params") && payload["titleblock_params"] is Dictionary<string, object>
                 ? (Dictionary<string, object>)payload["titleblock_params"]
                 : null;
@@ -1802,7 +1953,9 @@ namespace Revit2018Bridge
             var placedScheds = new List<object>();
             var skipped = new List<string>();
             var projectInfoUpdated = new List<string>();
-            string replaceError = null;
+            var tbTypeUpdated = new List<string>();
+            string abortError = null;
+            string finalNum = sheetNum;
 
             BridgeFailurePreprocessor pre;
             TransactionStatus sheetTxStatus = TransactionStatus.Uninitialized;
@@ -1830,28 +1983,32 @@ namespace Revit2018Bridge
                 ElementId tbId = tbSym != null ? tbSym.Id : ElementId.InvalidElementId;
                 if (tbSym != null) tbUsed = tbSym.FamilyName + " :: " + tbSym.Name;
 
-                // replace_existing: NEVER swallow delete failures silently into a -2 sheet!
-                if (replaceExisting)
+                ViewSheet existingSameNum = new FilteredElementCollector(doc).OfClass(typeof(ViewSheet)).Cast<ViewSheet>()
+                    .FirstOrDefault(s => string.Equals(s.SheetNumber, sheetNum, StringComparison.OrdinalIgnoreCase));
+
+                if (existingSameNum != null)
                 {
-                    ViewSheet oldSheet = new FilteredElementCollector(doc).OfClass(typeof(ViewSheet)).Cast<ViewSheet>()
-                        .FirstOrDefault(s => string.Equals(s.SheetNumber, sheetNum, StringComparison.OrdinalIgnoreCase));
-                    if (oldSheet != null)
+                    if (replaceExisting)
                     {
                         try
                         {
-                            ICollection<ElementId> delRes = doc.Delete(oldSheet.Id);
+                            ICollection<ElementId> delRes = doc.Delete(existingSameNum.Id);
                             doc.Regenerate();
-                            if (delRes == null || delRes.Count == 0 || doc.GetElement(oldSheet.Id) != null)
-                                replaceError = "Failed to delete existing sheet '" + sheetNum + "' (may be the active view — switch away with revit_switch_view first).";
+                            if (delRes == null || delRes.Count == 0 || doc.GetElement(existingSameNum.Id) != null)
+                                abortError = "Failed to delete existing sheet '" + sheetNum + "' (may be the active view — switch away with revit_switch_view first).";
                         }
                         catch (Exception exRep)
                         {
-                            replaceError = "Failed to delete existing sheet '" + sheetNum + "': " + exRep.Message;
+                            abortError = "Failed to delete existing sheet '" + sheetNum + "': " + exRep.Message;
                         }
+                    }
+                    else if (!allowRenameOnConflict)
+                    {
+                        abortError = "Sheet number '" + sheetNum + "' already exists. Pass replace_existing=true to replace it, choose a different sheet_number, or pass allow_rename_on_conflict=true to auto-suffix.";
                     }
                 }
 
-                if (!string.IsNullOrEmpty(replaceError))
+                if (!string.IsNullOrEmpty(abortError))
                 {
                     tx.RollBack();
                 }
@@ -1859,285 +2016,391 @@ namespace Revit2018Bridge
                 {
                     sheet = ViewSheet.Create(doc, tbId);
                     var existingNums = new HashSet<string>(new FilteredElementCollector(doc).OfClass(typeof(ViewSheet)).Cast<ViewSheet>().Where(s => s.Id != sheet.Id).Select(s => s.SheetNumber), StringComparer.OrdinalIgnoreCase);
-                    string finalNum = sheetNum;
+                    finalNum = sheetNum;
                     int sfx = 2;
                     while (existingNums.Contains(finalNum)) { finalNum = sheetNum + "-" + sfx; sfx++; }
-                    try { sheet.SheetNumber = finalNum; } catch { }
-                    try { sheet.Name = sheetName; } catch { }
+                    try { sheet.SheetNumber = finalNum; }
+                    catch (Exception exNum) { abortError = "Failed to set sheet_number '" + finalNum + "': " + exNum.Message; }
+                    if (string.IsNullOrEmpty(abortError))
+                    {
+                        try { sheet.Name = sheetName; }
+                        catch (Exception exNm) { skipped.Add("Failed to set sheet_name '" + sheetName + "': " + exNm.Message); }
+                    }
                     doc.Regenerate();
 
-                    double minX = RevitHelpers.MM(35.0), maxX = RevitHelpers.MM(630.0);
-                    double minY = RevitHelpers.MM(30.0), maxY = RevitHelpers.MM(565.0);
-                    Element tbInst = new FilteredElementCollector(doc, sheet.Id).OfCategory(BuiltInCategory.OST_TitleBlocks).WhereElementIsNotElementType().FirstOrDefault();
-
-                    // Hit-and-stop precedence: sheet -> tbInst -> ProjectInformation (with explicit warning)
-                    if (tbParams != null && tbParams.Count > 0)
+                    if (!string.IsNullOrEmpty(abortError))
                     {
-                        ProjectInfo pInfo = doc.ProjectInformation;
-                        foreach (var kv in tbParams)
+                        tx.RollBack();
+                    }
+                    else
+                    {
+                        double minX = RevitHelpers.MM(35.0), maxX = RevitHelpers.MM(630.0);
+                        double minY = RevitHelpers.MM(30.0), maxY = RevitHelpers.MM(565.0);
+                        Element tbInst = new FilteredElementCollector(doc, sheet.Id).OfCategory(BuiltInCategory.OST_TitleBlocks).WhereElementIsNotElementType().FirstOrDefault();
+
+                        // Hit-and-stop precedence: sheet -> tbInst -> tbSym (type) -> ProjectInformation (ONLY with allow_project_info=true!)
+                        if (tbParams != null && tbParams.Count > 0)
                         {
-                            string val = kv.Value == null ? "" : kv.Value.ToString();
-                            bool setOk = false;
-                            Element[] targets = new Element[] { sheet, tbInst, pInfo };
-                            for (int ti = 0; ti < targets.Length; ti++)
+                            ProjectInfo pInfo = doc.ProjectInformation;
+                            foreach (var kv in tbParams)
                             {
-                                Element tgt = targets[ti];
-                                if (tgt == null) continue;
-                                Parameter tp = tgt.LookupParameter(kv.Key);
-                                if (tp != null && !tp.IsReadOnly && tp.StorageType == StorageType.String)
+                                string val = kv.Value == null ? "" : kv.Value.ToString();
+                                bool setOk = false;
+                                bool sheetReadOnlyHit = false;
+
+                                Parameter sp = sheet.LookupParameter(kv.Key);
+                                if (sp != null)
                                 {
-                                    try
+                                    if (!sp.IsReadOnly && sp.StorageType == StorageType.String)
                                     {
-                                        if (tp.Set(val))
+                                        try { if (sp.Set(val)) setOk = true; } catch { }
+                                    }
+                                    else if (sp.IsReadOnly)
+                                    {
+                                        sheetReadOnlyHit = true;
+                                    }
+                                }
+
+                                if (!setOk && tbInst != null)
+                                {
+                                    Parameter tp = tbInst.LookupParameter(kv.Key);
+                                    if (tp != null && !tp.IsReadOnly && tp.StorageType == StorageType.String)
+                                    {
+                                        try { if (tp.Set(val)) setOk = true; } catch { }
+                                    }
+                                }
+
+                                if (!setOk && tbSym != null)
+                                {
+                                    Parameter symP = tbSym.LookupParameter(kv.Key);
+                                    if (symP != null && !symP.IsReadOnly && symP.StorageType == StorageType.String)
+                                    {
+                                        try
                                         {
-                                            setOk = true;
-                                            if (ti == 2) projectInfoUpdated.Add(kv.Key);
-                                            break;
+                                            if (symP.Set(val))
+                                            {
+                                                setOk = true;
+                                                tbTypeUpdated.Add(kv.Key);
+                                            }
+                                        }
+                                        catch { }
+                                    }
+                                }
+
+                                if (!setOk && pInfo != null)
+                                {
+                                    Parameter piP = pInfo.LookupParameter(kv.Key);
+                                    if (piP != null && !piP.IsReadOnly && piP.StorageType == StorageType.String)
+                                    {
+                                        if (allowProjectInfo)
+                                        {
+                                            try
+                                            {
+                                                if (piP.Set(val))
+                                                {
+                                                    setOk = true;
+                                                    projectInfoUpdated.Add(kv.Key);
+                                                }
+                                            }
+                                            catch { }
+                                        }
+                                        else
+                                        {
+                                            skipped.Add(string.Format("titleblock_param '{0}' is a document-wide ProjectInformation parameter (refusing to overwrite project-wide info without allow_project_info=true).", kv.Key));
+                                            continue;
                                         }
                                     }
-                                    catch { }
+                                }
+
+                                if (!setOk)
+                                {
+                                    skipped.Add(sheetReadOnlyHit
+                                        ? ("titleblock_param read-only on sheet: " + kv.Key)
+                                        : ("titleblock_param not writable/found on sheet/titleblock: " + kv.Key));
                                 }
                             }
-                            if (!setOk) skipped.Add("titleblock_param not writable/found: " + kv.Key);
+                            doc.Regenerate();
                         }
-                        doc.Regenerate();
-                    }
-                    if (tbInst != null)
-                    {
-                        BoundingBoxXYZ tbb = tbInst.get_BoundingBox(sheet);
-                        if (tbb != null && (tbb.Max.X - tbb.Min.X) > 0.5)
-                        {
-                            double tbW = tbb.Max.X - tbb.Min.X;
-                            double stampReserve = Math.Min(0.25 * tbW, RevitHelpers.MM(200.0));
-                            minX = tbb.Min.X + RevitHelpers.MM(32.0);
-                            maxX = tbb.Max.X - stampReserve;
-                            minY = tbb.Min.Y + RevitHelpers.MM(25.0);
-                            maxY = tbb.Max.Y - RevitHelpers.MM(22.0);
-                        }
-                    }
 
-                    bool autoCropPlans = GetBool(payload, "auto_crop_plans", true);
-                    double mMinX = 1e9, mMinY = 1e9, mMaxX = -1e9, mMaxY = -1e9;
-                    if (autoCropPlans)
-                    {
-                        foreach (Element me in new FilteredElementCollector(doc)
-                            .WherePasses(new ElementMulticategoryFilter(new BuiltInCategory[] { BuiltInCategory.OST_Walls, BuiltInCategory.OST_Floors, BuiltInCategory.OST_StructuralColumns, BuiltInCategory.OST_Columns }))
-                            .WhereElementIsNotElementType())
+                        if (tbInst != null)
                         {
-                            BoundingBoxXYZ mbb = me.get_BoundingBox(null);
-                            if (mbb == null) continue;
-                            if (mbb.Min.X < mMinX) mMinX = mbb.Min.X; if (mbb.Max.X > mMaxX) mMaxX = mbb.Max.X;
-                            if (mbb.Min.Y < mMinY) mMinY = mbb.Min.Y; if (mbb.Max.Y > mMaxY) mMaxY = mbb.Max.Y;
+                            BoundingBoxXYZ tbb = tbInst.get_BoundingBox(sheet);
+                            if (tbb != null && (tbb.Max.X - tbb.Min.X) > 0.5)
+                            {
+                                double tbW = tbb.Max.X - tbb.Min.X;
+                                double stampReserve = Math.Min(0.25 * tbW, RevitHelpers.MM(200.0));
+                                minX = tbb.Min.X + RevitHelpers.MM(32.0);
+                                maxX = tbb.Max.X - stampReserve;
+                                minY = tbb.Min.Y + RevitHelpers.MM(25.0);
+                                maxY = tbb.Max.Y - RevitHelpers.MM(22.0);
+                            }
                         }
-                    }
 
-                    bool autoFitScale = GetBool(payload, "auto_fit_scale", true);
-                    var resolvedViews = new List<View>();
-                    var explicitScales = new List<bool>();
-                    foreach (var rv in reqViews)
-                    {
-                        string vn = GetString(rv, "view_name", null);
-                        string vt = GetString(rv, "view_type", null);
-                        int vid = GetInt(rv, "view_id", -1);
-                        bool hasExplicitScale = rv.ContainsKey("scale") && GetInt(rv, "scale", -1) > 0;
-                        int vScale = GetInt(rv, "scale", defScale);
-                        View v = RevitHelpers.FindView(doc, vn, vt, vid);
-                        if (v == null) { skipped.Add("View not found: " + (vn ?? vid.ToString())); continue; }
-                        if (!Viewport.CanAddViewToSheet(doc, sheet.Id, v.Id))
+                        bool autoCropPlans = GetBool(payload, "auto_crop_plans", true);
+                        double mMinX = 1e9, mMinY = 1e9, mMaxX = -1e9, mMaxY = -1e9;
+                        if (autoCropPlans)
                         {
-                            Viewport existingVp = new FilteredElementCollector(doc).OfClass(typeof(Viewport)).Cast<Viewport>()
-                                .FirstOrDefault(vp0 => vp0.ViewId != null && vp0.ViewId.IntegerValue == v.Id.IntegerValue);
-                            // Pre-read owner sheet BEFORE deleting existingVp (prevents InvalidObjectException!)
+                            foreach (Element me in new FilteredElementCollector(doc)
+                                .WherePasses(new ElementMulticategoryFilter(new BuiltInCategory[] { BuiltInCategory.OST_Walls, BuiltInCategory.OST_Floors, BuiltInCategory.OST_StructuralColumns, BuiltInCategory.OST_Columns }))
+                                .WhereElementIsNotElementType())
+                            {
+                                BoundingBoxXYZ mbb = me.get_BoundingBox(null);
+                                if (mbb == null) continue;
+                                if (mbb.Min.X < mMinX) mMinX = mbb.Min.X; if (mbb.Max.X > mMaxX) mMaxX = mbb.Max.X;
+                                if (mbb.Min.Y < mMinY) mMinY = mbb.Min.Y; if (mbb.Max.Y > mMaxY) mMaxY = mbb.Max.Y;
+                            }
+                        }
+
+                        bool autoFitScale = GetBool(payload, "auto_fit_scale", true);
+                        var viewPlans = new List<SheetViewPlan>();
+                        foreach (var rv in reqViews)
+                        {
+                            string vn = GetString(rv, "view_name", null);
+                            string vt = GetString(rv, "view_type", null);
+                            int vid = GetInt(rv, "view_id", -1);
+                            bool hasExplicitScale = rv.ContainsKey("scale") && GetInt(rv, "scale", -1) > 0;
+                            int vScale = GetInt(rv, "scale", defScale);
+                            View v = RevitHelpers.FindView(doc, vn, vt, vid);
+                            if (v == null) { skipped.Add("View not found: " + (vn ?? vid.ToString())); continue; }
+
+                            ElementId stealVpId = null;
                             string ownerSheet = "(another sheet)";
-                            if (existingVp != null)
+                            if (!Viewport.CanAddViewToSheet(doc, sheet.Id, v.Id))
                             {
-                                ViewSheet os = doc.GetElement(existingVp.SheetId) as ViewSheet;
-                                if (os != null) ownerSheet = os.SheetNumber + " " + os.Name;
-                            }
-                            bool canAddNow = false;
-                            if (stealViewports && existingVp != null)
-                            {
-                                // SubTransaction guarantees original viewport is restored if view still cannot be added!
-                                using (SubTransaction stSteal = new SubTransaction(doc))
+                                Viewport existingVp = new FilteredElementCollector(doc).OfClass(typeof(Viewport)).Cast<Viewport>()
+                                    .FirstOrDefault(vp0 => vp0.ViewId != null && vp0.ViewId.IntegerValue == v.Id.IntegerValue);
+                                if (existingVp != null)
                                 {
-                                    stSteal.Start();
-                                    try
+                                    ViewSheet os = doc.GetElement(existingVp.SheetId) as ViewSheet;
+                                    if (os != null) ownerSheet = os.SheetNumber + " " + os.Name;
+                                }
+                                if (stealViewports && existingVp != null)
+                                {
+                                    // Defer deletion until placement SubTransaction so Viewport.Create failure restores original viewport!
+                                    stealVpId = existingVp.Id;
+                                }
+                                else
+                                {
+                                    skipped.Add(string.Format("Cannot add view '{0}': already placed on sheet [{1}]. Pass replace_existing=true or steal_viewports=true to move it.", v.Name, ownerSheet));
+                                    continue;
+                                }
+                            }
+
+                            if (vScale > 0 && v.ViewType != ViewType.Schedule) try { v.Scale = vScale; } catch { }
+                            ViewPlan vpPlan = v as ViewPlan;
+                            if (autoCropPlans && vpPlan != null && mMinX < mMaxX)
+                            {
+                                try
+                                {
+                                    BoundingBoxXYZ curCb = vpPlan.CropBox;
+                                    bool hugeOrOff = !vpPlan.CropBoxActive || curCb == null ||
+                                        Math.Abs(curCb.Max.X - curCb.Min.X) > RevitHelpers.MM(1e7) ||
+                                        Math.Abs(curCb.Max.Y - curCb.Min.Y) > RevitHelpers.MM(1e7);
+                                    if (hugeOrOff)
                                     {
-                                        doc.Delete(existingVp.Id);
-                                        doc.Regenerate();
-                                        canAddNow = Viewport.CanAddViewToSheet(doc, sheet.Id, v.Id);
-                                        if (canAddNow) stSteal.Commit();
-                                        else stSteal.RollBack();
+                                        double pad = RevitHelpers.MM(6500.0);
+                                        BoundingBoxXYZ cb = new BoundingBoxXYZ();
+                                        cb.Min = new XYZ(mMinX - pad, mMinY - pad, RevitHelpers.MM(-1000.0));
+                                        cb.Max = new XYZ(mMaxX + pad, mMaxY + pad, RevitHelpers.MM(1000.0));
+                                        vpPlan.CropBox = cb;
+                                        vpPlan.CropBoxActive = true;
+                                        vpPlan.CropBoxVisible = false;
                                     }
-                                    catch
+                                    BoundingBoxXYZ checkCb = vpPlan.CropBox;
+                                    if (checkCb != null && Math.Abs(checkCb.Max.X - checkCb.Min.X) < RevitHelpers.MM(1e6))
                                     {
-                                        if (stSteal.GetStatus() == TransactionStatus.Started) stSteal.RollBack();
-                                        canAddNow = false;
+                                        Parameter acp = vpPlan.get_Parameter(BuiltInParameter.VIEWER_ANNOTATION_CROP_ACTIVE);
+                                        if (acp != null && !acp.IsReadOnly) acp.Set(1);
+                                    }
+                                }
+                                catch { }
+                            }
+                            viewPlans.Add(new SheetViewPlan
+                            {
+                                View = v,
+                                HasExplicitScale = hasExplicitScale,
+                                StealViewportId = stealVpId,
+                                OwnerSheetName = ownerSheet
+                            });
+                        }
+
+                        var resolvedScheds = new List<ViewSchedule>();
+                        var allScheds = new FilteredElementCollector(doc).OfClass(typeof(ViewSchedule)).Cast<ViewSchedule>().Where(s => !s.IsTemplate).ToList();
+                        foreach (string sn in reqScheds)
+                        {
+                            ViewSchedule sc = allScheds.FirstOrDefault(x => string.Equals(x.Name, sn, StringComparison.OrdinalIgnoreCase));
+                            if (sc != null) resolvedScheds.Add(sc);
+                            else skipped.Add("Schedule not found (exact match required): " + sn);
+                        }
+
+                        double usableW = Math.Max(RevitHelpers.MM(200.0), maxX - minX);
+                        double schedStripW = resolvedScheds.Count > 0 ? Math.Min(0.28 * usableW, RevitHelpers.MM(165.0)) : 0.0;
+                        double viewMaxX = maxX - schedStripW;
+                        int nV = viewPlans.Count;
+                        if (nV > 0)
+                        {
+                            int cols = nV == 1 ? 1 : (nV <= 4 ? 2 : 3);
+                            int rows = (int)Math.Ceiling((double)nV / cols);
+                            double cellW = (viewMaxX - minX) / cols;
+                            double cellH = (maxY - minY) / rows;
+
+                            int[] stdScales = new int[] { 50, 100, 150, 200, 250, 300, 400, 500 };
+                            if (autoFitScale && mMinX < mMaxX)
+                            {
+                                double modelSpanX = (mMaxX - mMinX) + RevitHelpers.MM(13000.0);
+                                double modelSpanY = (mMaxY - mMinY) + RevitHelpers.MM(13000.0);
+                                for (int i = 0; i < nV; i++)
+                                {
+                                    View v = viewPlans[i].View;
+                                    if (viewPlans[i].HasExplicitScale || !(v is ViewPlan)) continue;
+                                    int curSc = Math.Max(50, v.Scale);
+                                    if (modelSpanX / curSc > cellW * 0.94 || modelSpanY / curSc > cellH * 0.94)
+                                    {
+                                        double reqSc = Math.Max(modelSpanX / (cellW * 0.92), modelSpanY / (cellH * 0.92));
+                                        int pick = stdScales[stdScales.Length - 1];
+                                        foreach (int ss in stdScales) { if (ss >= reqSc) { pick = ss; break; } }
+                                        try { v.Scale = pick; } catch { }
                                     }
                                 }
                             }
-                            if (!canAddNow)
-                            {
-                                skipped.Add(string.Format("Cannot add view '{0}': already placed on sheet [{1}]. Pass replace_existing=true or steal_viewports=true to move it.", v.Name, ownerSheet));
-                                continue;
-                            }
-                        }
-                        if (vScale > 0 && v.ViewType != ViewType.Schedule) try { v.Scale = vScale; } catch { }
-                        ViewPlan vpPlan = v as ViewPlan;
-                        if (autoCropPlans && vpPlan != null && mMinX < mMaxX)
-                        {
-                            try
-                            {
-                                BoundingBoxXYZ curCb = vpPlan.CropBox;
-                                bool hugeOrOff = !vpPlan.CropBoxActive || curCb == null ||
-                                    Math.Abs(curCb.Max.X - curCb.Min.X) > RevitHelpers.MM(1e7) ||
-                                    Math.Abs(curCb.Max.Y - curCb.Min.Y) > RevitHelpers.MM(1e7);
-                                if (hugeOrOff)
-                                {
-                                    double pad = RevitHelpers.MM(6500.0);
-                                    BoundingBoxXYZ cb = new BoundingBoxXYZ();
-                                    cb.Min = new XYZ(mMinX - pad, mMinY - pad, RevitHelpers.MM(-1000.0));
-                                    cb.Max = new XYZ(mMaxX + pad, mMaxY + pad, RevitHelpers.MM(1000.0));
-                                    vpPlan.CropBox = cb;
-                                    vpPlan.CropBoxActive = true;
-                                    vpPlan.CropBoxVisible = false;
-                                }
-                                BoundingBoxXYZ checkCb = vpPlan.CropBox;
-                                if (checkCb != null && Math.Abs(checkCb.Max.X - checkCb.Min.X) < RevitHelpers.MM(1e6))
-                                {
-                                    Parameter acp = vpPlan.get_Parameter(BuiltInParameter.VIEWER_ANNOTATION_CROP_ACTIVE);
-                                    if (acp != null && !acp.IsReadOnly) acp.Set(1);
-                                }
-                            }
-                            catch { }
-                        }
-                        resolvedViews.Add(v);
-                        explicitScales.Add(hasExplicitScale);
-                    }
 
-                    var resolvedScheds = new List<ViewSchedule>();
-                    var allScheds = new FilteredElementCollector(doc).OfClass(typeof(ViewSchedule)).Cast<ViewSchedule>().Where(s => !s.IsTemplate).ToList();
-                    foreach (string sn in reqScheds)
-                    {
-                        ViewSchedule sc = allScheds.FirstOrDefault(x => string.Equals(x.Name, sn, StringComparison.OrdinalIgnoreCase))
-                            ?? allScheds.FirstOrDefault(x => x.Name.IndexOf(sn, StringComparison.OrdinalIgnoreCase) >= 0);
-                        if (sc != null) resolvedScheds.Add(sc);
-                        else skipped.Add("Schedule not found: " + sn);
-                    }
-
-                    double usableW = Math.Max(RevitHelpers.MM(200.0), maxX - minX);
-                    double schedStripW = resolvedScheds.Count > 0 ? Math.Min(0.28 * usableW, RevitHelpers.MM(165.0)) : 0.0;
-                    double viewMaxX = maxX - schedStripW;
-                    int nV = resolvedViews.Count;
-                    if (nV > 0)
-                    {
-                        int cols = nV == 1 ? 1 : (nV <= 4 ? 2 : 3);
-                        int rows = (int)Math.Ceiling((double)nV / cols);
-                        double cellW = (viewMaxX - minX) / cols;
-                        double cellH = (maxY - minY) / rows;
-
-                        int[] stdScales = new int[] { 50, 100, 150, 200, 250, 300, 400, 500 };
-                        if (autoFitScale && mMinX < mMaxX)
-                        {
-                            double modelSpanX = (mMaxX - mMinX) + RevitHelpers.MM(13000.0);
-                            double modelSpanY = (mMaxY - mMinY) + RevitHelpers.MM(13000.0);
                             for (int i = 0; i < nV; i++)
                             {
-                                View v = resolvedViews[i];
-                                if (explicitScales[i] || !(v is ViewPlan)) continue;
-                                int curSc = Math.Max(50, v.Scale);
-                                if (modelSpanX / curSc > cellW * 0.94 || modelSpanY / curSc > cellH * 0.94)
+                                int r = i / cols;
+                                int c = i % cols;
+                                double cx = minX + (c + 0.5) * cellW;
+                                double cy = maxY - (r + 0.5) * cellH;
+                                SheetViewPlan plan = viewPlans[i];
+                                View v = plan.View;
+                                // Atomic SubTransaction: stealing old viewport AND creating new viewport succeed or roll back TOGETHER!
+                                using (SubTransaction stPlace = new SubTransaction(doc))
                                 {
-                                    double reqSc = Math.Max(modelSpanX / (cellW * 0.92), modelSpanY / (cellH * 0.92));
-                                    int pick = stdScales[stdScales.Length - 1];
-                                    foreach (int ss in stdScales) { if (ss >= reqSc) { pick = ss; break; } }
-                                    try { v.Scale = pick; } catch { }
+                                    stPlace.Start();
+                                    try
+                                    {
+                                        if (plan.StealViewportId != null)
+                                        {
+                                            doc.Delete(plan.StealViewportId);
+                                            doc.Regenerate();
+                                            if (!Viewport.CanAddViewToSheet(doc, sheet.Id, v.Id))
+                                            {
+                                                stPlace.RollBack();
+                                                skipped.Add(string.Format("Cannot add view '{0}' even after temporarily removing viewport from [{1}]; original viewport restored.", v.Name, plan.OwnerSheetName));
+                                                continue;
+                                            }
+                                        }
+                                        Viewport vp = Viewport.Create(doc, sheet.Id, v.Id, new XYZ(cx, cy, 0));
+                                        doc.Regenerate();
+                                        Outline ol = vp.GetBoxOutline();
+                                        if (ol != null)
+                                        {
+                                            XYZ actualMid = 0.5 * (ol.MinimumPoint + ol.MaximumPoint);
+                                            XYZ shift = new XYZ(cx - actualMid.X, cy - actualMid.Y, 0);
+                                            if (shift.GetLength() > RevitHelpers.MM(2.0) && shift.GetLength() < RevitHelpers.MM(300.0))
+                                                vp.SetBoxCenter(vp.GetBoxCenter() + shift);
+                                        }
+                                        XYZ finalC = vp.GetBoxCenter();
+                                        if (stPlace.Commit() != TransactionStatus.Committed)
+                                        {
+                                            skipped.Add("Viewport SubTransaction did not commit for " + v.Name);
+                                            continue;
+                                        }
+                                        placedViews.Add(new Dictionary<string, object>
+                                        {
+                                            { "viewport_id", vp.Id.IntegerValue },
+                                            { "view_name", v.Name },
+                                            { "view_type", v.ViewType.ToString() },
+                                            { "scale", v.Scale },
+                                            { "stolen_from", plan.StealViewportId != null ? plan.OwnerSheetName : null },
+                                            { "center_mm", new double[] { Math.Round(RevitHelpers.ToMM(finalC.X), 2), Math.Round(RevitHelpers.ToMM(finalC.Y), 2) } }
+                                        });
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        if (stPlace.GetStatus() == TransactionStatus.Started) stPlace.RollBack();
+                                        string restoreNote = plan.StealViewportId != null ? " (original viewport restored)" : "";
+                                        skipped.Add("Viewport failed for " + v.Name + restoreNote + ": " + ex.Message);
+                                    }
                                 }
                             }
                         }
 
-                        for (int i = 0; i < nV; i++)
+                        int nS = resolvedScheds.Count;
+                        if (nS > 0)
                         {
-                            int r = i / cols;
-                            int c = i % cols;
-                            double cx = minX + (c + 0.5) * cellW;
-                            double cy = maxY - (r + 0.5) * cellH;
-                            View v = resolvedViews[i];
-                            try
+                            double sx = (nV > 0) ? (viewMaxX + RevitHelpers.MM(15.0)) : minX;
+                            double stepY = (maxY - minY) / Math.Max(1, nS);
+                            for (int i = 0; i < nS; i++)
                             {
-                                Viewport vp = Viewport.Create(doc, sheet.Id, v.Id, new XYZ(cx, cy, 0));
-                                doc.Regenerate();
-                                Outline ol = vp.GetBoxOutline();
-                                if (ol != null)
+                                double sy = maxY - i * stepY;
+                                ViewSchedule sc = resolvedScheds[i];
+                                try
                                 {
-                                    XYZ actualMid = 0.5 * (ol.MinimumPoint + ol.MaximumPoint);
-                                    XYZ shift = new XYZ(cx - actualMid.X, cy - actualMid.Y, 0);
-                                    if (shift.GetLength() > RevitHelpers.MM(2.0) && shift.GetLength() < RevitHelpers.MM(300.0))
-                                        vp.SetBoxCenter(vp.GetBoxCenter() + shift);
+                                    ScheduleSheetInstance ssi = ScheduleSheetInstance.Create(doc, sheet.Id, sc.Id, new XYZ(sx, sy, 0));
+                                    placedScheds.Add(new Dictionary<string, object>
+                                    {
+                                        { "instance_id", ssi.Id.IntegerValue },
+                                        { "schedule_name", sc.Name },
+                                        { "top_left_mm", new double[] { RevitHelpers.ToMM(sx), RevitHelpers.ToMM(sy) } }
+                                    });
                                 }
-                                XYZ finalC = vp.GetBoxCenter();
-                                placedViews.Add(new Dictionary<string, object>
-                                {
-                                    { "viewport_id", vp.Id.IntegerValue },
-                                    { "view_name", v.Name },
-                                    { "view_type", v.ViewType.ToString() },
-                                    { "scale", v.Scale },
-                                    { "center_mm", new double[] { Math.Round(RevitHelpers.ToMM(finalC.X), 2), Math.Round(RevitHelpers.ToMM(finalC.Y), 2) } }
-                                });
+                                catch (Exception ex) { skipped.Add("Schedule failed for " + sc.Name + ": " + ex.Message); }
                             }
-                            catch (Exception ex) { skipped.Add("Viewport failed for " + v.Name + ": " + ex.Message); }
                         }
-                    }
 
-                    int nS = resolvedScheds.Count;
-                    if (nS > 0)
-                    {
-                        double sx = (nV > 0) ? (viewMaxX + RevitHelpers.MM(15.0)) : minX;
-                        double stepY = (maxY - minY) / Math.Max(1, nS);
-                        for (int i = 0; i < nS; i++)
+                        bool preAllPlaced = (placedViews.Count == reqViews.Count) && (placedScheds.Count == reqScheds.Count) && (skipped.Count == 0);
+                        if (!preAllPlaced && !allowPartial)
                         {
-                            double sy = maxY - i * stepY;
-                            ViewSchedule sc = resolvedScheds[i];
-                            try
-                            {
-                                ScheduleSheetInstance ssi = ScheduleSheetInstance.Create(doc, sheet.Id, sc.Id, new XYZ(sx, sy, 0));
-                                placedScheds.Add(new Dictionary<string, object>
-                                {
-                                    { "instance_id", ssi.Id.IntegerValue },
-                                    { "schedule_name", sc.Name },
-                                    { "top_left_mm", new double[] { RevitHelpers.ToMM(sx), RevitHelpers.ToMM(sy) } }
-                                });
-                            }
-                            catch (Exception ex) { skipped.Add("Schedule failed for " + sc.Name + ": " + ex.Message); }
+                            abortError = "Sheet creation rolled back because some requested views/schedules/titleblock_params failed (pass allow_partial=true to keep partial sheets).";
+                            tx.RollBack();
+                        }
+                        else
+                        {
+                            doc.Regenerate();
+                            sheetTxStatus = tx.Commit();
                         }
                     }
-
-                    doc.Regenerate();
-                    sheetTxStatus = tx.Commit();
                 }
             }
 
-            if (!string.IsNullOrEmpty(replaceError))
-                return new Dictionary<string, object> { { "ok", false }, { "error", replaceError }, { "warnings", pre.Warnings }, { "failure_errors", pre.Errors } };
-
             bool sheetCommitted = (sheetTxStatus == TransactionStatus.Committed && sheet != null && doc.GetElement(sheet.Id) != null);
-            bool numOk = !replaceExisting || (sheetCommitted && string.Equals(sheet.SheetNumber, sheetNum, StringComparison.OrdinalIgnoreCase));
-            bool contentOk = (reqViews.Count == 0 || placedViews.Count > 0) && (reqScheds.Count == 0 || placedScheds.Count > 0);
+            bool numOk = sheetCommitted && (allowRenameOnConflict || string.Equals(sheet.SheetNumber, sheetNum, StringComparison.OrdinalIgnoreCase));
+            bool contentOk = (placedViews.Count == reqViews.Count) && (placedScheds.Count == reqScheds.Count) && (skipped.Count == 0);
             var allSheetWarns = new List<string>(pre.Warnings);
             if (projectInfoUpdated.Count > 0)
                 allSheetWarns.Add("Updated document-wide ProjectInformation fields (shared across all sheets): " + string.Join(", ", projectInfoUpdated));
+            if (tbTypeUpdated.Count > 0)
+                allSheetWarns.Add("Updated TitleBlock FamilySymbol type parameters (shared across sheets using this TitleBlock): " + string.Join(", ", tbTypeUpdated));
+            if (!sheetCommitted && !string.IsNullOrEmpty(abortError))
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "committed", false },
+                    { "tx_status", sheetTxStatus.ToString() },
+                    { "error", abortError },
+                    { "skipped", skipped },
+                    { "warnings", allSheetWarns },
+                    { "failure_errors", pre.Errors }
+                };
+            }
 
+            string sheetBatchId = MakeBatchId(doc, payload, "sheet");
+            if (sheetCommitted) RecordCommittedBatch(doc, sheetBatchId, new[] { sheet.Id });
             return new Dictionary<string, object>
             {
-                { "ok", sheetCommitted && pre.Errors.Count == 0 && numOk && contentOk },
+                { "ok", sheetCommitted && pre.Errors.Count == 0 && numOk && (allowPartial || contentOk) },
+                { "committed", sheetCommitted },
                 { "tx_status", sheetTxStatus.ToString() },
+                { "batch_id", sheetBatchId },
                 { "sheet_id", sheetCommitted ? sheet.Id.IntegerValue : -1 },
                 { "sheet_number", sheetCommitted ? sheet.SheetNumber : null },
                 { "sheet_name", sheetCommitted ? sheet.Name : null },
                 { "titleblock", tbUsed },
-                { "placed_views", placedViews },
-                { "placed_schedules", placedScheds },
+                { "placed_views", sheetCommitted ? placedViews : new List<object>() },
+                { "placed_schedules", sheetCommitted ? placedScheds : new List<object>() },
                 { "project_info_updated", projectInfoUpdated },
+                { "titleblock_type_updated", tbTypeUpdated },
                 { "skipped", skipped },
                 { "warnings", allSheetWarns },
                 { "failure_errors", pre.Errors }

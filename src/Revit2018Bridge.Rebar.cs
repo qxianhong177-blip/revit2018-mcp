@@ -959,6 +959,7 @@ namespace Revit2018Bridge
             double totalKg = 0.0;
 
             BridgeFailurePreprocessor pre;
+            TransactionStatus txStatus = TransactionStatus.Uninitialized;
             using (var tx = RevitHelpers.StartSafeTx(doc, "Create 3D Reinforcement (v5.0)", out pre))
             {
                 RebarHookType hook135 = GetOrCreateSeismicHook135(doc);
@@ -1055,21 +1056,26 @@ namespace Revit2018Bridge
 
                 TagBatch(doc, allCreatedIds, batchId);
                 doc.Regenerate();
-                tx.Commit();
+                txStatus = tx.Commit();
             }
 
+            bool committedRebar = (txStatus == TransactionStatus.Committed);
+            var aliveRebar = committedRebar ? allCreatedIds.Where(id => doc.GetElement(id) != null).ToList() : new List<ElementId>();
+            if (committedRebar && aliveRebar.Count > 0) RecordCommittedBatch(doc, batchId, aliveRebar);
             return new Dictionary<string, object>
             {
-                { "ok", pre.Errors.Count == 0 && allCreatedIds.Count > 0 },
+                { "ok", committedRebar && pre.Errors.Count == 0 && aliveRebar.Count > 0 },
+                { "committed", committedRebar },
+                { "tx_status", txStatus.ToString() },
                 { "batch_id", batchId },
                 { "pingfa_input", pingfa },
-                { "hosts_reinforced", hostResults.Count },
-                { "total_rebar_sets", allCreatedIds.Count },
-                { "total_bars", totalBars },
-                { "total_length_m", Math.Round(totalLenM, 2) },
-                { "total_steel_weight_kg", Math.Round(totalKg, 2) },
+                { "hosts_reinforced", committedRebar ? hostResults.Count : 0 },
+                { "total_rebar_sets", aliveRebar.Count },
+                { "total_bars", committedRebar ? totalBars : 0 },
+                { "total_length_m", committedRebar ? Math.Round(totalLenM, 2) : 0.0 },
+                { "total_steel_weight_kg", committedRebar ? Math.Round(totalKg, 2) : 0.0 },
                 { "show_solid_in_3d", spec.ShowSolid3D },
-                { "host_results", hostResults },
+                { "host_results", committedRebar ? hostResults : new List<object>() },
                 { "skipped_hosts", skippedHosts },
                 { "warnings", pre.Warnings },
                 { "failure_errors", pre.Errors }

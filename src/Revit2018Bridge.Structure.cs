@@ -140,6 +140,7 @@ namespace Revit2018Bridge
             var beamsOut = new List<object>();
 
             BridgeFailurePreprocessor pre;
+            TransactionStatus txStatus = TransactionStatus.Uninitialized;
             using (var tx = RevitHelpers.StartSafeTx(doc, "Create Structural Beams Batch", out pre))
             {
                 foreach (var it in items)
@@ -219,9 +220,23 @@ namespace Revit2018Bridge
                         throw new Exception("No Structural Framing (Beam) family loaded or found in library. Load a beam .rfa via revit_load_family or check REVIT_LIBRARY_ROOT.");
 
                     string typeLabel = !string.IsNullOrEmpty(typeMark)
-                        ? string.Format("{0}_{1}x{2}", typeMark, Math.Round(wMm), Math.Round(hMm))
-                        : string.Format("{0}x{1}", Math.Round(wMm), Math.Round(hMm));
-                    sym = RevitHelpers.DupOrGet(doc, sym.Id.IntegerValue, typeLabel) ?? sym;
+                        ? string.Format(CultureInfo.InvariantCulture, "{0}_{1}x{2}", typeMark, Math.Round(wMm), Math.Round(hMm))
+                        : string.Format(CultureInfo.InvariantCulture, "{0}x{1}", Math.Round(wMm), Math.Round(hMm));
+                    bool beamDup;
+                    Func<FamilySymbol, bool> matchBeam = (cand) =>
+                    {
+                        Parameter pw = cand.LookupParameter("b") ?? cand.LookupParameter("宽度") ?? cand.LookupParameter("截面宽度") ?? cand.LookupParameter("Width") ?? cand.LookupParameter("B") ?? cand.LookupParameter("bf");
+                        Parameter ph = cand.LookupParameter("h") ?? cand.LookupParameter("高度") ?? cand.LookupParameter("截面高度") ?? cand.LookupParameter("Height") ?? cand.LookupParameter("Depth") ?? cand.LookupParameter("H") ?? cand.LookupParameter("d");
+                        if (pw != null && pw.StorageType == StorageType.Double && Math.Abs(RevitHelpers.ToMM(pw.AsDouble()) - wMm) > 0.5) return false;
+                        if (ph != null && ph.StorageType == StorageType.Double && Math.Abs(RevitHelpers.ToMM(ph.AsDouble()) - hMm) > 0.5) return false;
+                        if (!string.IsNullOrEmpty(typeMark))
+                        {
+                            Parameter pt = cand.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
+                            if (pt == null || !string.Equals(pt.AsString() ?? "", typeMark, StringComparison.OrdinalIgnoreCase)) return false;
+                        }
+                        return true;
+                    };
+                    sym = RevitHelpers.DupOrGetForEdit(doc, sym.Id.IntegerValue, typeLabel, matchBeam, out beamDup) ?? sym;
 
                     SetFirstParamMM(sym, new string[] { "b", "宽度", "截面宽度", "Width", "B", "bf" }, wMm);
                     SetFirstParamMM(sym, new string[] { "h", "高度", "截面高度", "Height", "Depth", "H", "d" }, hMm);
@@ -296,14 +311,19 @@ namespace Revit2018Bridge
 
                 TagBatch(doc, createdIds, batchId);
                 doc.Regenerate();
-                tx.Commit();
+                txStatus = tx.Commit();
             }
 
+            bool committedBeams = (txStatus == TransactionStatus.Committed);
+            var aliveBeams = committedBeams ? createdIds.Where(id => doc.GetElement(id) != null).ToList() : new List<ElementId>();
+            if (committedBeams && aliveBeams.Count > 0) RecordCommittedBatch(doc, batchId, aliveBeams);
             return new Dictionary<string, object>
             {
-                { "ok", pre.Errors.Count == 0 },
+                { "ok", committedBeams && pre.Errors.Count == 0 && aliveBeams.Count > 0 },
+                { "committed", committedBeams },
+                { "tx_status", txStatus.ToString() },
                 { "batch_id", batchId },
-                { "created_count", createdIds.Count },
+                { "created_count", aliveBeams.Count },
                 { "beams", beamsOut },
                 { "warnings", pre.Warnings },
                 { "failure_errors", pre.Errors }
@@ -438,6 +458,7 @@ namespace Revit2018Bridge
             var fndOut = new List<object>();
 
             BridgeFailurePreprocessor pre;
+            TransactionStatus txStatus = TransactionStatus.Uninitialized;
             using (var tx = RevitHelpers.StartSafeTx(doc, "Create Structural Foundations Batch", out pre))
             {
                 foreach (var it in workItems)
@@ -506,10 +527,26 @@ namespace Revit2018Bridge
                     if (sym == null)
                         throw new Exception("No Structural Foundation family loaded or found in library. Check REVIT_LIBRARY_ROOT or load a foundation .rfa.");
 
-                    string newTName = string.Format("{0}_{1}x{2}x{3}",
+                    string newTName = string.Format(CultureInfo.InvariantCulture, "{0}_{1}x{2}x{3}",
                         string.IsNullOrEmpty(typeMark) ? "JC" : typeMark,
                         Math.Round(lenMm), Math.Round(widMm), Math.Round(thkMm));
-                    sym = RevitHelpers.DupOrGet(doc, sym.Id.IntegerValue, newTName) ?? sym;
+                    bool fndDup;
+                    Func<FamilySymbol, bool> matchFnd = (cand) =>
+                    {
+                        Parameter pl = cand.LookupParameter("长度") ?? cand.LookupParameter("Length") ?? cand.LookupParameter("基础长度") ?? cand.LookupParameter("承台长") ?? cand.LookupParameter("长") ?? cand.LookupParameter("L");
+                        Parameter pw = cand.LookupParameter("宽度") ?? cand.LookupParameter("Width") ?? cand.LookupParameter("基础宽度") ?? cand.LookupParameter("承台宽") ?? cand.LookupParameter("宽") ?? cand.LookupParameter("W");
+                        Parameter pth = cand.LookupParameter("基础厚度") ?? cand.LookupParameter("厚度") ?? cand.LookupParameter("Foundation Thickness") ?? cand.LookupParameter("Thickness") ?? cand.LookupParameter("承台高") ?? cand.LookupParameter("高度") ?? cand.LookupParameter("Height");
+                        if (pl != null && pl.StorageType == StorageType.Double && Math.Abs(RevitHelpers.ToMM(pl.AsDouble()) - lenMm) > 0.5) return false;
+                        if (pw != null && pw.StorageType == StorageType.Double && Math.Abs(RevitHelpers.ToMM(pw.AsDouble()) - widMm) > 0.5) return false;
+                        if (pth != null && pth.StorageType == StorageType.Double && Math.Abs(RevitHelpers.ToMM(pth.AsDouble()) - thkMm) > 0.5) return false;
+                        if (!string.IsNullOrEmpty(typeMark))
+                        {
+                            Parameter ptm = cand.get_Parameter(BuiltInParameter.ALL_MODEL_TYPE_MARK);
+                            if (ptm == null || !string.Equals(ptm.AsString() ?? "", typeMark, StringComparison.OrdinalIgnoreCase)) return false;
+                        }
+                        return true;
+                    };
+                    sym = RevitHelpers.DupOrGetForEdit(doc, sym.Id.IntegerValue, newTName, matchFnd, out fndDup) ?? sym;
 
                     SetFirstParamMM(sym, new string[] { "长度", "Length", "基础长度", "承台长", "长", "L", "a", "A1" }, lenMm);
                     SetFirstParamMM(sym, new string[] { "宽度", "Width", "基础宽度", "承台宽", "宽", "W", "B", "b", "B1" }, widMm);
@@ -561,14 +598,19 @@ namespace Revit2018Bridge
 
                 TagBatch(doc, createdIds, batchId);
                 doc.Regenerate();
-                tx.Commit();
+                txStatus = tx.Commit();
             }
 
+            bool committedFnds = (txStatus == TransactionStatus.Committed);
+            var aliveFnds = committedFnds ? createdIds.Where(id => doc.GetElement(id) != null).ToList() : new List<ElementId>();
+            if (committedFnds && aliveFnds.Count > 0) RecordCommittedBatch(doc, batchId, aliveFnds);
             return new Dictionary<string, object>
             {
-                { "ok", pre.Errors.Count == 0 },
+                { "ok", committedFnds && pre.Errors.Count == 0 && aliveFnds.Count > 0 },
+                { "committed", committedFnds },
+                { "tx_status", txStatus.ToString() },
                 { "batch_id", batchId },
-                { "created_count", createdIds.Count },
+                { "created_count", aliveFnds.Count },
                 { "skipped_existing", skippedExisting },
                 { "foundations", fndOut },
                 { "warnings", pre.Warnings },
@@ -836,6 +878,7 @@ namespace Revit2018Bridge
             var perLevelStats = new List<object>();
 
             BridgeFailurePreprocessor pre;
+            TransactionStatus txStatus = TransactionStatus.Uninitialized;
             using (var tx = RevitHelpers.StartSafeTx(doc, "Copy Standard Level Elements", out pre))
             {
                 var copyOpts = new CopyPasteOptions();
@@ -1042,16 +1085,21 @@ namespace Revit2018Bridge
 
                 TagBatch(doc, allCreatedIds, batchId);
                 doc.Regenerate();
-                tx.Commit();
+                txStatus = tx.Commit();
             }
 
+            bool committedCopy = (txStatus == TransactionStatus.Committed);
+            var aliveCopy = committedCopy ? allCreatedIds.Where(id => doc.GetElement(id) != null).ToList() : new List<ElementId>();
+            if (committedCopy && aliveCopy.Count > 0) RecordCommittedBatch(doc, batchId, aliveCopy);
             return new Dictionary<string, object>
             {
-                { "ok", pre.Errors.Count == 0 },
+                { "ok", committedCopy && pre.Errors.Count == 0 && aliveCopy.Count > 0 },
+                { "committed", committedCopy },
+                { "tx_status", txStatus.ToString() },
                 { "batch_id", batchId },
                 { "source_level", srcLv.Name },
                 { "source_group_count", copyGroupIds.Count + srcBeams.Count },
-                { "total_created", allCreatedIds.Count },
+                { "total_created", aliveCopy.Count },
                 { "target_results", perLevelStats },
                 { "warnings", pre.Warnings },
                 { "failure_errors", pre.Errors }

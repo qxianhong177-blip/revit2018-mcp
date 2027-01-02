@@ -155,6 +155,10 @@ def run_diagnostics(base_url=None, expected_mcp_py=None, local_appdata=None, app
     try:
         if parsed_url.port is not None:
             port = parsed_url.port
+        elif parsed_url.scheme == "https":
+            port = 443
+        elif parsed_url.scheme == "http":
+            port = 80
     except ValueError as e:
         url_valid = False
         add("bridge_url", "FAIL", "桥接服务 URL 配置", f"非法端口/URL '{url}': {e}", "请将 REVIT_BRIDGE_URL 设为合法本地地址，例如 http://127.0.0.1:48884。")
@@ -261,7 +265,9 @@ def run_diagnostics(base_url=None, expected_mcp_py=None, local_appdata=None, app
             if active_tok:
                 headers["X-Bridge-Token"] = active_tok
             p_code, p_res = _http_get_json(f"{url}/ping", headers=headers)
-            if p_code == 200 and isinstance(p_res, dict) and p_res.get("ok"):
+            if p_code == 401:
+                add("version_sync", "FAIL", "桥接服务 /ping 鉴权", "HTTP 401 Unauthorized（令牌不匹配或被拒绝）", "请确认 REVIT_BRIDGE_TOKEN 与 bridge.token 一致，或关闭 Revit 后重跑 install.bat。")
+            elif p_code == 200 and isinstance(p_res, dict) and p_res.get("ok"):
                 ping_ver = str(p_res.get("version") or "unknown")
                 if mcp_ver != "unknown" and ping_ver != mcp_ver:
                     add("version_sync", "WARN", "前后端版本一致性", f"Revit 已加载 DLL 为 v{ping_ver}，而当前 Python MCP 为 v{mcp_ver}！", "关闭 Revit 2018 -> 重新双击 install.bat 编译最新 DLL -> 重启 Revit 2018。")
@@ -300,9 +306,17 @@ def run_diagnostics(base_url=None, expected_mcp_py=None, local_appdata=None, app
         except Exception as e:
             add("bridge_log", "WARN", "插件日志 (bridge.log)", f"无法读取: {e}")
 
-    # 7. AI client MCP configs (forward explicit appdata/home so isolated/custom checks inspect the right paths!)
-    client_reports = cfg_mod.inspect_client_configs(expected_mcp_py=expected_mcp, home=home, appdata=roaming_app) if cfg_mod is not None else []
-    if not client_reports:
+    # 7. AI client MCP configs (forward explicit appdata/home & guard against corrupt configs!)
+    client_reports = []
+    client_inspect_err = None
+    if cfg_mod is not None:
+        try:
+            client_reports = cfg_mod.inspect_client_configs(expected_mcp_py=expected_mcp, home=home, appdata=roaming_app)
+        except Exception as e:
+            client_inspect_err = str(e)
+    if client_inspect_err is not None:
+        add("clients", "WARN", "AI 客户端 MCP 配置", f"读取客户端配置时异常: {client_inspect_err}", "检查对应客户端的 mcp.json / cordis.patch.yml 权限或格式是否损坏。")
+    elif not client_reports:
         add("clients", "WARN", "AI 客户端 MCP 配置", "未探测到常见客户端配置目录（DSH/Cursor/Claude/Cline/Trae/Cherry Studio）", "若使用其他客户端，请按 README 手动粘贴 MCP JSON 配置。")
     else:
         configured = [c for c in client_reports if c["configured"]]

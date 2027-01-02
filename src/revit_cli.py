@@ -52,7 +52,7 @@ def call_bridge(route, payload=None, timeout=65):
             parsed = json.loads(raw)
             if not isinstance(parsed, dict):
                 return {"ok": False, "http_status": status, "error": f"Bridge returned non-object JSON ({type(parsed).__name__})", "raw": parsed}
-            if status >= 400 and "ok" not in parsed:
+            if status >= 400:
                 parsed["ok"] = False
                 parsed["http_status"] = status
             return parsed
@@ -62,9 +62,8 @@ def call_bridge(route, payload=None, timeout=65):
             parsed = json.loads(raw)
             if not isinstance(parsed, dict):
                 return {"ok": False, "http_status": e.code, "error": f"Non-object HTTP {e.code} JSON", "raw": parsed}
-            if "ok" not in parsed:
-                parsed["ok"] = False
-            parsed.setdefault("http_status", e.code)
+            parsed["ok"] = False
+            parsed["http_status"] = e.code
             return parsed
         except Exception:
             return {"ok": False, "http_status": e.code, "error": raw}
